@@ -14,10 +14,11 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
-from sqlalchemy import func, select
+from sqlalchemy import String, and_, func, or_, select
 from sqlalchemy.orm import Session
 
-from caps.bibformats import ITEM_TYPES, Person
+from caps.bibformats import ITEM_TYPES, Person, authors_search_text, first_author_sort_key
+from caps.searchquery import SearchQuery, Term
 from domain.works.fingerprint import compute_title_year_key
 from domain.works.models import (
     DuplicateCandidate,
@@ -114,6 +115,7 @@ class WorkDTO:
     month: int | None
     day: int | None
     container_title: str | None
+    container_title_full: str | None
     volume: str | None
     issue: str | None
     pages: str | None
@@ -121,6 +123,8 @@ class WorkDTO:
     abstract: str | None
     language: str | None
     note: str | None
+    accessed_date: str | None
+    starred: bool
     title_year_key: str | None
     created_at: datetime
     updated_at: datetime
@@ -189,6 +193,7 @@ def _work_dto(row: Work) -> WorkDTO:
         month=row.month,
         day=row.day,
         container_title=row.container_title,
+        container_title_full=row.container_title_full,
         volume=row.volume,
         issue=row.issue,
         pages=row.pages,
@@ -196,6 +201,8 @@ def _work_dto(row: Work) -> WorkDTO:
         abstract=row.abstract,
         language=row.language,
         note=row.note,
+        accessed_date=row.accessed_date,
+        starred=bool(row.starred),
         title_year_key=row.title_year_key,
         created_at=row.created_at,
         updated_at=row.updated_at,
@@ -271,6 +278,7 @@ def create_work(
     month: int | None = None,
     day: int | None = None,
     container_title: str | None = None,
+    container_title_full: str | None = None,
     volume: str | None = None,
     issue: str | None = None,
     pages: str | None = None,
@@ -278,6 +286,7 @@ def create_work(
     abstract: str | None = None,
     language: str | None = None,
     note: str | None = None,
+    accessed_date: str | None = None,
 ) -> WorkDTO:
     if item_type not in ITEM_TYPES:
         raise ValueError(f"item_type 必须是 {sorted(ITEM_TYPES)} 之一，收到 {item_type!r}")
@@ -287,10 +296,13 @@ def create_work(
         item_type=item_type,
         title=title,
         authors_json=[_person_to_dict(a) for a in authors],
+        first_author_sort=first_author_sort_key(list(authors)),
+        authors_text=authors_search_text(list(authors)),
         year=year,
         month=month,
         day=day,
         container_title=container_title,
+        container_title_full=container_title_full,
         volume=volume,
         issue=issue,
         pages=pages,
@@ -298,6 +310,7 @@ def create_work(
         abstract=abstract,
         language=language,
         note=note,
+        accessed_date=accessed_date,
         title_year_key=_compute_title_year_key_or_none(title, year),
     )
     db.add(row)
@@ -332,6 +345,7 @@ def update_work(
     month: int | None = _UNSET,
     day: int | None = _UNSET,
     container_title: str | None = _UNSET,
+    container_title_full: str | None = _UNSET,
     volume: str | None = _UNSET,
     issue: str | None = _UNSET,
     pages: str | None = _UNSET,
@@ -339,6 +353,7 @@ def update_work(
     abstract: str | None = _UNSET,
     language: str | None = _UNSET,
     note: str | None = _UNSET,
+    accessed_date: str | None = _UNSET,
 ) -> WorkDTO:
     """只更新显式传入的字段（用 `_UNSET` 哨兵区分"没传"和"传了 None"，和
     `caps/bibformats` 修过的那个 `or`-fallback bug 是同一类问题的提前预防）。
@@ -360,6 +375,9 @@ def update_work(
         row.title = title
     if authors is not _UNSET:
         row.authors_json = [_person_to_dict(a) for a in authors]
+        # 派生列跟着一起更新——漏了它排序就会按旧作者排，而且不会报错。
+        row.first_author_sort = first_author_sort_key(list(authors))
+        row.authors_text = authors_search_text(list(authors))
     if year is not _UNSET:
         row.year = year
     if month is not _UNSET:
@@ -368,6 +386,8 @@ def update_work(
         row.day = day
     if container_title is not _UNSET:
         row.container_title = container_title
+    if container_title_full is not _UNSET:
+        row.container_title_full = container_title_full
     if volume is not _UNSET:
         row.volume = volume
     if issue is not _UNSET:
@@ -382,6 +402,8 @@ def update_work(
         row.language = language
     if note is not _UNSET:
         row.note = note
+    if accessed_date is not _UNSET:
+        row.accessed_date = accessed_date
 
     if title is not _UNSET or year is not _UNSET:
         row.title_year_key = _compute_title_year_key_or_none(row.title, row.year)
@@ -395,7 +417,84 @@ _SORT_COLUMNS = {
     "updated_at": Work.updated_at,
     "year": Work.year,
     "title": Work.title,
+    "container_title": Work.container_title,
+    # 「按作者排序」= 按第一作者的姓（用户 2026-10-19 定的规则）。排的是派生列
+    # first_author_sort，不是 authors_json——见 models.py 上那段注释。
+    "author": Work.first_author_sort,
 }
+
+
+# ── 搜索：把 caps/searchquery 解析出来的条件翻译成 SQL ────────────────────────
+
+#: 字段名 → 这个字段落在哪几列上。**这张表是"字段名到列"的唯一映射**：
+#: `caps/searchquery` 只认名字（它不该知道有哪些列），页面只认名字，翻译在这里。
+#: `journal` 落两列是因为短名和全称是两列（§29.1），用户搜哪个都该命中。
+_SEARCH_FIELD_COLUMNS = {
+    "title": ("title",),
+    "author": ("authors_text",),
+    "journal": ("container_title", "container_title_full"),
+    "abstract": ("abstract",),
+}
+
+#: 不带字段限定的词在哪几列里找（它们之间是 OR）。
+#: 含 `note` 是因为那是**记录自带的备注**（RIS 的 N1 之类），属于这条书目记录
+#: 的文本；用户自己写的笔记在 `domain/notes` 的另一张表上，这一层看不见——
+#: 那个要跨 domain 做 OR，是单独一轮的事（见 features/library_browse 的说明）。
+_UNQUALIFIED_COLUMNS = (
+    "title", "authors_text", "container_title", "container_title_full",
+    "abstract", "publisher", "note",
+)
+
+
+def _escape_like(text: str) -> str:
+    """用户打的 `%` 和 `_` 是字面量，不是通配符。
+
+    不转义的话搜一个 `%` 会匹配全库，而用户只是想找标题里带百分号的那篇。
+    """
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _term_condition(term: Term):
+    """一条搜索条件 → 一个 SQL 条件。
+
+    `phrase`（`"..."`）和普通词在这一层**都是包含匹配**，区别只发生在解析那一步：
+    短语不被空格拆开，所以 `"spatial omics"` 要求两个词连在一起，而
+    `spatial omics` 是两条各自独立的条件。
+
+    每一列都套 `coalesce(col, "")`：空列上 `NOT (col LIKE ...)` 的结果是 NULL，
+    会把那一行从**排除**条件里悄悄漏掉（SQL 三值逻辑）——用户写 `-review` 时
+    一篇没有标题的文献不该因为"标题是 NULL"就被滤掉。
+    """
+    if term.field == "year":
+        text = term.text.strip()
+        if text.isdigit():
+            return Work.year == int(text)
+        # 不是数字就按文本匹配（`year:202` 这种打到一半的前缀）。
+        return func.cast(func.coalesce(Work.year, 0), String).like(f"%{_escape_like(text)}%")
+
+    # **严格查表，不给未知字段兜底。** 兜底过一次：`caps.searchquery.FIELDS` 里
+    # 有个 `note`，这里没有对应映射，于是 `note:xxx` 静默退化成"全字段搜"——
+    # 用户以为在搜笔记，拿到的是一堆标题命中。现在 FIELDS 和这张表必须对齐，
+    # 对不齐就炸（`test_every_searchable_field_has_a_column_mapping` 钉着）。
+    names = _UNQUALIFIED_COLUMNS if term.field is None else _SEARCH_FIELD_COLUMNS[term.field]
+    pattern = f"%{_escape_like(term.text)}%"
+    return or_(
+        *(func.coalesce(getattr(Work, name), "").ilike(pattern, escape="\\") for name in names)
+    )
+
+
+def _apply_search(stmt, search: SearchQuery | None):
+    """把整条查询挂到 stmt 上。条件之间是 AND，排除项取反。
+
+    **没有 OR、没有括号**——那是 `caps/searchquery` 那一层的产品决定，这里只是
+    忠实翻译（见它的模块注释）。
+    """
+    if search is None or search.is_empty:
+        return stmt
+    for term in search.terms:
+        condition = _term_condition(term)
+        stmt = stmt.where(~condition if term.negated else condition)
+    return stmt
 
 
 def _filtered_works_stmt(
@@ -404,6 +503,8 @@ def _filtered_works_stmt(
     include_deleted: bool,
     deleted_only: bool = False,
     work_ids: Sequence[int] | None,
+    search: SearchQuery | None = None,
+    item_type: str | None = None,
 ):
     stmt = select(Work).where(Work.library_id == library_id)
     if deleted_only:
@@ -415,6 +516,13 @@ def _filtered_works_stmt(
         stmt = stmt.where(Work.deleted_at.is_(None))
     if work_ids is not None:
         stmt = stmt.where(Work.id.in_(work_ids))
+    # 空查询当"不过滤"——前端一个空搜索框不该变成"标题为空"这种荒谬条件。
+    stmt = _apply_search(stmt, search)
+    if item_type:
+        # 精确相等，不是包含匹配——`item_type` 是个枚举列（`caps.bibformats.ITEM_TYPES`），
+        # 用 ILIKE 会让 "article" 把 "journal-article" 也捞进来。空字符串/None 当
+        # "不过滤"，和 `title_query` 一致（页面上"全部类型"就是不带这个参数）。
+        stmt = stmt.where(Work.item_type == item_type)
     return stmt
 
 
@@ -425,6 +533,8 @@ def list_works(
     include_deleted: bool = False,
     deleted_only: bool = False,
     work_ids: Sequence[int] | None = None,
+    search: SearchQuery | None = None,
+    item_type: str | None = None,
     sort_by: str = "updated_at",
     sort_dir: str = "desc",
     limit: int | None = None,
@@ -449,6 +559,19 @@ def list_works(
     `[]`（不是 `None`）会查出一个空结果——这是"筛选条件交出一个空候选集"
     的正常情形，不是错误。
 
+    `search`——`caps.searchquery.parse_query()` 解析出来的结构化查询（自由词 /
+    精确短语 / 排除项 / 字段限定）。`None` 或空查询当不过滤。字段名到列的映射
+    在 `_SEARCH_FIELD_COLUMNS` / `_UNQUALIFIED_COLUMNS`，**那是本模块的职责**：
+    `caps/searchquery` 只认名字，不认识有哪些列。
+
+    它取代了原来的 `title_query`（只匹配标题的那个参数）——两个参数做几乎同一
+    件事必然漂。
+
+    `item_type`——按条目类型精确筛（`article` / `book` / …）。和 `title_query`
+    一样是本模块自己认识的真实列过滤。文献库页面的分面面板里 TYPE 那一组点下去
+    就走这里（见 `features/library_browse.list_library_page` 的 `item_type`）。
+
+
     Raises:
         ValueError: `sort_by` 不在已知列里，或 `sort_dir` 不是 asc/desc。
     """
@@ -459,9 +582,19 @@ def list_works(
         raise ValueError(f"sort_dir 必须是 asc 或 desc：{sort_dir!r}")
 
     stmt = _filtered_works_stmt(
-        library_id=library_id, include_deleted=include_deleted, deleted_only=deleted_only, work_ids=work_ids
+        library_id=library_id,
+        include_deleted=include_deleted,
+        deleted_only=deleted_only,
+        work_ids=work_ids,
+        search=search,
+        item_type=item_type,
     )
-    stmt = stmt.order_by(column.desc() if sort_dir == "desc" else column.asc())
+    # 次序永远带上 id：主排序列几乎都不唯一（同一年、同一期刊、同一个姓的
+    # 一堆文献），只按它排的话两次查询的相对顺序由数据库自己决定，**分页会
+    # 漏记录也会重复记录**（同一条可能既在第 1 页又在第 2 页）。这是加作者
+    # 排序之前就有的毛病，只是姓氏比年份更容易撞，顺手一起钉住。
+    primary = column.desc() if sort_dir == "desc" else column.asc()
+    stmt = stmt.order_by(primary, Work.id.asc())
     if offset is not None:
         stmt = stmt.offset(offset)
     if limit is not None:
@@ -476,6 +609,8 @@ def list_work_ids(
     include_deleted: bool = False,
     deleted_only: bool = False,
     work_ids: Sequence[int] | None = None,
+    search: SearchQuery | None = None,
+    item_type: str | None = None,
 ) -> list[int]:
     """只返回裸 `id`，不组装 `WorkDTO`——同 `domain.folders.list_work_ids_in_folder`
     / `domain.tags.list_work_ids_for_tag` 的命名和用意：`features/library_browse`
@@ -484,7 +619,12 @@ def list_work_ids(
     调用方只拿它去做集合运算（交集/传给别的函数当过滤条件),顺序没有意义。
     """
     stmt = _filtered_works_stmt(
-        library_id=library_id, include_deleted=include_deleted, deleted_only=deleted_only, work_ids=work_ids
+        library_id=library_id,
+        include_deleted=include_deleted,
+        deleted_only=deleted_only,
+        work_ids=work_ids,
+        search=search,
+        item_type=item_type,
     )
     return list(db.scalars(stmt.with_only_columns(Work.id)))
 
@@ -496,13 +636,206 @@ def count_works(
     include_deleted: bool = False,
     deleted_only: bool = False,
     work_ids: Sequence[int] | None = None,
+    search: SearchQuery | None = None,
+    item_type: str | None = None,
 ) -> int:
     """配 `list_works` 同一套过滤条件的计数,给分页算总页数/"筛选总数"用,
     不需要先把一整页数据取出来再 `len()`。"""
     stmt = _filtered_works_stmt(
-        library_id=library_id, include_deleted=include_deleted, deleted_only=deleted_only, work_ids=work_ids
+        library_id=library_id,
+        include_deleted=include_deleted,
+        deleted_only=deleted_only,
+        work_ids=work_ids,
+        search=search,
+        item_type=item_type,
     )
     return db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
+
+
+def count_works_by_item_type(
+    db: Session,
+    *,
+    library_id: int,
+    include_deleted: bool = False,
+    deleted_only: bool = False,
+    work_ids: Sequence[int] | None = None,
+    search: SearchQuery | None = None,
+) -> dict[str, int]:
+    """配 `list_works` 同一套过滤条件，按 `item_type` 分组计数——库页面筛选
+    分面的 TYPE 大类用，不用先把整批 `WorkDTO` 搬进内存再数一遍。"""
+    stmt = _filtered_works_stmt(
+        library_id=library_id,
+        include_deleted=include_deleted,
+        deleted_only=deleted_only,
+        work_ids=work_ids,
+        search=search,
+    )
+    grouped = stmt.with_only_columns(Work.item_type, func.count()).group_by(Work.item_type)
+    return dict(db.execute(grouped).all())
+
+
+def duplicate_work(db: Session, work_id: int) -> WorkDTO:
+    """复制一条文献的**本体字段**，返回新建的那条。
+
+    复制的是 `works` 这一张表上的标量字段（类型/标题/作者/年月日/期刊短名与
+    全称/卷期页/出版商/摘要/语言/备注/访问日期）。三件刻意不做的事：
+
+    1. **不复制标识符**（DOI/PMID/…）。`work_identifiers` 上有
+       `UNIQUE(library_id, scheme, value_norm)`——同一个库里同一个 DOI 只能
+       属于一条记录，复制过去必然撞约束。而且这是对的：两条记录共享一个 DOI
+       本身就是矛盾的，副本要么是另一版（该有自己的 DOI）要么是待合并的重复项
+       （该在查重页里被合掉）。
+    2. **不改标题**（不加"（副本）"后缀）。Paperpile 的 Make a copy 做出来就是
+       一条一模一样的记录，于是它立刻出现在查重页里——那正是用户要的："我想在
+       这条基础上改点什么，改完它们俩的关系由我决定"。替他改标题是替他做决定。
+    3. **不碰标签/文件夹/笔记/附件**——那些是别的 domain 的表，本模块不认识。
+       要不要一起复制是编排决定，由调用方（app 层）组合。
+
+    `starred` 也不复制：收藏是"我关注这一条"，不是这条记录的属性。
+    """
+    row = db.get(Work, work_id)
+    if row is None:
+        raise WorkNotFound(f"文献不存在：{work_id}")
+    return create_work(
+        db,
+        library_id=row.library_id,
+        item_type=row.item_type,
+        title=row.title,
+        authors=tuple(_person_from_dict(a) for a in row.authors_json),
+        year=row.year,
+        month=row.month,
+        day=row.day,
+        container_title=row.container_title,
+        container_title_full=row.container_title_full,
+        volume=row.volume,
+        issue=row.issue,
+        pages=row.pages,
+        publisher=row.publisher,
+        abstract=row.abstract,
+        language=row.language,
+        note=row.note,
+        accessed_date=row.accessed_date,
+    )
+
+
+#: 「元数据不完整」的标准（用户 2026-10-19 定的）：**这条记录引用不出来**。
+#:
+#: 四项任一成立就算不完整：没有作者 / 没有年份 / 没有标题 / 期刊论文没有期刊名。
+#: 这四项是 APA、Vancouver、BibTeX 都绕不过去的，缺了就真的拼不出一条引用，
+#: 而且「自动更新元数据」（Crossref/PubMed）正好能把它们补上——所以这个分面
+#: 筛出来的每一条都是**可操作**的。
+#:
+#: ★ 刻意**不**算进来的，以及为什么（都拿库里的真实数据量过）：
+#:
+#: - **摘要**：book / thesis 这些类型本来就没有摘要，而且大部分导入路径都不带
+#:   摘要。实测把它算进去会标出 100% 的文献——一个标出全部的分面没有任何信息量。
+#: - **卷号 / 期号 / 页码**：在线优先出版和预印本本来就没有，同样实测 100%。
+#: - **DOI / PMID**：书籍、预印本、会议论文常常本来就没有 DOI，标成"不完整"是
+#:   冤枉它。"有没有标识符"回答的是另一个问题（"哪些没法自动更新"），不是
+#:   "哪些元数据缺了"。
+#:
+#: 改这个标准的时候记住它有两个消费者：这个函数（筛选 + 计数）和模板里那行
+#: 说明文字（告诉用户"不完整"指什么）。两处要一起改，不然用户看到的解释和
+#: 实际筛出来的东西对不上。
+#: 「这条记录填了多少元数据」数的是哪些字段。**只数 works 行自己的字段**，
+#: 刻意不数标识符、附件、标签、文件夹、笔记——合并的时候那些都会被搬到留下
+#: 的那一篇上（`features/dedupe_review.merge_works`），所以它们不管选谁都不会
+#: 丢；把它们算进来，这个分数就在回答一个与这个决定无关的问题。
+#:
+#: 也刻意不数 `starred`：那是**用户意图**，不是元数据，没有"以谁为准"可言。
+#: 不数 `title_year_key`（派生的）、不数 `item_type`（永远有值）。
+METADATA_FIELDS = (
+    "title", "authors", "year", "month", "day",
+    "container_title", "container_title_full",
+    "volume", "issue", "pages", "publisher",
+    "abstract", "language", "note", "accessed_date",
+)
+
+
+def metadata_field_count(work: WorkDTO) -> int:
+    """这条记录在 `METADATA_FIELDS` 里填了几个（空串/空元组/None 都算没填）。
+
+    ★ 和 `list_work_ids_incomplete` 是**两个问题**，不要合并：那一个答的是
+    「这条够不够用」（一个阈值判断，给侧栏那个二元分面用），一个布尔值没法
+    在两条都"完整"的记录之间排序；这一个答的是「两条之间谁填得多」，而一个
+    计数也答不了「这条能不能用」（15 个琐碎字段都填了但没有标题，照样不完整）。
+
+    第一个消费方是 `exe?cmd=merge&keep=fullest`：合并会把另一篇彻底删掉，而
+    **选错 keep 真正会丢的就只有 works 行自己这些字段**（别的都搬过去了），
+    所以"留字段最全的那篇"是这个决定唯一有理由的默认。
+    """
+    filled = 0
+    for name in METADATA_FIELDS:
+        value = getattr(work, name)
+        if value is None:
+            continue
+        if isinstance(value, str) and not value.strip():
+            continue
+        if isinstance(value, tuple) and not value:
+            continue
+        filled += 1
+    return filled
+
+
+INCOMPLETE_REASON = "缺作者、年份、标题，或者期刊论文缺期刊名"
+
+
+def list_work_ids_incomplete(db: Session, *, library_id: int) -> set[int]:
+    """这个库里元数据不完整的 work_id——标准见 `INCOMPLETE_REASON` 上面那段。
+
+    形状和 `list_work_ids_starred` / `domain.attachments.list_work_ids_with_pdf`
+    一致（整库范围、返回 set、不带别的筛选条件），这样
+    `features/library_browse` 的二元分面机制能原样用它。包含已软删的：回收站
+    视图下同样要能筛。
+
+    判定全部在 SQL 里做，没有把行拉回 Python——这个分面每次渲染列表页都要算
+    两个计数（不完整/完整）。`authors_json` 用的是"是不是空列表"而不是
+    `json_array_length`：后者 SQLite 有、别的后端未必，而空列表在三种写入路径
+    （create_work / update_work / 导入）里都是同一个 `[]`。
+    """
+    blank_title = func.coalesce(func.trim(Work.title), "") == ""
+    no_authors = func.coalesce(Work.authors_json, "[]").in_(("[]", "", "null"))
+    no_year = Work.year.is_(None)
+    journal_without_name = and_(
+        Work.item_type == "journal_article",
+        func.coalesce(func.trim(Work.container_title), "") == "",
+    )
+    stmt = select(Work.id).where(
+        Work.library_id == library_id,
+        or_(no_authors, no_year, blank_title, journal_without_name),
+    )
+    return set(db.scalars(stmt))
+
+
+def list_work_ids_starred(db: Session, *, library_id: int) -> set[int]:
+    """这个库里被收藏的 work_id。
+
+    形状刻意和 `domain.attachments.list_work_ids_with_pdf` /
+    `domain.notes.list_work_ids_with_notes` 一致（整库范围、返回 set、不带别的
+    筛选条件），这样 `features/library_browse` 的二元分面机制能原样用它——
+    收藏在产品上是侧栏的一个入口，在实现上就是**第五个二元分面**，不需要再
+    往 `list_works`/`count_works` 上加一个参数、也不需要给 `ListState` 加第十个
+    字段。包含已软删的：回收站视图下"收藏"同样要能筛。
+    """
+    stmt = select(Work.id).where(Work.library_id == library_id, Work.starred.is_(True))
+    return set(db.scalars(stmt))
+
+
+def set_work_starred(db: Session, work_id: int, *, starred: bool) -> WorkDTO:
+    """收藏/取消收藏。幂等——重复设成同一个值不报错，也不动 `updated_at`
+    之外的任何东西。
+
+    刻意**不是** toggle：toggle 的语义依赖"现在是什么状态"，而页面上那颗星是
+    从一屏可能已经过期的 HTML 上点的，两次快速点击或者两个标签页同时点，
+    toggle 的结果取决于到达顺序。显式传目标值则是幂等的，重复点一下不会把
+    刚收藏的又取消掉。
+    """
+    row = db.get(Work, work_id)
+    if row is None:
+        raise WorkNotFound(f"文献不存在：{work_id}")
+    row.starred = starred
+    db.flush()
+    return _work_dto(row)
 
 
 def soft_delete_work(db: Session, work_id: int) -> None:

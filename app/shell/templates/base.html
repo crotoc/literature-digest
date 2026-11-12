@@ -26,8 +26,275 @@
     {% include "_nav.html" %}
   {% endblock %}
   <main class="{% block container_class %}container{% endblock %}">
-    {% block content %}{% endblock %}
+    {% block sidebar %}{% endblock %}
+    <div class="page-main">
+      {% block content %}{% endblock %}
+    </div>
   </main>
+  <script>
+  /* ── 全站统一的扩展唤醒 ──────────────────────────────────────────────────
+   *
+   * 任何页面发出的 POST 成功之后，喊一声叫醒浏览器扩展（装了的话），不等它
+   * 自己最多 30 秒的闹钟才发现新任务。`cs-wakeup.js` 只认这一句固定口令
+   * （`postMessage` 里 `{source, type}`），没装扩展/没配置服务器地址时这句
+   * 没人听，静默无害。
+   *
+   * 包在 `window.fetch` 这一层、按 method 判断，不是在每个按钮的处理函数里
+   * 各自调一次：以后新加的按钮自动具备这个行为，不需要记得接。只认 POST——
+   * GET 全是轮询读状态（`/fulltext/states`、`/activity`），不该每次都唤醒一次
+   * 扩展，否则等于把页面自己的轮询间隔转嫁给了扩展。
+   *
+   * **不看 `response.ok`。** 卡片上这几个表单都是 `redirect:'manual'` 提交给
+   * 一条正常返回 303 的路由（给没开 JS 的访问方式兜底）——`redirect:'manual'`
+   * 撞上真的重定向时，fetch 规范规定这个响应是 opaqueredirect 类型，`ok`
+   * 恒为 `false`。按 `ok` 判断等于这条唤醒从来没对这些表单生效过。服务端的
+   * 动作（建 job/切状态）在响应送回来之前就已经做完了，只要 fetch 没抛网络
+   * 错误，就值得喊一声。
+   */
+  (function () {
+    var nativeFetch = window.fetch;
+    if (!nativeFetch) { return; }
+    function methodOf(input, init) {
+      if (init && init.method) { return String(init.method).toUpperCase(); }
+      if (input && input.method) { return String(input.method).toUpperCase(); }
+      return "GET";
+    }
+    window.fetch = function (input, init) {
+      var isPost = methodOf(input, init) === "POST";
+      return nativeFetch.apply(window, arguments).then(function (response) {
+        if (isPost) {
+          window.postMessage({ source: "literature-digest", type: "poll_now" }, window.location.origin);
+        }
+        return response;
+      });
+    };
+  })();
+
+  /* ── 全站唯一的轮询调度器 ────────────────────────────────────────────────
+   *
+   * ## 它替掉了什么
+   *
+   * 原来有三套各自为政的轮询：取件状态（4000ms，空转 3 轮就停）、批量点评进度
+   * （4000ms，`!running` 就停、然后整页 reload）、按模板改名（1500→3000ms，
+   * `!d.running` 就停）。三套的间隔不一样、停止规则不一样，而**三个都没看
+   * `document.hidden`** —— 你切到别的标签页去干活，这边照样每三四秒打一次库。
+   *
+   * 「轮询该怎么跑」是一个问题，所以只该有一个住处。这里就是那个住处：
+   * 一个定时器、一套退避、一套停止判据、一处可见性判断。各个页面只提供
+   * **探针**（去问什么、怎么把答案画到页面上），不自己管节奏。
+   *
+   * ## 探针的约定
+   *
+   *   window.__poll.register(name, fn)
+   *
+   * `fn()` 返回一个 Promise，解析成：
+   *   - 一个**指纹字符串** —— 这一轮问到了东西，串变了就说明有进展；
+   *   - `null` —— 这一轮没什么可盯的（没有未终态的任务 / 这一页没有要跟的卡片）。
+   *
+   * 全部探针都回 `null` 就停，不留定时器。
+   *
+   * ## ★★ pin：探针可以说「我还没完事，别停」
+   *
+   *   window.__poll.pin(name, true|false)
+   *
+   * 指纹那套（见下）在「一篇在同一步上停十几秒 / 刚失败等着到点清空」时不可靠：
+   * 指纹连 3 轮没变、或某一轮探针恰好回 `null`，调度器就把轮询停了，卡片冻在旧
+   * 状态只能手刷（2026-11-09 用户撞上的那个）。所以给探针一张**明确的票**：每轮
+   * 自己判断"这一篇还在动 / 还没到清空点"，是就 `pin(name, true)`。只要还有一张
+   * 票在，调度器既不吃「连 3 轮不变」也不吃「这一轮全回 null」，一直盯到探针自己
+   * 把票撤了（`pin(name, false)`）。盯着的时候退避封顶在 STEADY，不爬到 MAX，好
+   * 及时看到状态落定。没有任何 pin 时，行为和下面这套一字不差。
+   *
+   * ## ★ 停止判据是「连着几轮没变化」，不是「还有没有在跑」
+   *
+   * 后者停不下来：一条 `awaiting_extension` 的取件任务会在 `running` 上停**好几
+   * 天**（它在等用户去浏览器里点一下），拿"还在跑"当判据的话这个页面会一直打
+   * 服务端。而「指纹没变」同时覆盖两种情况：跑完了，和卡住了——卡住的那条该进
+   * 待处理栈让人去处理，不该靠轮询盯着。
+   *
+   * ## 退避
+   *
+   * 有变化就回到 STEADY（4000ms，和原来三套里最常用的那个一样，所以正在跑的时候
+   * 请求数不比原来多）；没变化就翻倍到 MAX（15000ms）；用户刚点了什么就
+   * `kick()`，先快跑一轮（FAST）再落回 STEADY。
+   */
+  window.__poll = (function () {
+    var FAST = 1000, STEADY = 4000, MAX = 15000, GIVE_UP_AFTER = 3;
+
+    var probes = [];
+    var timer = null;
+    var delay = STEADY;
+    var unchanged = 0;
+    var last = {};
+    /* 「别停」票：探针每轮可以 pin(name, true/false) 声明"我这一篇还没落定"。
+       只要有一张票在，调度器就不许停——既不吃「连 3 轮不变」那条，也不吃
+       「这一轮全回 null」那条。见下 tick 和 docstring 的「## ★★ pin」。 */
+    var pins = {};
+
+    function pinned() {
+      for (var k in pins) { if (pins[k]) { return true; } }
+      return false;
+    }
+
+    function arm(ms) {
+      if (timer) { clearTimeout(timer); }
+      timer = setTimeout(tick, ms === undefined ? delay : ms);
+    }
+
+    function tick() {
+      timer = null;
+      /* 页面不可见就不问。visibilitychange 会把它叫回来，所以这不是"漏掉一轮"，
+         是"回来再问"。 */
+      if (document.hidden) { return; }
+      Promise.all(probes.map(function (probe) {
+        return Promise.resolve()
+          .then(probe.fn)
+          .then(function (fp) { return { name: probe.name, fp: fp }; })
+          /* 网断了就当这一轮没问到，下一轮再试，不编一句"失败了"。 */
+          .catch(function () { return { name: probe.name, fp: null }; });
+      })).then(function (results) {
+        var live = 0, changed = false;
+        results.forEach(function (r) {
+          if (r.fp === null || r.fp === undefined) { return; }
+          live += 1;
+          if (last[r.name] !== r.fp) { changed = true; last[r.name] = r.fp; }
+        });
+        /* ★★ pin 覆盖两条停法。没有 pin 时行为和原来一字不差。
+           - 有 pin：永远续约，且盯着的时候不退到 MAX（卡在 STEADY，好及时看到
+             `fetching` 落定 / 失败卡片到 60 秒该清空）。指纹变不变只影响要不要
+             退避，不再决定生死。
+           - 无 pin：全回 null 当场停（line「!live」）、连 3 轮不变也停——原样。
+           病史：没有 pin 之前，一篇 `fetching` 几分钟、或刚失败等着 60 秒清空时，
+           指纹若连 3 轮没变、或某一轮探针恰好回 null，调度器就停了，卡片冻在旧
+           状态，只能手动刷新（2026-11-09 用户撞上）。顶指纹的老办法不可靠，换成
+           这张明确的「别停」票。 */
+        var keep = pinned();
+        if (!live && !keep) { delay = STEADY; unchanged = 0; return; }
+        if (changed) { unchanged = 0; delay = STEADY; }
+        else { unchanged += 1; delay = Math.min(delay * 2, MAX); }
+        if (keep) { delay = Math.min(delay, STEADY); arm(); }
+        else if (unchanged < GIVE_UP_AFTER) { arm(); }
+      });
+    }
+
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden && timer === null && (pinned() || unchanged < GIVE_UP_AFTER)) {
+        delay = STEADY;
+        arm(FAST);
+      }
+    });
+
+    return {
+      register: function (name, fn) { probes.push({ name: name, fn: fn }); },
+      /* 用户刚点了什么 → 先快跑一轮。也是页面加载时那一次的入口。 */
+      kick: function () { unchanged = 0; delay = STEADY; arm(FAST); },
+      /* 探针用：声明「这一篇还没落定，别停」。票一投上，若调度器已经停了就
+         就地唤醒（否则死着的调度器永远跑不到那个探针去投票）。 */
+      pin: function (name, on) {
+        pins[name] = !!on;
+        if (on && timer === null && !document.hidden) { delay = STEADY; arm(FAST); }
+      },
+      /* 测试/探针用：当前的节奏，好断言退避真的生效了。 */
+      state: function () { return { delay: delay, unchanged: unchanged, armed: timer !== null, pinned: pinned() }; }
+    };
+  })();
+
+  /* ── 扩展 → 网页：job 有进展就立刻查一次，不等轮询的下一轮 ──────────────
+   *
+   * 和上面「全站统一的扩展唤醒」是反方向的同一条通道：那边是网页点了什么就
+   * 喊扩展立刻去问 `/pending`；这边是扩展那头的 job 有了进展（拿到字节/撞
+   * 墙上报），`background.js` 的 `notifyOpenTabs()` 经 `cs-wakeup.js` 转发
+   * 一条 `postMessage` 过来，这里收到就直接 `kick()`。
+   *
+   * 消息只是"该查一次了"的信号，不带任何状态——`/fulltext/states` 仍然是
+   * "卡片现在该显示什么"唯一的住处，查到之后由取件探针自己的逻辑渲染。
+   * 没装扩展/这条消息没到的话轮询本身还是会在退避周期内发现同一个变化，
+   * 这里只是把平均延迟从几秒压到近乎即时，不是正确性的唯一来源。
+   */
+  window.addEventListener('message', function (event) {
+    if (event.source !== window) { return; }
+    var data = event.data;
+    if (!data || data.source !== 'literature-digest' || data.type !== 'job_progress') { return; }
+    window.__poll.kick();
+  });
+
+  /* ── 后台任务横幅：全站唯一的「有什么还在跑」 ──────────────────────────
+   *
+   * 数据源是 `GET /activity`（`app/pages/activity`），它不认 kind，所以往
+   * `app/worker/registry._TABLE` 加一行之后这里一个字都不用改。
+   *
+   * ★ 为什么这一句话不在服务端整页渲染时就写好：`base.html` 的上下文是启动时
+   * 装进 `templates.env.globals` 的**静态**值（`nav_items`），没有按请求注入的
+   * 机制。要在每个页面上渲染它就得让每个页面的 context 各算一遍——那就是 N 个
+   * 住处。代价是每次打开页面多一个很轻的请求（两条走索引的查询）；没有任何
+   * 任务在跑时它回空、探针回 null、调度器当场停住，不留定时器。
+   *
+   * 这个代价里包括**登录页**：它也 extends base.html，所以也会问一次，拿一个
+   * 401 然后停住。知道而不治，因为治它要么给 base.html 加一条按请求注入的
+   * "登录了没"（新机制），要么让每个页面的 context 各报一遍（N 个住处）——
+   * 为了省一个 401 不值得。（公开分享页不受影响：它自己覆盖了 nav 这个 block。）
+   */
+  (function () {
+    var box = document.getElementById('activity-banner');
+    if (!box) { return; }
+    var hadJobs = false;
+    /* 这一波后台任务里都出现过哪些 kind。跑完了把这份交给 `__onBackgroundWorkDone`，
+       好让页面自己判断"要不要整页刷"——有的 kind（取全文）卡片已经就地更新了，
+       刷了只会白闪一下、还丢滚动位置（2026-11-09 用户要去掉的）。 */
+    var seenKinds = {};
+
+    window.__poll.register('activity', function () {
+      /* 文献库页会把当前库的 id 放在 `window.__libraryId` 上（它的脚本在这段之前
+         跑）。带上它，去重那一类才会出现——那一类是**按库**的（§81）。别的页面
+         没有这个全局，就只拿按账号的那部分。 */
+      var url = window.__libraryId ? '/activity?library=' + encodeURIComponent(window.__libraryId) : '/activity';
+      return fetch(url, { credentials: 'same-origin', headers: { 'Accept': 'application/json' } })
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (data) {
+          /* 401/500：别把错误当进度显示（和 /settings/logs/fragment 同一条，§33.6）。 */
+          if (!data) { return null; }
+          /* 一个请求两个答案（§80）：running = 后台在跑的，attention = 在等你的。
+             徽章因此**不需要自己的轮询**。 */
+          var running = data.running || { text: '', jobs: [] };
+          var jobs = running.jobs || [];
+          /* textContent，不是 innerHTML：这句话里有任务数和失败数，而且以后可能
+             带上文献标题——拼 HTML 就是给自己开一个注入口。 */
+          box.textContent = running.text || '';
+          box.hidden = !running.text;
+          /* 栈那边：这一层**只负责把答案放下**，画不画、画成什么样是文献库页的事
+             （③.3）。没人接的时候这两行什么都不做。 */
+          window.__attention = data.attention || { count: 0, categories: [] };
+          if (typeof window.__onAttentionChanged === 'function') {
+            window.__onAttentionChanged(window.__attention);
+          }
+          if (!jobs.length) {
+            if (hadJobs && typeof window.__onBackgroundWorkDone === 'function') {
+              /* 刚才还有、现在没了 → 这一页上服务端渲染出来的东西（点评、补上的
+                 元数据）该换成新的。**做什么由各个页面自己定**：文献库页要重画
+                 列表，设置页有自己的卡片探针、什么都不用做。横幅这一层不认页面。
+                 把"这一波都有哪些 kind"交给页面，让它自己判断要不要整页刷
+                 （取全文那种就地更新了的，页面会选择不刷，见其 handler）。 */
+              window.__onBackgroundWorkDone(Object.keys(seenKinds));
+            }
+            hadJobs = false;
+            seenKinds = {};
+            return null;
+          }
+          hadJobs = true;
+          jobs.forEach(function (j) { if (j && j.kind) { seenKinds[j.kind] = true; } });
+          return data.fingerprint || '';
+        });
+    });
+
+    window.__poll.kick();
+  })();
+  </script>
+  {# ★ body_end 必须排在上面那段 `window.__poll` 定义之后：页面在 body_end 里
+     通过 `window.__poll.register(...)` 挂自己的探针（文献库页的取件探针就在这里），
+     定义得先于使用。以前 body_end 在定义之前，取件探针那句 register 撞上
+     `undefined.register` 当场抛错，整段取件脚本（探针 + 取件表单的乐观提示）全
+     不注册——卡片于是只有整页渲染那一次有状态字、永远不自更新，必须手刷
+     （2026-11-09 用户「文章tab不会自己更新自己」的真因）。#}
   {% block body_end %}{% endblock %}
 </body>
 </html>

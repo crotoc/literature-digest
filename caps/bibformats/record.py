@@ -4,7 +4,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import unicodedata
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -56,6 +57,28 @@ class Person:
 
 
 @dataclass(frozen=True)
+class FileRef:
+    """记录**随身带的一个文件**：Zotero 导出时 `file = {...}` 里的一项。
+
+    放在共用模型这一层（而不是某个 parser 里），是因为**读和写在两个不同的
+    feature 里**：`features/importing` 要读它去 zip 里取字节，
+    `features/exporting` 要写它好让导出的包能再导回来。而 features 之间
+    禁止互相 import——不下沉到这儿就得抄两份，必然漂。
+
+    各格式的编解码在各自的 parser 里（BibTeX 的 `file`、RIS 的 `L1` 形状
+    完全不一样）；这里只定"一个随身文件有哪三件事"。
+
+    `path` 是**压缩包内的相对路径**，也可能是导出那台机器上的绝对路径
+    （用户没勾 Export Files 的时候 Zotero 写的就是绝对路径）——这里不判断，
+    对不上就是对不上，由调用方报给用户。
+    """
+
+    title: str = ""
+    path: str = ""
+    media_type: str = ""
+
+
+@dataclass(frozen=True)
 class Record:
     """一条文献记录，三种格式的解析器和序列化器共用的中间表示。
 
@@ -72,6 +95,10 @@ class Record:
     month: int | None = None
     day: int | None = None
     container_title: str | None = None
+    #: 期刊/书名的**全称**。短名在 `container_title`。
+    #: Vancouver 要缩写、APA 要全称，同一条记录两种都得能出；只有一个名字的
+    #: 时候它放在 `container_title`，这里是 None（不猜缩写的展开）。
+    container_title_full: str | None = None
     volume: str | None = None
     issue: str | None = None
     pages: str | None = None
@@ -84,6 +111,9 @@ class Record:
     abstract: str | None = None
     language: str | None = None
     note: str | None = None
+    #: 访问日期（"哪天看到这个网页的"）。自由文本，可能只有年或年月——
+    #: 三种格式给过来的形态不统一，用户手填也可能不完整。
+    accessed_date: str | None = None
     extra: Mapping[str, Any] = field(default_factory=dict)
 
 
@@ -139,3 +169,67 @@ def join_pages(start: str | None, end: str | None) -> str | None:
     if start and end:
         return f"{start}-{end}"
     return start or end or None
+
+
+def authors_search_text(authors: Sequence[Person]) -> str:
+    """把作者列表压成一条可以 `ILIKE` 的可读串：`"Zhao, Qing; Wang, F"`。
+
+    和 `first_author_sort_key` 的分工：那条给 `ORDER BY`，只取第一作者的姓，
+    而且折叠过（casefold + 去变音符号）；这条给搜索，**全部作者、不折叠**。
+
+    不折叠是刻意的：用户是照着卡片上看到的名字搜的。代价是搜 `Muller` 搜不到
+    `Müller`——真要做到那一步得把查询词和这一列用同一个函数折叠，那是另一轮
+    （而且会让这一列不再可读，排查问题时看不出存的是谁）。
+
+    每个人按"能拿来找人的最像名字的东西"降级，和排序键同一套规则：
+    `family, given` → `literal` → `given`。
+    """
+    pieces: list[str] = []
+    for person in authors:
+        if person.family:
+            full = f"{person.family}, {person.given}".strip().rstrip(",")
+            pieces.append(full if person.given else person.family)
+        elif person.literal:
+            pieces.append(person.literal)
+        elif person.given:
+            pieces.append(person.given)
+    return "; ".join(pieces)
+
+
+def first_author_sort_key(authors: Sequence[Person]) -> str:
+    """把作者列表压成一条可以直接 `ORDER BY` 的字符串：**第一作者的姓**。
+
+    这是"按作者排序"的全部定义（用户 2026-10-19 定的规则）。放在 caps 这一层
+    是因为它是关于 `Person` 的纯计算，不涉及任何存储——`domain/works` 只负责在
+    写入时把结果存进派生列。
+
+    取哪个字段，按"这个人能拿来排序的最像姓的东西"降级：
+
+    1. `family`——正常解析出来的姓。
+    2. `literal`——机构作者（"World Health Organization"）或者解析器拆不开的
+       整串名字。这时候整串就是排序依据，没有更好的选择。
+    3. `given`——只有名没有姓的（少见，但 RIS 里真的有）。用它总比把这条记录
+       甩到列表尽头好。
+
+    归一化做两件事，都是为了**让顺序不依赖数据库的 collation**（SQLite 默认
+    对非 ASCII 是逐字节比较，Postgres 看 locale，不归一化的话同一个库换个
+    后端顺序就变了）：
+
+    - `casefold()`：大小写不敏感。
+    - 去掉变音符号（NFKD 之后丢掉组合字符）：`Ångström` 排在 A 里而不是 Z
+      后面，`Müller` 和 `Muller` 挨着。这是图书馆目录的惯例排法。
+
+    没有作者就返回空串——空串在升序里排最前面。这是诚实的位置（"不知道作者"
+    确实不该假装排在某个字母里），而且用户点一下方向箭头就能把它们甩到末尾。
+    """
+    if not authors:
+        return ""
+    person = authors[0]
+    raw = person.family or person.literal or person.given or ""
+    return _fold_for_sort(raw)
+
+
+def _fold_for_sort(raw: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", raw.strip())
+    stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return stripped.casefold()

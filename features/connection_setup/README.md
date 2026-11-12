@@ -6,8 +6,11 @@
 凭据）。`domain/connections` 本身是四种 kind（`ai_profile` /
 `telegram_destination` / `source_credential` / `download_proxy`）共用的
 一张表，但"怎么管理某一种 kind"是业务知识，不是 `domain/connections` 该
-知道的——E2/E4/E5 阶段的 `ai_enrichment`/`delivery`/`fulltext` 会各自开
-一份同构但独立的管理模块，不在这里提前实现。
+知道的——所以每种 kind 各有一份同构但独立的管理模块。**到 2026-10-23 已经
+各就各位**：`ai_profile` 在 `features/ai_enrichment`、`download_proxy` 在
+`features/fulltext`（§52）、`smtp` 在 `features/mail_delivery`（§33/§53）。
+`telegram_destination` 仍然是个**有数据面、没有任何 feature 管它**的保留值
+（原来那个 `features/delivery` 因为零引用在 2026-10-16 删了）。
 
 ## 对外表面
 
@@ -84,5 +87,6 @@ delete/set_default/check_connection）都先确认这条连接确实是
 
 - **不负责"账号默认值的全局展示/设置页分区拼装"**：那是 `app/pages/
   settings` 的事，本模块只提供数据和操作。
-- **`ai_profile`/`telegram_destination`/`download_proxy` 三种 kind 的
-  管理一概不做**：留给 E2/E4/E5 阶段对应的 feature。
+- **别的 kind 一概不管**：`ai_profile` 归 `features/ai_enrichment`、
+  `download_proxy` 归 `features/fulltext`、`smtp` 归 `features/mail_delivery`；
+  `telegram_destination` 现在没有任何 feature 管（见开头那段）。

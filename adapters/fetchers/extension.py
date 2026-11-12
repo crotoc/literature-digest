@@ -26,6 +26,18 @@ class Command:
     url: str = ""
     hint: str = ""  # "gotcha" 等提示
     reason: str = ""
+    # `open_visible` 专用：标签页自己导航到哪个地址算"人弄完了"（host 里含有
+    # 这段子串就算命中）。给了这个字段，扩展不用等下一轮闹钟才去后台复查——
+    # 它订阅这个标签页的 `chrome.tabs.onUpdated`，URL 一变就立刻复查+收尾。
+    # 空字符串 = 不订阅，照旧靠轮询（见 `features/fulltext.REASON_PROXY_LOGIN`
+    # 定义处关于 Paperpile `page-proxy.js` 怎么做的那段说明）。
+    watch_pattern: str = ""
+    # `open_visible` 专用，人机验证那条路：挡住这篇的验证码是哪一家
+    # （`classify_observation` 记下的 `challenge_type`，比如 `"ElsevierCra"`）。
+    # 扩展认得这一家就订阅 `chrome.cookies.onChanged`，清关 cookie 一出现
+    # 立刻拿标签页当前地址取字节。空字符串/认不出就退回按标签页当前地址
+    # 背景重爬的兜底（见 `extension/background.js` 的 `runCommand`）。
+    challenge_type: str = ""
 
 
 @dataclass

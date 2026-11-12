@@ -39,6 +39,7 @@ def update_metadata(
     month: Any = _UNSET,
     day: Any = _UNSET,
     container_title: Any = _UNSET,
+    container_title_full: Any = _UNSET,
     volume: Any = _UNSET,
     issue: Any = _UNSET,
     pages: Any = _UNSET,
@@ -46,6 +47,7 @@ def update_metadata(
     abstract: Any = _UNSET,
     language: Any = _UNSET,
     note: Any = _UNSET,
+    accessed_date: Any = _UNSET,
 ) -> UpdateMetadataResult:
     """编辑元数据；标题或年份变了就重新扫一遍疑似重复候选池。
 
@@ -71,6 +73,7 @@ def update_metadata(
         "month": month,
         "day": day,
         "container_title": container_title,
+        "container_title_full": container_title_full,
         "volume": volume,
         "issue": issue,
         "pages": pages,
@@ -78,6 +81,7 @@ def update_metadata(
         "abstract": abstract,
         "language": language,
         "note": note,
+        "accessed_date": accessed_date,
     }
     kwargs = {name: value for name, value in candidates.items() if value is not _UNSET}
 

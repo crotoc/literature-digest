@@ -1,0 +1,212 @@
+{#- 列表区：排序+计数行 / 卡片列表 / 取件历史 / 分页。
+
+    **单独一个片段，是为了批量操作能只换这一块**（`app/pages/library/fragments.py`）。
+    切在这里而不是切得更细，理由是一次批量操作几乎必然同时改动这几样：
+    卡片本身、"共 N 篇"、分面计数、总页数。分开换要维护"哪个操作影响哪几块"
+    的对应表，而那张表每加一个操作都要改。
+
+    **工具栏刻意留在外面**：它的内容和批量操作结果无关（标签▾ 的三态列表
+    本来就是展开时另外 fetch 的，文件夹▾ 的列表只有内联新建会改），留在外面
+    就不会把用户正展开着的那个下拉换掉。 -#}
+{% from "library/_macros.html" import facet_link, item_type_link, author_name, filter_qs with context %}
+{% from "library/_state_fields.html" import hidden_state, hidden_filters with context %}
+<div id="list-region">
+{#- 「后台正在跑」那条横幅原来在这里，2026-10-30 搬到了导航栏
+    （`app/shell/templates/_nav.html`）。两个理由：它原来只认批量点评这**一种**
+    kind（于是每迁一条同步 I/O 进 worker 就欠一个新轮询接口），而且长在列表区
+    里就意味着离开这一页看不见自己排的任务——按模板改名那条任务压根不属于
+    任何一个库。现在数据源是不认 kind 的 `/activity`。 -#}
+  {# 排序 + 计数行：Paperpile 核对下来是**一条**右对齐的窄行，紧贴卡片列表
+     上沿，整行都是无边框小字（不是带框的 form-select）。排序方向是排序名
+     左边的 ↓/↑ 箭头直接点着切，不是第二个下拉；"共 N 篇 · 已选 M 篇"是同
+     一行里的按钮，点开才是分面筛选面板——四组二元分面+TYPE大类计数都是真
+     实计数（count_facets，🔧）；Duplicates 链接到已有的独立查重页（✅替代
+     实现，功能等价不重复造）；Incomplete 的标准是"引用不出来"（用户
+     2026-10-19 定的，见那一行上面的注释）。 #}
+  <div class="library-sort-row">
+    <form method="get" class="sort-form">
+      {{ hidden_filters() }}
+      {% if query %}<input type="hidden" name="query" value="{{ query }}">{% endif %}
+      {# sort_dir 走隐藏字段 + 箭头按钮改写它再提交，而不是让箭头自己当
+         提交按钮：改排序字段走的是 <select> 的 onchange 直接 submit()，
+         那条路径不会把任何提交按钮的 name/value 带进请求，方向会被悄悄
+         重置成服务端默认值。 #}
+      <input type="hidden" name="sort_dir" value="{{ sort_dir }}">
+      <button type="button" class="sort-dir-toggle"
+              title="{{ '当前降序，点一下改升序' if sort_dir == 'desc' else '当前升序，点一下改降序' }}"
+              onclick="var f = this.form; f.sort_dir.value = (f.sort_dir.value === 'desc' ? 'asc' : 'desc'); f.submit();"
+      >{{ "↓" if sort_dir == "desc" else "↑" }}</button>
+      <select name="sort_by" class="sort-by-select" onchange="this.form.submit()">
+        <option value="updated_at" {% if sort_by == "updated_at" %}selected{% endif %}>更新时间</option>
+        <option value="created_at" {% if sort_by == "created_at" %}selected{% endif %}>加入时间</option>
+        <option value="year" {% if sort_by == "year" %}selected{% endif %}>年份</option>
+        <option value="title" {% if sort_by == "title" %}selected{% endif %}>标题</option>
+        <option value="container_title" {% if sort_by == "container_title" %}selected{% endif %}>期刊</option>
+        {# 「作者」= 第一作者的姓。排的是 works.first_author_sort 这个派生列，
+           不是 authors_json——归一化规则在 caps.bibformats.first_author_sort_key。
+           没有作者的文献排序键是空串，所以升序时它们在最前面。 #}
+        <option value="author" {% if sort_by == "author" %}selected{% endif %}>作者</option>
+      </select>
+    </form>
+
+    {% if search_ignored_fields %}
+      {#- 解析器刻意不把"认不出的字段名"当错误（`10.1038/nature:x` 这种本来就带
+          冒号），但页面要说一句，否则用户打了 `pdf:膜` 会以为自己在搜 PDF 全文。 -#}
+      <span class="muted search-ignored">{{ search_ignored_fields | join("、") }}: 不是能搜的字段，已经当普通词搜了</span>
+    {% endif %}
+
+    <details class="facet-details">
+      <summary class="library-count-trigger">共 {{ library_page.total }} 篇{% if only_work_id %} <span class="library-active-facet" title="现在只看这一篇">（只看这一篇）</span>{% endif %}{% if current_group %} <span class="library-active-facet" title="只看这一组里的标签标过的文献">（分组：{{ current_group.name }}）</span>{% endif %}{% if facet or item_type %} <span class="library-active-facet" title="点开可以取消">（{% if facet %}{{ facet }}{% endif %}{% if facet and item_type %} + {% endif %}{% if item_type %}{{ item_type }}{% endif %}）</span>{% endif %} · <span id="selected-count">已选 0 篇</span></summary>
+    <div class="facet-panel card">
+      {% if only_work_id %}
+        {# 「只看这一篇」：真实 Paperpile 在这个视图里顶上挂一条可点掉的筛选条
+           （「Tao and Wang 2026 ✕」），这里是同一个意思的退出口。
+           ✕ 回到不带任何筛选的全库，和它一致。 #}
+        <div class="facet-active-note">
+          只看这一篇
+          <a href="?view={{ view }}" title="回到整个文献库">✕ 看全部</a>
+        </div>
+      {% endif %}
+      {#- 按组筛选的退出口。侧栏上那个组标题是入口（点它 = 筛这一组），但
+          点第二下**不是**取消——和标签/文件夹那两个入口一样，它们都是
+          "换到这个筛选"而不是开关。所以取消的地方在这儿，和「只看这一篇」
+          同一个形状。 -#}
+      {% if current_group %}
+        <div class="facet-active-note">
+          分组：{{ current_group.name }}
+          <a href="?view={{ view }}&sort_by={{ sort_by }}&sort_dir={{ sort_dir }}{% if folder_id %}&folder_id={{ folder_id }}{% endif %}{% for tid in tag_ids %}&tag_ids={{ tid }}{% endfor %}{% if query %}&query={{ query | urlencode }}{% endif %}{% if facet %}&facet={{ facet }}{% endif %}{% if item_type %}&item_type={{ item_type }}{% endif %}"
+             title="不按分组筛了，别的筛选条件留着">✕ 不按分组筛</a>
+        </div>
+      {% endif %}
+      {% if facet or item_type %}
+        {# 面板是浮层，关掉之后就看不见自己筛着什么了——所以这一条也画在计数行上
+           （见下面 .library-active-facet）。这里再放一次是因为"取消"最自然的位置
+           就在选中的那一行旁边。 #}
+        <div class="facet-active-note">
+          当前筛选：{% if facet %}<code>{{ facet }}</code>{% endif %}{% if facet and item_type %} + {% endif %}{% if item_type %}<code>{{ item_type }}</code>{% endif %}
+          <a href="?view={{ view }}&sort_by={{ sort_by }}&sort_dir={{ sort_dir }}{{ filter_qs() }}">清除</a>
+        </div>
+      {% endif %}
+      <div class="facet-group">
+        <div class="facet-group-title">收藏</div>
+        {{ facet_link("starred", "已收藏", facets.starred) }}
+        {{ facet_link("not_starred", "未收藏", facets.not_starred) }}
+      </div>
+      <div class="facet-group">
+        <div class="facet-group-title">附件</div>
+        {{ facet_link("has_pdf", "Has PDF", facets.has_pdf) }}
+        {{ facet_link("no_pdf", "No PDF", facets.no_pdf) }}
+      </div>
+      <div class="facet-group">
+        <div class="facet-group-title">文件夹</div>
+        {{ facet_link("in_folder", "Is in folder", facets.in_folder) }}
+        {{ facet_link("not_in_folder", "Not in folder", facets.not_in_folder) }}
+      </div>
+      <div class="facet-group">
+        <div class="facet-group-title">标签</div>
+        {{ facet_link("has_label", "Has label", facets.has_label) }}
+        {{ facet_link("no_label", "No label", facets.no_label) }}
+        {# 这两行 Paperpile 没有，所以用中文——它们问的是"标签是谁贴的"，
+           只认 origin == "ai"（旧数据算不出来，不进这个计数）。 #}
+        {{ facet_link("ai_tagged", "AI 贴过标签", facets.ai_tagged) }}
+        {{ facet_link("not_ai_tagged", "没有 AI 标签", facets.not_ai_tagged) }}
+      </div>
+      <div class="facet-group">
+        <div class="facet-group-title">笔记</div>
+        {{ facet_link("has_notes", "Has notes", facets.has_notes) }}
+        {{ facet_link("no_notes", "No notes", facets.no_notes) }}
+      </div>
+      <div class="facet-group">
+        <div class="facet-group-title">其他</div>
+        {#- 「Duplicates →」这一行 2026-10-30 删了：去重待确认搬进工具栏那个
+            「待处理」图标（用户：「去重不需要单独一个主页」「可以在文献页设置一个
+            图标显示有需要我人工介入的问题」）。侧栏分面答的是「这批文献长什么样」，
+            而「有两条可能重复、等你判一下」是**一件要我做的事**——两个问题两个
+            住处（§81）。 -#}
+        {# 「元数据不完整」= 这条记录**引用不出来**（缺作者/年份/标题，或者期刊
+           论文缺期刊名）。标准的唯一定义在 domain/works 的
+           list_work_ids_incomplete 上面，`incomplete_reason` 就是从那边传过来
+           的同一句话——改标准要同时改那里和这句说明，不然用户看到的解释和实
+           际筛出来的东西对不上。
+           刻意不算摘要和卷号/页码：实测它们会标出库里 100% 的文献，一个标出
+           全部的分面没有任何信息量。 #}
+        {{ facet_link("incomplete", "Incomplete", facets.incomplete) }}
+        {{ facet_link("complete", "元数据齐全", facets.complete) }}
+        <div class="facet-row-note">不完整 = {{ incomplete_reason }}</div>
+      </div>
+      <div class="facet-group">
+        <div class="facet-group-title">类型</div>
+        {% for type_name, type_count in facets.by_item_type.items() %}
+          {{ item_type_link(type_name, type_count) }}
+        {% endfor %}
+      </div>
+      </div>
+    </details>
+  </div>
+
+  {#- 排序+计数行留在卡片列表之外，滚动的只有下面这一块（卡片/取件历史/
+      分页）——宽屏下 `.list-region-scroll` 是独立滚动容器，见 app.css。 -#}
+  <div class="list-region-scroll">
+
+  {% if not library_page.items %}
+    <p class="muted">这里还没有文献。</p>
+  {% endif %}
+
+  {# 标签库治理（合并标签 / AI 分组提案 / AI 重复标签）**已经整块搬到设置页的
+     「标签库」那一块**（`/settings#tags`）：它们是对整个标签池做手术，不是
+     "浏览文献时顺手对这一篇做点什么"，Paperpile 的文献库页上也没有它们。
+     而且标签是库内实体，那边必须先选一个库——这一页本来就在某个库里，看不出
+     这个约束。这一页上留下的标签操作只有"给这一篇打/摘标签"（工具栏 标签▾
+     和卡片 pill 上的 ×）。 #}
+  {% if library_page.items %}
+  <div class="card">
+    <ul class="work-list list-group list-group-flush">
+      {% include "library/_cards.html" %}
+    </ul>
+  </div>
+  {% endif %}
+
+  {% if only_work_id and fulltext_history %}
+    {#- 这一篇的取件历史。计划 §10.7-4 要的是"从 job 列表重试"，而这个项目
+        没有 job 列表页——一篇文献的取件历史也只对这一篇有意义，挂进全局
+        列表反而没人看，所以它的位置就是这里。
+        Paperpile 没有这块东西（它不把 job 暴露给用户）。 -#}
+    <section class="work-history card">
+      <div class="work-history-head">
+        <span>取件历史（{{ fulltext_history | length }} 次）</span>
+        {% set latest = fulltext_history[0] %}
+        {% if not latest.is_in_flight %}
+          {#- 一个按钮就够，不按行给：点"重试"**不是重跑那一条 job**，而是
+              新开一条（旧的已经是终态了）。按行给会让人以为能单独重跑某一次。
+              在跑的时候不给：`initiate_fulltext_download` 本来就会跳过
+              （同一篇只许一条在跑，§15.1），按钮点了没反应。 -#}
+          <button type="submit" class="btn btn-sm" form="card-fulltext-{{ only_work_id }}"
+                  title="再取一次：会新开一条取件任务，不是重跑下面某一条">再试一次</button>
+        {% endif %}
+      </div>
+      <ol class="work-history-list">
+        {% for entry in fulltext_history %}
+          <li class="work-history-row{% if entry.is_failure %} work-ft-failed{% endif %}">
+            <span class="work-history-when">{{ entry.updated_at[:19] | replace("T", " ") }}</span>
+            <span class="work-history-what">{{ entry.label }}</span>
+            <span class="work-history-job muted" title="任务编号">#{{ entry.job_id }}</span>
+          </li>
+        {% endfor %}
+      </ol>
+    </section>
+  {% endif %}
+
+  {#- 分页。**筛选条件要跟着走**：原来这两条链接只带 view/排序/page，于是
+      在任何筛选下点「下一页」都会落到未筛选的全库第二页（不是这一轮引入的，
+      是这一轮因为按组筛选会立刻撞上才修的——一个组里的文献多过一页就会看到）。 -#}
+  <nav class="pagination justify-content-center mt-3">
+    {% if page > 1 %}
+      <a class="page-link" href="?view={{ view }}&sort_by={{ sort_by }}&sort_dir={{ sort_dir }}{{ filter_qs() }}{% if facet %}&facet={{ facet }}{% endif %}{% if item_type %}&item_type={{ item_type }}{% endif %}&page={{ page - 1 }}">← 上一页</a>
+    {% endif %}
+    <span class="muted mx-2">第 {{ page }} / {{ total_pages }} 页</span>
+    {% if page < total_pages %}
+      <a class="page-link" href="?view={{ view }}&sort_by={{ sort_by }}&sort_dir={{ sort_dir }}{{ filter_qs() }}{% if facet %}&facet={{ facet }}{% endif %}{% if item_type %}&item_type={{ item_type }}{% endif %}&page={{ page + 1 }}">下一页 →</a>
+    {% endif %}
+  </nav>
+  </div>
+</div>

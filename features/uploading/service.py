@@ -22,28 +22,50 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import BinaryIO
 
+from caps.bibformats import NAMING_KEYS, Person, Record, naming_values
 from caps.fileprobe import FileProbeError, check_upload
-from caps.template import ON_MISSING_EMPTY, render_bracket, validate_bracket_template
+from caps.template import (
+    ON_MISSING_EMPTY,
+    render_bracket,
+    tidy_separators,
+    validate_bracket_template,
+)
 from domain.attachments import (
     DEFAULT_ROLE,
     AttachmentDTO,
     create_attachment,
     delete_attachment,
     get_attachment,
+    list_attachments_for_library,
     list_attachments_for_work,
+    rename_attachment,
 )
-from domain.jobs import JobDTO, create_job, transition, update_counts
-from domain.settings import resolve_setting, set_account_setting
-from domain.works import WorkDTO, get_work
+from domain.jobs import JobDTO, create_job, list_jobs, transition, update_counts
+from domain.libraries import list_libraries_for_account
+from domain.naming import active_naming_template, create_naming_template, list_naming_templates
+from domain.naming import update_naming_template as _update_naming_template
+from domain.works import WorkDTO, WorkNotFound, get_work
 from infra.errors import Conflict, ValidationFailed
+from infra.worker_wake import wake_worker
 
 ON_CONFLICT_POLICIES = frozenset({"ask", "overwrite", "rename"})
 DEFAULT_ON_CONFLICT = "rename"
 DEFAULT_MAX_BYTES = 50 * 1024 * 1024
 
-SETTINGS_MODULE = "uploading"
-NAMING_TEMPLATE_SETTING_KEY = "attachment_filename_template"
-_NAMING_TEMPLATE_KEYS = ("firstauthor", "year", "title")
+#: 一条示例记录，只用来给设置页渲染"这个模板长出来大概是什么样"。
+#: 刻意是**假数据**：真数据要先挑一篇文献，而用户填模板的时候手上没有文献。
+_PREVIEW_RECORD = Record(
+    item_type="journal_article",
+    title="Trained immunity in lung macrophages",
+    authors=(Person(family="Chen"), Person(family="Wang"), Person(family="Zhao")),
+    year=2026,
+    container_title="Nat Methods",
+    container_title_full="Nature Methods",
+    volume="23",
+    issue="4",
+    pages="511-520",
+    publisher="Springer Nature",
+)
 
 JOB_KIND = "upload_batch"
 JOB_KIND_ITEM = "upload_batch_item"
@@ -53,6 +75,13 @@ JOB_KIND_ITEM = "upload_batch_item"
 # created/merged/flagged_duplicate），只有失败原因值得单独记一行。
 _PARENT_TRANSITIONS = {"queued": {"running"}, "running": {"succeeded", "failed"}}
 _CHILD_TRANSITIONS = {"queued": {"failed"}}
+
+#: 「按现在生效的模板，把已有附件的名字重整一遍」。
+#: 这是**长活**（一个账号可能有上万个附件），所以交给 worker，不在请求里跑。
+JOB_KIND_RENAME = "uploading_rename_to_template"
+#: ★ worker 从 contract 里 import 这张表，**不在 app/worker/registry.py 里手抄**
+#: （抄第二份必然漂，见那个文件的 Handler.transitions 说明）。
+RENAME_TRANSITIONS = {"queued": {"running"}, "running": {"succeeded", "failed"}}
 
 
 class UploadRejected(ValidationFailed):
@@ -99,25 +128,42 @@ def _check_work_scope(db, *, library_id: int, work_id: int) -> WorkDTO:
     return work
 
 
-def _naming_values(work: WorkDTO) -> dict:
-    """和 `features/exporting` 里同名函数一字不差——两个 feature 之间禁止
-    互相 import（规则 4），这段"从 WorkDTO 取文件命名用的占位值"策略值得
-    各自留一份，不值得为它单独开一个 domain/caps 模块。"""
-    first_author = work.authors[0] if work.authors else None
-    family = (first_author.family or first_author.literal) if first_author else None
-    return {
-        "firstauthor": family or "unknown",
-        "year": work.year if work.year is not None else "nd",
-        "title": work.title or "untitled",
-    }
+def _naming_record(work: WorkDTO) -> Record:
+    """把一篇文献摊成 `caps/bibformats.Record`，**只填命名用得到的那些字段**。
+
+    标识符（doi/pmid）**不填**：它们活在另一张表上，填它们就是每上传一个文件
+    多一次查询；而词表里现在也没有这两个占位（想加的话两件事要一起做，见
+    本模块 README 的「刻意裁剪」）。Record 其余字段留默认 None，`naming_values`
+    会把它们当缺值。
+    """
+    return Record(
+        item_type=work.item_type,
+        title=work.title,
+        authors=work.authors,
+        year=work.year,
+        container_title=work.container_title,
+        container_title_full=work.container_title_full,
+        volume=work.volume,
+        issue=work.issue,
+        pages=work.pages,
+        publisher=work.publisher,
+    )
 
 
 def _resolve_filename(*, work: WorkDTO, original_filename: str, naming_template: str | None) -> str:
+    """按模板算出最终文件名。后缀始终跟着原始文件名。
+
+    **整条渲染结果为空时退回用原始文件名**：模板里的占位全都取不到值（刚导
+    进来、还没补元数据的文献常常如此），不这么做的话这个附件会叫 `.pdf`
+    ——一个看不见名字、下载下来也认不出是什么的文件。
+    """
     if naming_template is None:
         return original_filename
     ext = os.path.splitext(original_filename)[1]
-    rendered = render_bracket(naming_template, _naming_values(work), on_missing=ON_MISSING_EMPTY)
-    return f"{rendered}{ext}"
+    rendered = tidy_separators(
+        render_bracket(naming_template, naming_values(_naming_record(work)), on_missing=ON_MISSING_EMPTY)
+    )
+    return f"{rendered}{ext}" if rendered else original_filename
 
 
 def _dedupe_filename(filename: str, existing_names: set[str]) -> str:
@@ -142,19 +188,77 @@ def _reset(content: bytes | BinaryIO) -> None:
         content.seek(0)
 
 
+# ── 命名模板（多条、一条生效）────────────────────────────────────────────
+#
+# 2026-10-23 之前这是 `domain/settings` 里的**一个值**（`uploading` /
+# `attachment_filename_template`）。用户 2026-10-22 要求四张单值卡片都改成
+# "添加多条，然后启用一条"，所以搬到了 `domain/naming` 的一张表上
+# （迁移 `6a1f0b7c4e52`）。
+#
+# 本模块在那张表外面只加两件事：**校验 pattern**（合法占位有哪些取决于上传时
+# 能填出什么，那是这里的业务知识），以及**"加第一条就直接生效"**这个产品决定。
+
+
+def validate_naming_pattern(pattern: str) -> str:
+    """去掉首尾空白并校验占位名，返回干净的 pattern。
+
+    在**保存那一刻**就拒绝写错的字段名，而不是等到几天后上传附件时才发现名字
+    不对（`caps/template.validate_bracket_template` 的 docstring 里写的就是
+    这条）。
+
+    Raises:
+        ValueError: 空的。
+        caps.template.UnknownPlaceholder: 有不认识的占位。
+    """
+    text = pattern.strip()
+    if not text:
+        raise ValueError("命名模板不能为空")
+    validate_bracket_template(text, allowed_keys=NAMING_KEYS)
+    return text
+
+
+def preview_naming(pattern: str) -> str:
+    """拿一条**假**记录渲染一遍，给设置页显示"长出来大概是什么样"。
+
+    用假数据是因为用户填模板的时候手上没有文献；而且一条固定的示例让几条模板
+    的效果可以横着比。pattern 不合法时照实抛，调用方决定怎么说。
+    """
+    rendered = tidy_separators(
+        render_bracket(validate_naming_pattern(pattern), naming_values(_PREVIEW_RECORD),
+                       on_missing=ON_MISSING_EMPTY)
+    )
+    return f"{rendered}.pdf" if rendered else "（这个模板在示例上渲染出来是空的）"
+
+
 def resolve_naming_template(db, *, account_id: int) -> str | None:
-    """账号级的附件重命名模板，三级回退（账号→站点→默认 `None`）。`None`
-    表示"保留用户上传时的原始文件名"，不是"模板为空字符串"。"""
-    return resolve_setting(
-        db, module=SETTINGS_MODULE, key=NAMING_TEMPLATE_SETTING_KEY, account_id=account_id, default=None
-    ).value
+    """上传时该用哪条 pattern。`None` = 保留用户上传时的原始文件名。
+
+    签名和 2026-10-23 之前**一模一样**，所以
+    `app/pages/library/routes_attachments.py` 那两个调用点一个字都没改——
+    "命名模板存在哪"换了，"上传时按哪条 pattern 改名"这个问题没换。
+    """
+    active = active_naming_template(db, account_id=account_id)
+    return active.pattern if active else None
 
 
-def set_naming_template(db, *, account_id: int, template: str | None) -> None:
-    if template is not None:
-        validate_bracket_template(template, allowed_keys=_NAMING_TEMPLATE_KEYS)
-    set_account_setting(
-        db, account_id=account_id, module=SETTINGS_MODULE, key=NAMING_TEMPLATE_SETTING_KEY, value=template
+def add_naming_template(db, *, account_id: int, name: str, pattern: str):
+    """加一条。**账号的第一条直接生效。**
+
+    不这么做的话，用户加完第一条模板之后上传附件仍然保留原始文件名，而他压根
+    不知道还差一步"设为生效"（页面上那条模板看着就是配好了的）。
+    和 `features/fulltext.add_proxy` 同一条。
+    """
+    clean = validate_naming_pattern(pattern)
+    first = not list_naming_templates(db, account_id=account_id)
+    return create_naming_template(
+        db, account_id=account_id, name=name, pattern=clean, is_active=first
+    )
+
+
+def edit_naming_template(db, *, template_id: int, name: str, pattern: str):
+    """改名字 + 改 pattern。`is_active` 不在这里（它有自己的按钮，§39.G2）。"""
+    return _update_naming_template(
+        db, template_id, name=name, pattern=validate_naming_pattern(pattern)
     )
 
 
@@ -213,6 +317,10 @@ def upload_file(
         library_id=library_id,
         work_id=work_id,
         filename=final_filename,
+        #: ★ `final_filename` 已经是模板渲染过的结果了。用户上传时那个名字只在
+        #: 这一刻还握在手里，不在这里存下来就永久丢了——而丢了就再也按新模板
+        #: 重整不回去（重整必须从原名重算，理由见迁移 a7d4e1b93c08）。
+        original_filename=filename,
         digest=put_result.digest,
         size=put_result.blob.size,
         role=role,
@@ -290,6 +398,200 @@ def upload_batch(
     final_status = "failed" if failed else "succeeded"
     job = transition(db, job.id, final_status, allowed=_PARENT_TRANSITIONS)
     return BatchUploadResult(job=job, outcomes=tuple(outcomes))
+
+
+# ── 按模板重整已有附件的名字 ─────────────────────────────────────────────
+#
+# 用户 2026-10-27：「我们需要在模板那个地方加一个更新的按钮，如果我选择了新模板，
+# 要对所有已经存在的文件进行改名。背景里面做，局部刷新，显示成功时间。」
+
+
+def _rename_targets_for_work(
+    attachments: Sequence[AttachmentDTO], *, work: WorkDTO, naming_template: str | None
+) -> dict[int, str]:
+    """这一篇里每个附件**应该**叫什么，撞名的已经加过 `(2)`。
+
+    ★ 整篇一起算，不是一个个算。一个个算的话，撞名要和"还没轮到、名字还是旧的"
+    那些附件比，于是结果取决于处理顺序——同一批跑两次可能得到两套名字。整篇
+    一起算之后，最终那组名字只由模板和这篇文献的元数据决定。
+
+    `naming_template is None`（用户把生效那条清掉了）时每个附件退回自己的原名
+    ——**这就是撤销**：重整只动文字，原名一直在 `original_filename` 里存着。
+    """
+    used: set[str] = set()
+    targets: dict[int, str] = {}
+    for attachment in attachments:
+        wanted = _resolve_filename(
+            work=work,
+            original_filename=attachment.original_filename,
+            naming_template=naming_template,
+        )
+        final = _dedupe_filename(wanted, used)
+        used.add(final)
+        targets[attachment.id] = final
+    return targets
+
+
+def rename_attachment_to_template(
+    db, attachment_id: int | None, *, account_id: int
+) -> AttachmentDTO | None:
+    """把**一个已经存在的**附件改成当前生效模板算出来的名字。没配模板就原样不动。
+
+    ★ `attachment_id` 收 `None` 并原样返回 `None`：调用方手里都是"这次可能
+    没挂上附件"的结果（`FulltextOutcome.attachment_id`、`record_upload` 的返回
+    值）。让每个调用方自己先写一遍 `if ... is not None`，就是把同一个判断分成
+    三份；而三份里漏掉一份的症状是**那条路静悄悄不改名**，没有任何一步会报错。
+
+    ★ 这是个**后置**入口：附件先由别人（`features/fulltext` 取全文落盘、
+    或者将来任何一条新的入库路径）按它自己的默认名建好，再由 **app 层**调这里
+    改名。为什么这么分：
+
+      - 那些模块**不该认识命名模板**。让 `features/fulltext` 去读它，就得跨
+        feature import（lint 规则 4 禁止），而跨 feature 的组合本来就是 app
+        的职责（§25.4）。2026-10-27 一度为此开过一个 lint 例外，当天撤了
+        ——后置这条路根本不需要例外。
+      - 「这个附件该叫什么名字」仍然只有一个住处：本模块的 `_resolve_filename`。
+        它和上传那条路、和批量重整那条路用的是同一份实现。
+
+    ★ 从 `original_filename` 重算，不是从当前名字——和批量重整同一条规矩
+    （理由见迁移 a7d4e1b93c08）。所以反复调它是安全的。
+
+    撞名的处理**和上传时一模一样**（`_dedupe_filename`，对比同一篇里其它附件
+    **当前**的名字）：两条路的编号方式必须一致，不然同一个库里会出现两套命名
+    习惯。
+    """
+    if attachment_id is None:
+        return None
+    naming_template = resolve_naming_template(db, account_id=account_id)
+    if naming_template is None:
+        #: 没配模板 = 保留原始文件名，而它现在就叫原始文件名——什么都不用做。
+        #: 这里**不**顺手把它改回 `original_filename`：那是「批量重整」那个按钮
+        #: 的职责，一个"落盘后改名"的钩子不该顺带撤销用户之前做过的重整。
+        return get_attachment(db, attachment_id)
+
+    attachment = get_attachment(db, attachment_id)
+    wanted = _resolve_filename(
+        work=get_work(db, attachment.work_id),
+        original_filename=attachment.original_filename,
+        naming_template=naming_template,
+    )
+    siblings = {
+        other.filename
+        for other in list_attachments_for_work(db, attachment.work_id)
+        if other.id != attachment_id
+    }
+    final = _dedupe_filename(wanted, siblings)
+    if final == attachment.filename:
+        return attachment
+    return rename_attachment(db, attachment_id, filename=final)
+
+
+def enqueue_rename_to_template(db, *, account_id: int) -> JobDTO:
+    """把一次"全账号重整"排进队列，立刻返回那条 `queued` 的 job。
+
+    ★ **生效的模板在这里就解析好、写进 payload**，不等 worker 跑的时候再读。
+    用户点下按钮那一刻看到的是哪条模板，跑的就该是哪条；跑的时候再读的话，
+    他在排队期间换了一条，结果就是一条他没点过的模板被套到了全部附件上。
+    （和 `features/ai_enrichment.enqueue_bulk_review` 把 connection_id 写进
+    payload 同一条理由：worker 要能原样重建这次调用。）
+
+    `None` 是**合法**的 payload 值，不是"没填"：它的意思是「一条模板都没生效」，
+    跑出来是把所有附件恢复成上传时的原名。这是撤销路径，不是错误，所以这里
+    不拦。
+    """
+    job = create_job(
+        db,
+        account_id=account_id,
+        kind=JOB_KIND_RENAME,
+        counts={"total": 0, "renamed": 0, "unchanged": 0, "failed": 0},
+        payload={"naming_template": resolve_naming_template(db, account_id=account_id)},
+    )
+    db.commit()
+    wake_worker()
+    return job
+
+
+def run_rename_job(db, job: JobDTO) -> JobDTO:
+    """worker 的 handler：把这个账号所有库里的附件按 payload 里那条模板重整一遍。
+
+    进来时 `job` 已经是 `running`（`claim_next_job` 抢的时候就改了）。
+
+    ★ **它自己把 job 收到终态**，和 `run_bulk_review_job` 一样：有失败项时是
+    `failed`，而 worker 的兜底只会写 `succeeded`——交给兜底的话，"有 3 个没改成"
+    这件事在界面上会显示成一次完全成功。
+
+    counts 四个键**永远都在**（`total/renamed/unchanged/failed`），不随结果变
+    形状：界面读固定形状比读"有时候有这个键"的 dict 省心。
+    """
+    naming_template = job.payload.get("naming_template")
+    total = renamed = unchanged = failed = 0
+
+    #: ★ 只动**我自己的**库。别人分享给我的库是别人的，我的命名模板不该越过去
+    #: 改他的文件名（用户 2026-10-27）。从那边拿东西**导进我的库**时会按我的
+    #: 模板改名，那条路在 `app/pages/library/routes_import.py` 上。
+    for library in list_libraries_for_account(db, job.account_id, role="owner"):
+        attachments = list_attachments_for_library(db, library_id=library.id)
+        #: 清单按 work_id 聚簇（`list_attachments_for_library` 的排序保证），
+        #: 所以攒一篇、算一篇、扔一篇，不用把整库的名字全握在手里。
+        by_work: dict[int, list[AttachmentDTO]] = {}
+        for attachment in attachments:
+            by_work.setdefault(attachment.work_id, []).append(attachment)
+
+        for work_id, group in by_work.items():
+            total += len(group)
+            try:
+                work = get_work(db, work_id)
+            except WorkNotFound:
+                #: 附件指着一篇不存在的文献。算失败而不是跳过：它意味着库里有
+                #: 一条悬空的附件记录，而那是个该被看见的问题。
+                failed += len(group)
+                continue
+            targets = _rename_targets_for_work(
+                group, work=work, naming_template=naming_template
+            )
+            for attachment in group:
+                target = targets[attachment.id]
+                if target == attachment.filename:
+                    unchanged += 1
+                    continue
+                try:
+                    rename_attachment(db, attachment.id, filename=target)
+                except ValueError:
+                    failed += 1
+                else:
+                    renamed += 1
+
+        update_counts(
+            db, job.id,
+            {"total": total, "renamed": renamed, "unchanged": unchanged, "failed": failed},
+        )
+
+    final_status = "failed" if failed else "succeeded"
+    return transition(db, job.id, final_status, allowed=RENAME_TRANSITIONS)
+
+
+def pending_rename_job(db, *, account_id: int) -> JobDTO | None:
+    """这个账号**还没跑完**的那次重整，没有就是 `None`。
+
+    页面靠它决定要不要显示"正在重整"那一行、以及要不要继续轮询。
+    """
+    pending = [
+        job
+        for status in ("queued", "running")
+        for job in list_jobs(db, account_id=account_id, kind=JOB_KIND_RENAME, status=status)
+    ]
+    return min(pending, key=lambda job: job.id) if pending else None
+
+
+def last_rename_job(db, *, account_id: int) -> JobDTO | None:
+    """最近一次**跑成功**的重整，没有就是 `None`。
+
+    ★ 「上次成功 10-27 09:14 · 改了 128 个」整句话都是从这条 job 算出来的
+    （`finished_at` + `counts`），**没有第二个住处**。另存一个"上次成功时间"
+    字段的话，它和 job 表能各说各话，而不一致的那一次没人会发现。
+    """
+    succeeded = list_jobs(db, account_id=account_id, kind=JOB_KIND_RENAME, status="succeeded")
+    return succeeded[0] if succeeded else None   # list_jobs 按 created_at 倒序
 
 
 def download_attachment(db, attachment_id: int, *, blob_store) -> tuple[AttachmentDTO, BinaryIO]:

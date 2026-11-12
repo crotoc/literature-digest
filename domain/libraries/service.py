@@ -159,15 +159,49 @@ def rename_library(db: Session, *, library_id: int, name: str, acting_account_id
     return _library_dto(row)
 
 
-def list_libraries_for_account(db: Session, account_id: int) -> list[LibraryDTO]:
-    """一个账号能看到的所有库——库切换器用这个。"""
-    rows = db.scalars(
+def default_library_for_account(db: Session, account_id: int) -> LibraryDTO:
+    """这个账号的**默认文库**——「没说是哪个库」时就是它。
+
+    判据是 `list_libraries_for_account` 的第一条。这个函数存在的理由不是省
+    一行代码，是让「默认库是哪个」只有**一个**住处：原来 `/library` 那条路由
+    自己写着 `libraries[0]`，`app/api` 再写一遍 `[0]` 就是同一个判断两个住处，
+    而哪天排序变了（比如改成按名字、或者加一个"置顶库"字段），两边会悄悄
+    不一致——用户在网页上落在 A 库，脚本却往 B 库里灌东西。
+
+    Raises:
+        LibraryNotFound: 一个库都没有。注册时必然自动建一个同名个人库
+            （`features/accounts_auth.register`），所以走到这里说明数据状态
+            本身坏了。
+    """
+    libraries = list_libraries_for_account(db, account_id)
+    if not libraries:
+        raise LibraryNotFound(f"账号 {account_id} 没有任何文库")
+    return libraries[0]
+
+
+def list_libraries_for_account(
+    db: Session, account_id: int, *, role: str | None = None
+) -> list[LibraryDTO]:
+    """一个账号能看到的所有库——库切换器用这个。
+
+    `role="owner"` 只给**他自己的**库，不含别人分享进来的。这不是权限检查
+    （能不能看由 `resolve_scope` 答），是"这件事该作用在哪些库上"这个问题：
+    用户 2026-10-27 说「别人分享的库里的附件」不该跟着我的设置改名——那个库
+    是别人的，我的命名模板不该越过去。
+
+    ★ 默认 `None` = 保持原样（所有成员关系）。库切换器、去重页、发现那几处
+    要的就是"我能看到的全部"，不是"我拥有的"。
+    """
+    if role is not None and role not in ROLES:
+        raise ValueError(f"role 必须是 {sorted(ROLES)} 之一，收到 {role!r}")
+    stmt = (
         select(Library)
         .join(LibraryMember, LibraryMember.library_id == Library.id)
         .where(LibraryMember.account_id == account_id)
-        .order_by(Library.created_at)
     )
-    return [_library_dto(row) for row in rows]
+    if role is not None:
+        stmt = stmt.where(LibraryMember.role == role)
+    return [_library_dto(row) for row in db.scalars(stmt.order_by(Library.created_at))]
 
 
 # ── 成员与权限 ─────────────────────────────────────────────────────────────

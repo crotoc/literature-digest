@@ -3,7 +3,7 @@ import pytest
 from domain.attachments import create_attachment, list_attachments_for_work
 from domain.folders import create_folder, list_folders_for_work
 from domain.notes import get_note, set_note
-from domain.tags import create_tag, list_tags_for_work
+from domain.tags import add_tag_to_work, create_tag, list_tags_for_work, list_work_tags
 from domain.works import (
     WorkNotFound,
     add_identifier,
@@ -12,6 +12,7 @@ from domain.works import (
     list_duplicate_candidates,
     list_identifiers,
     record_duplicate_candidate,
+    set_work_starred,
 )
 from features.dedupe_review import bulk_dismiss_candidates, list_pending_candidates, merge_works
 
@@ -120,6 +121,48 @@ def test_merge_works_purges_merge_work_and_keeps_keep_work(db, library_id):
         get_work(db, w2, include_deleted=True)
 
 
+def test_merge_works_carries_the_star_over(db, library_id):
+    """★ 收藏是**或**：被并掉那条身上的星要跟过来。
+
+    修之前 `starred` 根本没搬，用户收藏的恰好是重复的那一条时，星在合并之后就
+    没了——而他没做过任何"取消收藏"的动作。这个模块自己在 `_migrate_note` 里写着
+    合并承诺"信息不会因为选了保留哪一条而消失"。
+    """
+    keep = create_work(db, library_id=library_id, title="甲").id
+    doomed = create_work(db, library_id=library_id, title="乙").id
+    set_work_starred(db, doomed, starred=True)
+    assert get_work(db, keep).starred is False
+
+    merged = merge_works(db, library_id=library_id, keep_work_id=keep, merge_work_id=doomed)
+
+    assert merged.starred is True, "被并掉那条的星没跟过来"
+
+
+def test_merge_works_does_not_unstar_the_one_you_keep(db, library_id):
+    """★ 反方向：keep 收藏着、被并掉那条没有 → 还是收藏的。
+
+    和上一条配对才有意义：只钉一个方向的话，「合并之后一律设成收藏」或者
+    「一律照抄被并掉那条」都能让单独一条通过（§63.3 那条形状）。
+    """
+    keep = create_work(db, library_id=library_id, title="甲").id
+    doomed = create_work(db, library_id=library_id, title="乙").id
+    set_work_starred(db, keep, starred=True)
+
+    merged = merge_works(db, library_id=library_id, keep_work_id=keep, merge_work_id=doomed)
+
+    assert merged.starred is True, "留下那条自己的星被合并弄丢了"
+
+
+def test_merge_works_leaves_an_unstarred_pair_unstarred(db, library_id):
+    """两条都没收藏 → 合完也没有。钉的是"别顺手加一颗星"。"""
+    keep = create_work(db, library_id=library_id, title="甲").id
+    doomed = create_work(db, library_id=library_id, title="乙").id
+
+    merged = merge_works(db, library_id=library_id, keep_work_id=keep, merge_work_id=doomed)
+
+    assert merged.starred is False
+
+
 def test_merge_works_migrates_tags_and_folders(db, library_id):
     w1 = create_work(db, library_id=library_id, title="甲").id
     w2 = create_work(db, library_id=library_id, title="乙").id
@@ -198,3 +241,44 @@ def test_merge_works_clears_dangling_duplicate_candidates_about_merge_work(db, l
 
     remaining = list_duplicate_candidates(db, library_id=library_id)
     assert remaining == []
+
+
+def test_merging_two_works_carries_the_tag_origin_over(db, library_id):
+    """★ 合并文献时 origin 跟着搬：被并掉那篇上 AI 贴的标签，搬过来还是 AI
+    贴的。不继承就等于一次合并把 AI 标签洗成人工的。"""
+    keep = create_work(db, library_id=library_id, title="留下").id
+    merged = create_work(db, library_id=library_id, title="并掉").id
+    mine = create_tag(db, library_id=library_id, name="mine")
+    theirs = create_tag(db, library_id=library_id, name="theirs")
+    add_tag_to_work(db, library_id=library_id, work_id=merged, tag_id=mine.id)
+    add_tag_to_work(db, library_id=library_id, work_id=merged, tag_id=theirs.id, origin="ai")
+
+    merge_works(db, library_id=library_id, keep_work_id=keep, merge_work_id=merged)
+
+    assert {link.tag_id: link.origin for link in list_work_tags(db, keep)} == {
+        mine.id: "manual",
+        theirs.id: "ai",
+    }
+
+
+def test_merging_carries_the_original_filename_across(db, library_id):
+    """★ 合并是**搬家**，不是重新上传。不把「上传时叫什么」带过去的话，新行的
+    原名会记成**现在**这个名字——而现在这个名字可能已经被命名模板渲染过，于是
+    以后按模板重整就成了"拿上一次的产物再渲染一遍"，撤销也回不到真正的原名。
+    （2026-10-27，`attachments.original_filename` 加进来那一轮查出来的。）
+    """
+    keep = create_work(db, library_id=library_id, title="留下的").id
+    merge = create_work(db, library_id=library_id, title="被并掉的").id
+    create_attachment(
+        db, library_id=library_id, work_id=merge,
+        filename="张_2021.pdf",            # 已经按模板渲染过的名字
+        original_filename="scan001.pdf",   # 用户上传时那个
+        digest="c" * 64, size=10,
+    )
+
+    merge_works(db, library_id=library_id, keep_work_id=keep, merge_work_id=merge)
+
+    moved = list_attachments_for_work(db, keep)
+    assert len(moved) == 1
+    assert moved[0].filename == "张_2021.pdf"
+    assert moved[0].original_filename == "scan001.pdf"

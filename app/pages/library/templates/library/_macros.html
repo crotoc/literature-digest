@@ -1,0 +1,40 @@
+{#- 文献库页的小宏。**为什么不在 index.html 里内联**：排序行和卡片列表
+    已经切到 `_list_region.html` 了（批量操作要能只换那一块，不整页刷新），
+    而那个片段用这几个宏。放在这里两边 import 同一份，不会漂。
+
+    `hidden_state` / `hidden_filters` 在 `_state_fields.html`，没搬过来——
+    那两个还被 `_tag_states.html` 用着，是另一组（表单隐藏字段）。 -#}
+{#- 「一直跟着走」的那几个筛选条件，拼成一段 query string。
+
+    ★ **这一段原来被抄了四遍**（两个分面宏、「清除」、分页），而分页那一份
+    **压根没抄**——于是在任何筛选下点「下一页」都会回到未筛选的全库（和
+    §23.3 那个"全选所有筛选结果漏了 query"是同一个病：同一件事抄 N 遍，
+    漏一遍就是一个静默丢筛选的坑）。收成一个宏之后**加一个筛选维度只改这
+    一行**。
+
+    `facet`/`item_type` 刻意不在里面：两个分面宏各自要把自己那一维换掉
+    （点已选中的那一行是"取消"），所以它们由调用方自己拼。 -#}
+{% macro filter_qs() %}{% if folder_id %}&folder_id={{ folder_id }}{% endif %}{% if group_id %}&group_id={{ group_id }}{% endif %}{% for tid in tag_ids %}&tag_ids={{ tid }}{% endfor %}{% if query %}&query={{ query | urlencode }}{% endif %}{% if only_work_id %}&work_id={{ only_work_id }}{% endif %}{% endmacro %}
+{% macro facet_link(name, label, count) %}
+  {#- 一行可点的分面。链接带上当前的 view/排序/标签/文件夹/搜索词，**不带 page**
+      （换筛选条件要回第 1 页，和搜索/排序同一个规矩）。
+      已经选中的那一行点一下是"取消"（facet=），所以不需要单独一个清除按钮。 -#}
+  {%- set active = (facet == name) -%}
+  <div class="facet-row{% if active %} is-active{% endif %}">
+    <a href="?view={{ view }}&sort_by={{ sort_by }}&sort_dir={{ sort_dir }}{{ filter_qs() }}{% if item_type %}&item_type={{ item_type }}{% endif %}&facet={{ '' if active else name }}"
+       title="{% if active %}取消这个筛选{% else %}只看这 {{ count }} 篇{% endif %}">{{ label }}</a>
+    <span>{{ count }}</span>
+  </div>
+{% endmacro %}
+{% macro item_type_link(name, count) %}
+  {%- set active = (item_type == name) -%}
+  <div class="facet-row{% if active %} is-active{% endif %}">
+    <a href="?view={{ view }}&sort_by={{ sort_by }}&sort_dir={{ sort_dir }}{{ filter_qs() }}{% if facet %}&facet={{ facet }}{% endif %}&item_type={{ '' if active else name }}"
+       title="{% if active %}取消这个筛选{% else %}只看这 {{ count }} 篇{% endif %}">{{ name }}</a>
+    <span>{{ count }}</span>
+  </div>
+{% endmacro %}
+{#- 规则本体在 `app/shell/people.display_name`，在 `app/main.py` 里注册成
+    `author_name` 过滤器。宏保留是因为调用点都在用它（签名不变），但**规则只有
+    一个住处**——待处理栈那个 popup 要在服务端拼同一行字，拿不到 Jinja 宏。 -#}
+{% macro author_name(author) %}{{ author | author_display }}{% endmacro %}

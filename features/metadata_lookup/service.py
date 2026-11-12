@@ -13,19 +13,25 @@ DOI/PMID 查回标准化元数据，并把查到的字段填进文库里一条�
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from adapters.sources.crossref import CrossrefError
 from adapters.sources.crossref import lookup_by_doi as _crossref_lookup_by_doi
 from adapters.sources.pubmed import PubMedError
 from adapters.sources.pubmed import lookup_by_pmid as _pubmed_lookup_by_pmid
+from adapters.sources.pubmed import lookup_by_pmids as _pubmed_lookup_by_pmids
+from adapters.sources.pubmed import search_ids as _pubmed_search_ids
+from adapters.sources.pubmed import title_term as _pubmed_title_term
 from caps.bibformats import Record
 from caps.httpfetch import RateLimiter, default_resolve
 from caps.secrets import derive_key
 from domain.connections import get_decrypted_secret, list_connections
+from domain.jobs import JobDTO, create_job, transition, update_counts
 from domain.works import WorkDTO, get_work, list_identifiers, record_provenance, update_work
 from infra.config import settings
 from infra.errors import AppError
+from infra.worker_wake import wake_worker
 
 SOURCES = frozenset({"crossref", "pubmed"})
 _SOURCE_IDENTIFIER_SCHEME = {"crossref": "doi", "pubmed": "pmid"}
@@ -194,6 +200,111 @@ def lookup_record(
         raise MetadataLookupFailed(f"查询 {source} 失败：{identifier}") from exc
 
 
+def fetch_records_by_pmids(
+    db, *, account_id: int, pmids: Sequence[str], transport=None, resolve=default_resolve
+) -> dict[str, Record]:
+    """一批 PMID 一次取回元数据，`{pmid: Record}`，查不到的键不存在。
+
+    和 `lookup_records` 的区别是**请求数**：后者逐个调 `lookup_record`
+    （849 条 × 0.34s 限流 ≈ 5 分钟），这里走 efetch 的批量口（一批 200，
+    849 条 = 5 次请求），而且**带摘要**（esummary 不返回摘要）。
+
+    PubMed 专有：crossref 没有等价的批量端点，硬凑一个会让"这个源怎么查"
+    长出第二套判断。
+    """
+    connection = _find_source_connection(db, account_id=account_id, source="pubmed")
+    api_key = (
+        get_decrypted_secret(db, connection.id, secret_key=_connections_secret_key())
+        if connection is not None
+        else None
+    )
+    try:
+        return _pubmed_lookup_by_pmids(
+            pmids,
+            api_key=api_key,
+            rate_limiter=_PUBMED_RATE_LIMITER,
+            transport=transport,
+            resolve=resolve,
+        )
+    except PubMedError as exc:
+        raise MetadataLookupFailed(f"批量查询 pubmed 失败：{len(list(pmids))} 个 PMID") from exc
+
+
+@dataclass(frozen=True)
+class TitleMatch:
+    """"按标题找回那一篇"的结果。
+
+    `hit_count` 是 PubMed 报的**命中总数**，不是我们取回来的条数——第一条是从
+    几条里挑出来的，决定了这个结果有多可信。命中 1 条和命中两万条都能产出一个
+    `record`，但前者是查找、后者是猜，调用方必须能分辨。
+    """
+
+    record: Record | None = None
+    identifier: str | None = None
+    hit_count: int = 0
+    error: str | None = None
+
+
+def find_record_by_title(
+    db, *, account_id: int, title: str, transport=None, resolve=default_resolve
+) -> TitleMatch:
+    """只给一条标题，把那一篇的完整元数据找回来。**PubMed 专有。**
+
+    两步：`esearch` 用 `<标题>[Title]` 定位 PMID，再走和"有 PMID"**完全同一条**
+    的 `lookup_record` 取元数据——所以"一条 PubMed 记录怎么变成 Record"没有
+    第二个住处。
+
+    三种结局都有意义，调用方自己决定怎么对待：
+    - `hit_count == 1`：唯一命中，这是查找。
+    - `hit_count == 0`：找不到。标题有错字、被截断、或者不是英文时就是这一档。
+      **不退回自由词搜索**——那会把"找不到"变成"给你一篇别的"，而后者是静悄悄
+      写错数据，比找不到糟得多。
+    - `hit_count > 1`：按相关度取第一条（`sort="relevance"`，E-utilities 不传时
+      是按最新排，不是相关度），`hit_count` 一并返回让调用方看得见。
+
+    `crossref` 不走这里：它的 `search` 是另一套相关度语义，而这条路的全部价值
+    在于 `[Title]` 那个"错了就是空"的性质，换个数据源得重新验一遍。
+    """
+    if not title.strip():
+        return TitleMatch(error="标题是空的")
+    connection = _find_source_connection(db, account_id=account_id, source="pubmed")
+    api_key = (
+        get_decrypted_secret(db, connection.id, secret_key=_connections_secret_key())
+        if connection is not None
+        else None
+    )
+    try:
+        term = _pubmed_title_term(title)
+        hit_count, pmids = _pubmed_search_ids(
+            term,
+            api_key=api_key,
+            retmax=1,
+            sort="relevance",
+            rate_limiter=_PUBMED_RATE_LIMITER,
+            transport=transport,
+            resolve=resolve,
+        )
+    except PubMedError as exc:
+        return TitleMatch(error=str(exc))
+
+    if not pmids:
+        return TitleMatch(hit_count=hit_count)
+
+    pmid = pmids[0]
+    try:
+        record = lookup_record(
+            db,
+            account_id=account_id,
+            source="pubmed",
+            identifier=pmid,
+            transport=transport,
+            resolve=resolve,
+        )
+    except MetadataLookupFailed as exc:
+        return TitleMatch(identifier=pmid, hit_count=hit_count, error=str(exc))
+    return TitleMatch(record=record, identifier=pmid, hit_count=hit_count)
+
+
 def lookup_records(
     db, *, account_id: int, source: str, identifiers, transport=None, resolve=default_resolve
 ) -> dict[str, LookupOutcome]:
@@ -265,3 +376,137 @@ def refresh_work_metadata(
         db, work_id=work_id, source=source, source_id=identifier, payload=_record_to_payload(record)
     )
     return updated
+
+
+JOB_KIND_BULK_REFRESH_METADATA = "metadata_lookup_batch"
+#: 这个 kind 的状态机。**导出**给 `app/worker/registry` 用——那张表里不许手抄
+#: 一份（抄歪的那次没人会发现）。
+#:
+#: 形状和 `features/organizing` 的 `_PARENT_TRANSITIONS` 一样（不能跨 feature
+#: import，各自声明）：每篇查询本身是同步完成的，没有需要单独追踪的子状态机，
+#: 不是 `features/fulltext` 那种"长流程批量"。
+BULK_REFRESH_TRANSITIONS = {"queued": {"running"}, "running": {"succeeded", "failed"}}
+
+
+@dataclass(frozen=True)
+class BulkRefreshOutcome:
+    work_id: int
+    status: str  # "done" | "failed"
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
+class BulkRefreshResult:
+    job: JobDTO
+    outcomes: tuple[BulkRefreshOutcome, ...]
+
+
+def enqueue_bulk_refresh_metadata(
+    db,
+    *,
+    account_id: int,
+    library_id: int,
+    source: str,
+    work_ids: Sequence[int],
+) -> JobDTO:
+    """排一条批量补元数据的任务，**立刻返回**，由 `app/worker/` 跑。
+
+    形状照 `features.ai_enrichment.enqueue_bulk_review`（全站第一条这么做的路径）：
+
+    ★ **一次性校验留在这个请求里做**（`_validate_source`）。排进队列再在十分钟后
+      失败的话，用户看到的是一个莫名其妙失败的任务，而病根是他漏选了来源。
+      逐篇才会发现的错（这篇没有 DOI、Crossref 查不到）仍然是逐条 failed outcome，
+      那是 `run_bulk_refresh_job` 的事。
+
+    ★ **`counts` 在排队的那一刻就写好 `total`**，done/failed 是 0。页面读
+      counts 算进度，而"总共几篇"在排队时就是已知的——等 worker 跑起来才写的话，
+      队列里那段时间进度条没有分母。
+
+    ★ **为什么它不再同步跑**：一篇查询带着 PubMed 那 0.34s 的限流，选 50 篇就是
+      十几秒，而这十几秒整段攥着 SQLite 的写锁（§12.2）——web 进程那边用户点任何
+      要写库的东西都卡住。2026-10-24 之前全站没有 worker，所以只能同步 +
+      在调用方加一个篇数上限；现在有 worker 了，上限跟着这一步一起去掉。
+    """
+    _validate_source(source)
+    job = create_job(
+        db, account_id=account_id, kind=JOB_KIND_BULK_REFRESH_METADATA, library_id=library_id,
+        counts={"total": len(work_ids), "done": 0, "failed": 0},
+        payload={"source": source, "work_ids": [int(work_id) for work_id in work_ids]},
+    )
+    db.commit()
+    wake_worker()
+    return job
+
+
+def run_bulk_refresh_job(
+    db, job: JobDTO, *, transport=None, resolve=default_resolve
+) -> BulkRefreshResult:
+    """worker 的 handler：把排队好的那条批量补元数据跑完。
+
+    进来的时候 `job` 已经是 `running` 了（`claim_next_job` 抢的时候就改了），
+    参数在 `job.payload` 里（`enqueue_bulk_refresh_metadata` 放进去的）。
+
+    批量版 `refresh_work_metadata`——单个失败隔离，不中断其余项：没有对应 scheme
+    标识符、外部查询失败、**或者这篇文献已经不在了**的，各记一条失败 outcome，
+    这里只是把"抛异常"改成"记一条 failed outcome 接着查下一篇"。
+
+    ★★ **catch 的是 `(AppError, ValueError)`，比同步那版宽，而这是排队化逼出来的。**
+      同步版本只接 `(ValueError, MetadataLookupFailed)`，因为在**一个请求里**跑完
+      时"这批文献还在不在"根本不是个问题。排队之后多了一个时间窗：**排队到真跑
+      之间，文献可以被软删、被 purge、被合并掉**，于是 `refresh_work_metadata`
+      第一行的 `get_work` 抛 `WorkNotFound`——它继承 `NotFound`/`AppError`，
+      **不是** `ValueError`，于是会穿过逐篇隔离、把整条 job 炸掉：50 篇里第 3 篇
+      被删了，后面 47 篇一篇都不跑，而 job 的 reason 是一句 `文献不存在：927`。
+      这个缺陷是 2026-10-29 的实跑抓到的（探针自己把文献 purge 了，而 worker 还
+      没轮到它）。`run_bulk_review_job` 接的就是 `(AppError, ValueError)`——
+      **worker handler 的 catch 宽度和同步函数不是一个问题。**
+
+    ★ **它自己把父 job 收到终态**（有失败就是 `failed`），不交给 worker 兜底——
+      worker 只知道"handler 没抛异常"，而"50 篇里 3 篇失败"这个结论只有这里算得出来。
+
+    ★ **每篇 commit 一次**（§12.2）。一次查询带着限流是零点几到几秒，攥着写事务
+      进去的话 web 进程那边用户点任何要写库的东西都卡住；顺带让 `counts` 的进度
+      **边跑边可见**，而不是跑完才一次性出现。
+    """
+    payload = job.payload or {}
+    source = payload["source"]
+    work_ids = [int(work_id) for work_id in payload.get("work_ids", [])]
+    account_id = job.account_id
+    library_id = job.library_id
+    assert library_id is not None, "批量补元数据的 job 一定带 library_id"
+
+    #: ★ 这里**刻意不再调 `_validate_source`**：`refresh_work_metadata` 第一行就
+    #: 调它，所以「有哪些来源」这个判据在这条路上已经有住处了。在这儿再调一遍
+    #: 是同一个判据的第三份（enqueue 那一份答的是**另一个**问题——"什么时候报"，
+    #: 它让坏来源在请求里就被拒掉、不留下一条莫名其妙失败的 job）。
+    #: 真有一条 payload 带着坏来源进来（手改过的、或者旧版本留下的），每篇会各记
+    #: 一条 failed outcome，父 job 收成 `failed`——结果一样，而判据只有一处。
+    total = len(work_ids)
+
+    outcomes: list[BulkRefreshOutcome] = []
+    done = 0
+    failed = 0
+    for work_id in work_ids:
+        try:
+            refresh_work_metadata(
+                db,
+                account_id=account_id,
+                library_id=library_id,
+                work_id=work_id,
+                source=source,
+                transport=transport,
+                resolve=resolve,
+            )
+        except (AppError, ValueError) as exc:
+            failed += 1
+            outcomes.append(BulkRefreshOutcome(work_id=work_id, status="failed", reason=str(exc)))
+        else:
+            done += 1
+            outcomes.append(BulkRefreshOutcome(work_id=work_id, status="done"))
+        update_counts(db, job.id, {"total": total, "done": done, "failed": failed})
+        # ★ 每篇一 commit：放锁（§12.2）+ 让进度边跑边可见
+        db.commit()
+
+    final_status = "failed" if failed else "succeeded"
+    job = transition(db, job.id, final_status, allowed=BULK_REFRESH_TRANSITIONS)
+    return BulkRefreshResult(job=job, outcomes=tuple(outcomes))

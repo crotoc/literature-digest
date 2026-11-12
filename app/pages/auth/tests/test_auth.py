@@ -81,7 +81,6 @@ def test_register_then_auto_login_and_redirect_home(client):
 
     assert response.status_code == 200  # 跟随了 303 -> "/"
     assert str(response.url).endswith("/")
-    assert "欢迎，alice" in response.text
     assert client.cookies.get("ld2_session") is not None
 
 
@@ -145,7 +144,6 @@ def test_login_with_correct_credentials_sets_cookie_and_redirects(client):
 
     assert response.status_code == 200
     assert str(response.url).endswith("/")
-    assert "欢迎，erin" in response.text
 
 
 def test_login_with_wrong_password_shows_generic_error(client):

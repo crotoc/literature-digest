@@ -38,6 +38,7 @@ class AttachmentDTO:
     work_id: int
     role: str
     filename: str
+    original_filename: str
     rel_path: str | None
     digest: str
     size: int
@@ -52,6 +53,7 @@ def _attachment_dto(row: Attachment) -> AttachmentDTO:
         work_id=row.work_id,
         role=row.role,
         filename=row.filename,
+        original_filename=row.original_filename,
         rel_path=row.rel_path,
         digest=row.digest,
         size=row.size,
@@ -83,12 +85,20 @@ def create_attachment(
     filename: str,
     digest: str,
     size: int,
+    original_filename: str | None = None,
     role: str = DEFAULT_ROLE,
     rel_path: str | None = None,
     content_type: str | None = None,
 ) -> AttachmentDTO:
     """挂一个文件。`role="main"` 时自动把这篇文献原来的 main（如果有）降级
     成 `other`——一篇文献任何时候只有一个 main（供内嵌阅读器默认打开）。
+
+    `original_filename` 不给时记成 `filename`。**这个默认值是给"没有经过重命名"
+    那条路用的**（测试、以及任何直接按原名挂上去的调用点）：对它们来说这两个
+    问题的答案本来就是同一个。真正走模板改名的调用方
+    （`features/uploading.upload_file`）必须显式传用户上传时那个名字——它手里
+    `filename` 已经是渲染后的结果了，不传的话原名就永久丢了，而丢了就再也
+    重整不回去。
     """
     if role not in ROLES:
         raise ValueError(f"role 必须是 {sorted(ROLES)} 之一，收到 {role!r}")
@@ -101,6 +111,7 @@ def create_attachment(
         work_id=work_id,
         role=role,
         filename=filename,
+        original_filename=original_filename if original_filename is not None else filename,
         rel_path=rel_path,
         digest=digest,
         size=size,
@@ -137,6 +148,55 @@ def list_attachments_for_work(db: Session, work_id: int) -> list[AttachmentDTO]:
         .order_by((Attachment.role == "main").desc(), Attachment.created_at)
     )
     return [_attachment_dto(row) for row in rows]
+
+
+def list_attachments_for_library(db: Session, *, library_id: int) -> list[AttachmentDTO]:
+    """这个库里的全部附件，按 work 聚在一起（同一篇的排在一起，main 在前）。
+
+    「按模板重整全部附件的名字」要的就是这个清单。**不是**一篇篇
+    `list_attachments_for_work` 地问：那样的查询次数等于文献数，而这个问题
+    （"这个库里有哪些附件"）本来就是一次查询能回答的。
+
+    排序按 `work_id` 聚簇是给调用方用的：重命名时同一篇里撞名要加 `(2)`，
+    调用方可以一边扫一边攒当前这篇的名字集合，扫完一篇就扔掉，不用把整库的
+    名字全握在手里。
+    """
+    rows = db.scalars(
+        select(Attachment)
+        .where(Attachment.library_id == library_id)
+        .order_by(Attachment.work_id, (Attachment.role == "main").desc(), Attachment.created_at)
+    )
+    return [_attachment_dto(row) for row in rows]
+
+
+def rename_attachment(db: Session, attachment_id: int, *, filename: str) -> AttachmentDTO:
+    """改这个附件**现在叫什么**。`original_filename` 一个字都不动。
+
+    只改元数据：字节在 `caps/blobstore` 里按 sha256 存，名字不参与寻址，所以
+    改名不碰任何文件，也不可能把字节弄丢。
+
+    空名字直接拒——一个没有名字的附件在列表里是一行空白，下载下来是一个认不出
+    的文件，而这两样都没有任何一处会报错。
+    """
+    if not filename.strip():
+        raise ValueError("文件名不能是空的")
+    row = _get_attachment_row(db, attachment_id)
+    row.filename = filename
+    db.flush()
+    return _attachment_dto(row)
+
+
+def list_work_ids_with_pdf(db: Session, *, library_id: int) -> set[int]:
+    """这个库里至少挂了一个 `content_type == "application/pdf"` 附件的全部
+    `work_id`——给 `features/library_browse` 的筛选分面（Has PDF / No PDF）
+    用。随便一个附件都算的话这个分面就和"Has attachment"没区别了，没有
+    筛选意义，所以特意限定 PDF。"""
+    rows = db.scalars(
+        select(Attachment.work_id)
+        .where(Attachment.library_id == library_id, Attachment.content_type == "application/pdf")
+        .distinct()
+    )
+    return set(rows)
 
 
 def count_references(db: Session, digest: str) -> int:

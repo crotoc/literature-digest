@@ -5,8 +5,9 @@
 忘记密码只接了"入口显示不可用"这一半（见 `/forgot-password` 路由自己的
 注释和 `SMTP_CONFIGURED` 常量）——`features.accounts_auth` 的
 `request_password_reset`/`consume_password_reset` 两个函数本身已经完整
-可用，缺的是 v1 根本没有邮件发送能力（`adapters/delivery/mailer` 是 E4
-阶段才做），所以页面层这次只做"让用户知道这个功能存在、但现在打不开"，
+可用，缺的是这个项目**没有邮件发送能力**（原来 `adapters/delivery/mailer`
+是个零引用的 SMTP 适配器，2026-10-18 和 `telegram.py` 一起删了），所以
+页面层这次只做"让用户知道这个功能存在、但现在打不开"，
 不建一条在 v1 永远走不通的提交表单/POST 处理器。
 """
 
@@ -33,10 +34,10 @@ router = APIRouter()
 nav = None
 
 SMTP_CONFIGURED = False
-"""v1 没有 adapters/delivery/mailer（计划里是 E4 阶段才做），infra/config.py
-现在也没有任何 SMTP 字段——所以这里先硬编码一个常量，而不是去读一个还不
-存在的配置项。等 E4 真的接上 mailer、infra/config.py 有了 smtp_* 字段，
-把这里改成从 settings() 读出来即可，/forgot-password 这个路由本身不需要
+"""这个项目没有发邮件的能力，infra/config.py 也没有任何 SMTP 字段——所以
+这里先硬编码一个常量，而不是去读一个不存在的配置项。真要接上发信（SMTP
+适配器 + infra/config.py 的 smtp_* 字段），把这里改成从 settings() 读出来
+即可，/forgot-password 这个路由本身不需要
 跟着改签名（和 features.accounts_auth 的 request_password_reset 把
 smtp_configured 设计成参数是同一个理由）。"""
 
@@ -103,8 +104,8 @@ def login_submit(
 # SMTP_CONFIGURED 在 v1 恒为 False，request_password_reset() 一定会在
 # 生成令牌之前就抛 PasswordResetUnavailable，所以不建一个"提交邮箱"的
 # POST 表单——那会是一条永远只能走到同一句"不可用"提示的死代码路径，不如
-# GET 页面直接把这句话显示出来。等 E4 真的接上 mailer，再把表单和 POST
-# 处理器一起加上（到时候 SMTP_CONFIGURED 也会变成从 settings() 读出来）。
+# GET 页面直接把这句话显示出来。真要接上发信，再把表单和 POST 处理器一起
+# 加上（到时候 SMTP_CONFIGURED 也会变成从 settings() 读出来）。
 
 
 @router.get("/forgot-password", response_class=HTMLResponse)

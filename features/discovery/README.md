@@ -87,5 +87,5 @@ AI 编译出来的还是用户手动指定的（`source == "ai"` 还是 `"overri
 - **不做实时进度上报**：`run_discovery` 是一次同步调用，没有子 job——
   一轮发现只有两次 HTTP 请求（各来源一次），不是"长流程批量"，不需要
   `domain/jobs` 的子 job 粒度。
-- **不管 Candidate 之后怎么被人审阅/投递**：那是 E4 `features/reports`
+- **不管 Candidate 之后怎么被人审阅/投递**：那是报告/投递那一侧
   的职责，本模块只负责"发现并记录"。

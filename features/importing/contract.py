@@ -8,6 +8,7 @@ from features.importing.service import (
     ImportItemOutcome,
     ImportParseFailed,
     ImportResult,
+    import_parsed_records,
     import_records,
 )
 
@@ -19,5 +20,6 @@ __all__ = [
     "ImportItemOutcome",
     "ImportParseFailed",
     "ImportResult",
+    "import_parsed_records",
     "import_records",
 ]

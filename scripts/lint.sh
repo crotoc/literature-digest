@@ -41,6 +41,11 @@ if [ -n "$(printf '%s' "$hits" | tr -d '[:space:]')" ]; then
 else ok 3 '跨 domain 仅经由 contract'; fi
 
 # 4. features 之间互不 import（横向组合是 app 的职责）
+#
+# ★ 这条**没有例外**。2026-10-27 一度为 fulltext→uploading 开过一个，当天就
+#   撤了：改成「后置改名」之后根本不需要——fulltext 用自己的默认名落盘，
+#   app 层拿到 attachment_id 再调 uploading 改名。跨 feature 的组合是 app 的
+#   职责（§25.4），这条规则本来就是在说这件事。
 hits=''
 for d in features/*/; do
   [ -d "$d" ] || continue
@@ -76,17 +81,31 @@ else ok 6 '唯一 engine/session 工厂'; fi
 # 里没有出现过（约定是模块顶层 import），一旦真的需要更强的保证，设
 # `FULL_RULE7=1` 跑回全量执行（慢，但语义上更严格）。
 #
-# 已知结果（实测过，不是待查项）：FULL_RULE7=1 对 exporting/importing/
-# library_browse/organizing/pdf_reading/uploading/annotating 这几个
-# features 会报 FAIL，但根因不是代码层的隐式依赖——rules 1-6 和本规则的
-# 默认 collect-only 形态全绿，已经证明没有非法的模块级 import。真正原因
-# 是 app/pages/importing 和 app/pages/dedupe 各有一条端到端测试，自己的
-# 断言会 `client.get("/library")` 走到另一个页面的路由上去确认"导入/合并
-# 之后在文献库列表里确实能看到"——这类测试断言的是页面间的真实用户路径，
-# 天然会在 /library 所属页面被整个搬走时跟着炸，但它炸的方式是"断言内容
-# 对不上"（404），不是 ImportError，且不影响其余任何模块自己的单测。
-# 这是集成测试的固有代价，不是 rule 7 想抓的"模块间非法静态耦合"，不需要
-# 改代码去消除——跑 FULL_RULE7=1 看到这两个 FAIL 是预期内的，不是新问题。
+# 已知结果（2026-10-19 全量实跑过一遍，不是待查项）：FULL_RULE7=1 会对
+# **十几个** features 报 FAIL，而根因不是代码层的隐式依赖——rules 1-6 和
+# 本规则的默认 collect-only 形态全绿，已经证明没有非法的模块级 import。
+#
+# 真正原因：删掉一个 feature 会把直接 import 它的**页面目录整个搬走**（见
+# 下面 features/*/ 分支的注释），而仓库里有一批端到端测试是**借另一个页面
+# 的 UI 来布置前置条件**的——比如 app/pages/home 和 app/pages/library 的
+# 测试要先经 `/settings` 配一条 AI 连接 / 设一个附件命名模板 / 给标签挑一个
+# 颜色，app/pages/importing 和 app/pages/dedupe 的测试要 `client.get("/library")`
+# 确认"导入/合并之后在列表里真的看得见"。于是只要被删的 feature 的依赖方里
+# 有 settings / library / importing / dedupe / home 之一，那批测试就跟着炸。
+#
+# 实测抽查（挪走 features/tag_grouping → 连带搬走 app/pages/settings）：
+# 12 条失败，全部在 app/pages/{home,library}，全部是**断言内容对不上**（404），
+# 没有一条是 ImportError；其余 1793 条照旧通过。这是跨页面端到端测试的固有
+# 代价，不是 rule 7 想抓的"模块间非法静态耦合"，**不需要改代码去消除**。
+# 影响面会随着"用另一个页面布置前置条件"的测试增多而变大，所以这里不再列
+# 具体是哪几个 feature（列了必然过期，上一版就过期了）。
+#
+# ⚠️ 两条跑它之前要知道的事：
+#   1. **慢**：每个目标一次全量 pytest，二十来个目标 ≈ 一小时。
+#   2. **不能中途打断**：它是 `mv` 目录到 `mktemp -d` 再跑测试，**没有 trap
+#      做恢复**。Ctrl-C / 杀掉 ssh 有可能留下一个被挪走的模块目录（恢复办法：
+#      去 /tmp/tmp.* 里把目录名里的 `_` 还原成 `/` 挪回去）。
+# 日常验收用默认的 collect-only 形态就够——它才是防"非法静态 import"的那道闸。
 if [ "${SKIP_RULE7:-0}" = "1" ]; then
   printf '\033[33mskip\033[0m rule 7: 可插拔性（SKIP_RULE7=1）\n'
 else
@@ -134,7 +153,15 @@ else
           # 道理，这里把直接依赖方的整个目录也一起挪开。
           modpath=$(printf '%s' "${t%.py}" | tr '/' '.')
           modpath_re=$(printf '%s' "$modpath" | sed 's/\./\\./g')
-          dependents=$(grep -rlE "(from|import)[[:space:]]+${modpath_re}\\b" --include='*.py' \
+          # 两种 import 写法都要算：`from adapters.x.y import z` 和
+          # `from adapters.x import y`。只认前一种的时候，只用后一种写法的
+          # 模块会被漏掉，于是被依赖的那个文件被误判成"删掉它波及了无关
+          # 模块"——其实是它的直接依赖方没被一起挪开。（踩到这个的是当年的
+          # adapters/delivery + features/delivery，两边后来都删了。）
+          parentpath_re=$(printf '%s' "$(dirname "${t}")" | tr '/' '.' | sed 's/\./\\./g')
+          modname="${base%.py}"
+          import_re="(from|import)[[:space:]]+${modpath_re}\\b|from[[:space:]]+${parentpath_re}[[:space:]]+import[[:space:]]+[^#]*\\b${modname}\\b"
+          dependents=$(grep -rlE "$import_re" --include='*.py' \
                          features/ domain/ 2>/dev/null \
                        | sed -E 's#^(features|domain)/([^/]+)/.*#\1/\2#' | sort -u)
           # 上面只测到一层："哪个 features/domain 模块直接 import 这个
@@ -143,6 +170,13 @@ else
           # features/*/ 分支里 app/pages/auth 依赖 features/accounts_auth
           # 是同一个道理）——如果不把这些页面也一起挪开，它们的顶层 import
           # 会在 features 模块被挪走后失败，被误判成"删掉这个 adapter 波及
+          # ★ 搜索范围里的 app/worker/ 是 2026-10-24 加的，理由和当年加
+          #   app/api/ 一模一样（§24.2①a）：那时规则 7 只搜 app/pages/，于是
+          #   app/api/extension 这个"第二个客户端"没被一起挪开，它自己 import
+          #   不动、连带拖垒全部页面测试，表现成一串看不懂的 FAIL。
+          #   app/worker/ 是**第三个客户端**（后台进程），同一个坑。
+          #   注意它和 app/pages/<x> 形状不同：worker 只有一个目录、不按子目录
+          #   分，所以 sed 那边单独一条规则把它整段收成 `app/worker`。
           # 了无关模块"。所以这里再搜一层：对每个刚找到的 features/<x>
           # 依赖方，再找直接 import 它的 app/pages/<y>，一并加入要挪开的
           # 名单（domain/<x> 一般不会被 app/pages 直接按模块名 import 出
@@ -151,8 +185,8 @@ else
             dep_modpath=$(printf '%s' "$dep" | tr '/' '.')
             dep_modpath_re=$(printf '%s' "$dep_modpath" | sed 's/\./\\./g')
             page_dependents=$(grep -rlE "(from|import)[[:space:]]+${dep_modpath_re}\\b" --include='*.py' \
-                                 app/pages/ 2>/dev/null \
-                               | sed -E 's#^(app/pages)/([^/]+)/.*#\1/\2#' | sort -u)
+                                 app/pages/ app/api/ app/worker/ 2>/dev/null \
+                               | sed -E 's#^(app/pages|app/api)/([^/]+)/.*#\1/\2#; s#^app/worker/.*#app/worker#' | sort -u)
             dependents="$dependents $page_dependents"
           done
           dependents=$(printf '%s\n' $dependents | sort -u)
@@ -168,8 +202,8 @@ else
           modpath=$(printf '%s' "${t%/}" | tr '/' '.')
           modpath_re=$(printf '%s' "$modpath" | sed 's/\./\\./g')
           dependents=$(grep -rlE "(from|import)[[:space:]]+${modpath_re}\\b" --include='*.py' \
-                         app/pages/ 2>/dev/null \
-                       | sed -E 's#^(app/pages)/([^/]+)/.*#\1/\2#' | sort -u)
+                         app/pages/ app/api/ app/worker/ 2>/dev/null \
+                       | sed -E 's#^(app/pages|app/api)/([^/]+)/.*#\1/\2#; s#^app/worker/.*#app/worker#' | sort -u)
           ;;
       esac
       mv "$t" "$stash/" 2>/dev/null || continue

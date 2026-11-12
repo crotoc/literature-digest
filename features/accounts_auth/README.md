@@ -53,17 +53,17 @@
 ## 密码重置：`smtp_configured` 为什么是参数,不是本模块查的配置
 
 计划文档原话：「含密码重置（SMTP 未配时入口显示不可用,不保存邮件凭据）」。
-v1 范围内 `adapters/delivery/mailer` 还没有（计划里是 E4 阶段才做）,
+这个项目没有发邮件的能力（原来有个零引用的 SMTP 适配器,2026-10-18 删了）,
 `infra/config.py` 现在也确实没有任何 SMTP 字段——所以 `smtp_configured` 在
 v1 的真实调用点上几乎总会是 `False`,`request_password_reset()` 几乎总会
 抛 `PasswordResetUnavailable`。
 
-把它做成参数而不是在本模块里硬编码"直接拒绝",是为了 E4 接上真的 mailer
+把它做成参数而不是在本模块里硬编码"直接拒绝",是为了以后真接上发信
 之后不用改这个函数的签名或调用约定——`app/pages/auth` 到时候从
 `infra.config.settings()` 读出"SMTP 配好了没",原样传进来就行。这个函数
 "发令牌"的逻辑(反枚举:邮箱不存在返回 `None`,原样继承自
 `domain.accounts.request_password_reset`)已经是完整、可用的——缺的只是
-"谁把这个明文令牌真的发出去",那是调用方(以后是 mailer adapter)的职责,
+"谁把这个明文令牌真的发出去",那是调用方(以后某个 SMTP 适配器)的职责,
 本模块从一开始就不碰,也不保存任何邮件凭据。
 
 `consume_password_reset()` 多做一步 `MIN_PASSWORD_LENGTH` 校验——这是刻意
@@ -82,11 +82,11 @@ v1 的真实调用点上几乎总会是 `False`,`request_password_reset()` 几�
 
 | 没做的事 | 原因 |
 |---|---|
-| 真的发密码重置邮件 | `adapters/delivery/mailer` 是 E4 阶段的东西;本模块只负责发令牌、校验令牌 |
+| 真的发密码重置邮件 | 这个项目没有发邮件的能力;本模块只负责发令牌、校验令牌 |
 | 用户名大小写无关唯一性 | `domain.accounts` 本身就没做(见该模块 README 的裁剪范围),本模块不额外加 |
 | 密码复杂度规则(大小写/数字/符号) | 计划只要求长度 ≥12,没要求字符种类 |
 | 登录失败次数限制 / 账号锁定 | 计划未提;真要做属于新的一条策略,不是这个编排层现在的职责 |
-| 邮箱格式的严格校验(正则) | 计划原话是"邮箱含 @",故意只做这一条;更严格的校验要靠发确认邮件验证,但那依赖还不存在的 mailer |
+| 邮箱格式的严格校验(正则) | 计划原话是"邮箱含 @",故意只做这一条;更严格的校验要靠发确认邮件验证,但那依赖这个项目还没有的发信能力 |
 | "记住我"/多种会话时长档位 | `login()` 不内置任何 session 时长——cookie 多久过期完全是 `app/pages/auth` 设置 cookie 时的事,`resume_session()` 的 `max_age_seconds` 由调用方每次显式给 |
 | 多因素认证 / 社交登录 | 不在 v1 范围 |
 | session 列表管理页(查看/吊销其它设备的会话) | `domain.accounts.list_sessions`/`revoke_session` 已经具备,只是没有对应的编排函数——等 `app/pages/auth` 真的需要这个页面时再加,不先猜 |

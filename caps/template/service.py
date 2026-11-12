@@ -183,8 +183,9 @@ def render_bracket(
         values: 键名**不区分大小写**（内部统一小写查表）。
         on_missing:
             - `"raise"`（默认）：缺值抛 `MissingValue`。让 bug 露出来。
-            - `"empty"`：缺值渲染成空串。空段留下的 `__` 交给
-              `caps/slug.slugify` 折叠，不在这里处理。
+            - `"empty"`：缺值渲染成空串。空段留下的 `__` 用本模块的
+              `tidy_separators()` 收拾（**不要**用 `caps/slug.slugify`——
+              它会 casefold，把 `[FIRSTAUTHOR]`/`[Title]` 的大小写转换废掉）。
             - `"keep"`：原样留下 `[key]`，用于预览。
         list_separator: 列表值的连接符。文件名场景下它最终会被 slugify 归一，
             所以这里写什么都行。
@@ -223,6 +224,31 @@ def render_bracket(
         return _apply_case(text, _case_transform(written))
 
     return _PLACEHOLDER.sub(replace, template)
+
+
+#: `tidy_separators` 认哪些字符算分隔符。只有这三类——文件名场景下真正会被
+#: 用来分段的就是空格、下划线、连字符。
+SEPARATOR_CHARS = " _-"
+
+_SEPARATOR_RUN = re.compile(r"([\s_-])[\s_-]+")
+
+
+def tidy_separators(text: str) -> str:
+    """把连续的分隔符折叠成一个、首尾的去掉。
+
+    `on_missing="empty"` 渲染完会留下 `Chen__2026`（中间那个 `_` 本来属于
+    空掉的占位）或者 `_2026`（第一个占位就空了）。这一步把它们收拾干净。
+
+    **不是 slug 化**：大小写、非 ASCII 字符、文件系统非法字符一概不动——
+    前者是本模块自己的功能（`[FIRSTAUTHOR]`/`[Title]`），后两者归
+    `caps/slug` 和调用方。
+
+    >>> tidy_separators("Chen__2026_-_Title")
+    'Chen_2026-Title'
+    >>> tidy_separators("_2026_")
+    '2026'
+    """
+    return _SEPARATOR_RUN.sub(r"\1", text).strip(SEPARATOR_CHARS)
 
 
 # ── Jinja（给 prompt）─────────────────────────────────────────────────────

@@ -1,0 +1,53 @@
+{#- AI 提案的结果区。**单独一个片段**，由 `/settings/tags/propose-*` 在
+    `fragment=1` 时单独渲染，页面上由 `__proposeTags()` 换掉 `#tag-proposals`
+    的 outerHTML。
+
+    为什么连 error 也在这里面：这一块的失败（没配 AI 连接、LLM 调用失败）
+    只跟这一次提案有关，写到页面顶部那条全局横幅上的话，用户得滚回去看。 -#}
+<div id="tag-proposals">
+  {% if tag_proposal_error %}
+    <div class="alert alert-danger mt-2 mb-0">{{ tag_proposal_error }}</div>
+  {% elif tag_proposal_kind %}
+    <div class="card p-2 mt-2 ai-proposal-list">
+      {#- 标题行右边一个 ×：整张提案卡片关掉。提案不落库（确认合并才会改库），
+          所以"关掉"就是把这块 DOM 删掉，没有任何服务端动作。 -#}
+      <div class="ai-proposal-head">
+        <strong>{{ tag_proposal_kind }}</strong>
+        <button type="button" class="ai-proposal-close" onclick="__dismissProposals(this)"
+                title="关掉这份提案（不会改动任何标签）"
+                aria-label="关掉这份提案">×</button>
+      </div>
+      {% if not tag_proposals %}
+        <p class="muted mb-0">{{ proposal_empty_text | default("AI 没有找到可以合并的标签。") }}</p>
+      {% endif %}
+      {% for proposal in tag_proposals %}
+        {#- 「确认」走 fetch：整页刷新会把这份提案整个弄丢（提案不落库），
+            用户 2026-10-20 反馈"只点了一组，整个推荐都关闭了"就是这个。
+            `<form>` 和 action 都留着——没有 JS 时照常整页提交，服务端两条路都在。 -#}
+        {#- ★ action 和下面那个按钮的文案是**传进来的**，不写死：两种提案长得
+            一样但后果完全不同（分组可逆、合并不可逆）。写死一个 action 的话，
+            总有一天会出现"按钮说分组、点下去在合并"。 -#}
+        <form method="post" class="ai-proposal-form"
+              action="{{ proposal_action | default('/settings/tags/merge') }}"
+              onsubmit="return __mergeOneProposal(this);">
+          <input type="hidden" name="library_id" value="{{ tag_library_id }}">
+          {% for tid in proposal.tag_ids %}<input type="hidden" name="tag_ids" value="{{ tid }}">{% endfor %}
+          <span class="muted">
+            {% for tid in proposal.tag_ids %}{{ tags_by_id[tid].name if tid in tags_by_id else tid }}{% if not loop.last %} + {% endif %}{% endfor %}
+          </span>
+          →
+          <input type="text" class="form-control form-control-sm" name="target_name"
+                 value="{{ proposal.name }}" size="12" required>
+          <button type="submit" class="btn btn-sm"
+                  title="{{ proposal_confirm_title | default('把这几个标签合并成一个——不可逆') }}"
+                  >{{ proposal_confirm_label | default("确认") }}</button>
+          {#- 「取消」只是把这一条从列表里去掉。**必须 type="button"**，
+              不然它会当成提交按钮，点一下就真的合并了。 -#}
+          <button type="button" class="btn btn-sm btn-ghost-secondary ai-proposal-cancel"
+                  onclick="__dismissOneProposal(this)"
+                  title="不要这一组（只是从列表里去掉，什么都不改）">取消</button>
+        </form>
+      {% endfor %}
+    </div>
+  {% endif %}
+</div>

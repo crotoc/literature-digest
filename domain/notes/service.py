@@ -80,3 +80,10 @@ def list_notes_for_works(db: Session, work_ids: list[int]) -> dict[int, WorkNote
         return {}
     rows = db.scalars(select(WorkNote).where(WorkNote.work_id.in_(work_ids)))
     return {row.work_id: _note_dto(row) for row in rows}
+
+
+def list_work_ids_with_notes(db: Session, *, library_id: int) -> set[int]:
+    """这个库里有笔记的全部 `work_id`——给 `features/library_browse` 的
+    筛选分面（Has notes / No notes）用。"""
+    rows = db.scalars(select(WorkNote.work_id).where(WorkNote.library_id == library_id).distinct())
+    return set(rows)

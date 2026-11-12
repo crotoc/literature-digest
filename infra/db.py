@@ -7,14 +7,20 @@ init_db() 必须在**所有** domain 的 models 被 import 之后调用，否则
 新进程首次请求会报 no such table（规避清单 #2）。调用点在 app/main.py。
 """
 
+import logging
+import sys
+import time
+import traceback
 from collections.abc import Iterator
 from contextlib import contextmanager
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from infra.config import settings
+
+log = logging.getLogger(__name__)
 
 
 class Base(DeclarativeBase):
@@ -26,7 +32,97 @@ def _make_engine():
     kwargs: dict = {"pool_pre_ping": True, "future": True}
     if url.startswith("sqlite"):
         kwargs["connect_args"] = {"check_same_thread": False}
-    return create_engine(url, **kwargs)
+    engine = create_engine(url, **kwargs)
+    if url.startswith("sqlite") and ":memory:" not in url:
+        _enable_sqlite_wal(engine)
+        _log_slow_write_transactions(engine)
+    return engine
+
+
+def _enable_sqlite_wal(engine) -> None:
+    """文件型 SQLite 一律开 WAL + 一个像样的 busy_timeout。
+
+    默认的 rollback journal 模式下**一个写事务会把所有读也挡住**。这个项目
+    里有在请求内同步跑完的长流程（`features/fulltext` 要联网抓 PDF，几秒到
+    几十秒），那期间它的 session 已经 flush 过、持着写事务，于是同一时间点
+    别的请求（哪怕只是打开附件、刷列表）全部撞上
+    `sqlite3.OperationalError: database is locked`——用户看到的就是"点查看
+    卡住、点下载报错"。WAL 下读写互不阻塞，这类假故障直接消失。
+
+    busy_timeout 给 15 秒：WAL 只保证"读不被写挡住"，写与写之间仍然要排队，
+    两个批量下载同时点就会用上这个等待。
+
+    **这不能替代"别在请求里长时间持着写事务"**（见 `features/fulltext` 里
+    每一步做完就 commit 的写法），只是把代价从"整站不可用"降到"稍微等一下"。
+    内存库（测试）不需要，也开不了 WAL。
+    """
+
+    @event.listens_for(engine, "connect")
+    def _set_sqlite_pragmas(dbapi_connection, _record):  # pragma: no cover - 建连时执行
+        cursor = dbapi_connection.cursor()
+        try:
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA busy_timeout=15000")
+            # NORMAL：WAL 下仍然是崩溃安全的（只在断电时可能丢最后几个事务），
+            # 换来每次 commit 不用等 fsync。dev 机器上这个权衡没有争议。
+            cursor.execute("PRAGMA synchronous=NORMAL")
+        finally:
+            cursor.close()
+
+
+#: 写事务攥着超过这么多秒没 commit/rollback 就记一条警告。15 秒是
+#: busy_timeout 真正炸出 `database is locked` 的门槛；1 秒封顶是为了在真正
+#: 炸锁之前就先逮到是谁攥着——事后翻 app.log 只看得到最后撞锁的那个请求，
+#: 看不到真正攥着锁、自己却什么事都没有的那一个。
+_SLOW_TX_SECONDS = 1.0
+
+
+def _log_slow_write_transactions(engine) -> None:
+    """事务一开始就记下调用栈，commit/rollback 的时候算一下攥了多久。
+
+    超过 `_SLOW_TX_SECONDS` 才打日志，带着**开始那一刻**的调用栈——这是
+    为了回答"是谁在网络 I/O 之类的慢操作期间还没放锁"（§12.2/§18.4 反复
+    撞过的那类事故），事后只看撞锁那条请求的日志看不出真正的攥锁者是谁。
+
+    ★ 叫"事务"不叫"写事务"：ORM 的每一次 `Session` 操作（哪怕只是一句
+      `SELECT`）都会经过 SQLAlchemy Core 的 `begin`/`commit`，所以这条诊断
+      对纯读事务一样会触发——原来的文案断言了"写"，一条慢读会被这句话误导
+      成"有人攥着写锁"，白跑一轮排查方向。
+
+    ★ 调用栈只在 `begin` 这一刻**拍帧**，不立刻拼成字符串：`lookup_lines=False`
+      把"读源码行、格式化成文本"这一步推迟到真正判定超时、要打日志的那一刻
+      （`_check` 里的 `.format()`）。不这样做的话，每一次事务——包括绝大多数
+      远远够不到 `_SLOW_TX_SECONDS` 门槛的那些——都要为一份大概率用不上的
+      详细调用栈文本付一次 `linecache` 文件 I/O，这个开销是常驻的，不是只在
+      真正慢的那几次才付。
+    """
+
+    @event.listens_for(engine, "begin")
+    def _tx_begin(conn):
+        conn.info["slow_tx_started_at"] = time.monotonic()
+        conn.info["slow_tx_stack"] = traceback.StackSummary.extract(
+            traceback.walk_stack(sys._getframe().f_back), lookup_lines=False
+        )
+
+    def _check(conn, outcome: str) -> None:
+        started = conn.info.pop("slow_tx_started_at", None)
+        stack = conn.info.pop("slow_tx_stack", None)
+        if started is None:
+            return
+        duration = time.monotonic() - started
+        if duration >= _SLOW_TX_SECONDS:
+            log.warning(
+                "事务攥了 %.2f 秒才 %s，开始那一刻的调用栈：\n%s",
+                duration, outcome, "".join(stack.format()) if stack else "",
+            )
+
+    @event.listens_for(engine, "commit")
+    def _tx_commit(conn):
+        _check(conn, "commit")
+
+    @event.listens_for(engine, "rollback")
+    def _tx_rollback(conn):
+        _check(conn, "rollback")
 
 
 ENGINE = _make_engine()

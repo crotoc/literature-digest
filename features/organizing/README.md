@@ -83,8 +83,13 @@ attachments……跨 domain 的级联顺序由 `features/organizing` 编排，�
 那段编排：依次清 `work_tags`/`work_folders`/`work_notes`/`attachments`
 （连带回收孤儿 blob，复用和 `features/uploading.remove_attachment` 完全
 同构的"先判断是否变孤儿、再决定要不要删 blob"逻辑——两个 feature 禁止
-互相 import，这段十行逻辑各自留一份，和 `_naming_values`/
-`_fill_missing_fields` 是同一类必要重复），最后才删 `works` 行本身。
+互相 import，这段十行逻辑各自留一份，和 `_fill_missing_fields` 是同一类
+必要重复），最后才删 `works` 行本身。
+
+（原来这里还举了 `_naming_values` 当例子。**那一例 2026-10-23 已经不成立**：
+它的两份拷贝逐字相同，词表一扩就会漂，所以降到了
+`caps/bibformats.naming_values`——"必要重复"的判据不是"规则 4 禁止 import"，
+而是**这段逻辑属不属于某一层的共同知识**。属于就该降下去。）
 
 ### 为什么彻底删除前必须先移入回收站（`WorkNotInTrash`）
 

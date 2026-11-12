@@ -38,7 +38,11 @@ _ITEM_TYPE_TO_CSL_TYPE = {
 }
 
 _SIMPLE_CSL_KEYS = {
-    "container-title": "container_title",
+    # CSL 里 container-title 是**全称**、container-title-short 是缩写。
+    # 这里先把 container-title 收进全称，短名从 container-title-short 来；
+    # 下面 `_record_from_item` 再做"短名没有就退回全称"那一步。
+    "container-title": "container_title_full",
+    "container-title-short": "container_title",
     "volume": "volume",
     "issue": "issue",
     "page": "pages",
@@ -53,7 +57,12 @@ _SIMPLE_CSL_KEYS = {
     "note": "note",
 }
 _RECORD_KEY_TO_CSL = {v: k for k, v in _SIMPLE_CSL_KEYS.items()}
+
+# accessed 不走 _SIMPLE_CSL_KEYS（它是日期对象，不是裸字符串），但也不该被当成
+# "别家的多余字段"收进 extra——否则序列化时会写出两份。
+_HANDLED_EXTRA_CSL_KEYS = frozenset({"accessed"})
 _HANDLED_CSL_KEYS = frozenset(_SIMPLE_CSL_KEYS) | {"id", "type", "title", "author", "issued"}
+_HANDLED_CSL_KEYS = _HANDLED_CSL_KEYS | _HANDLED_EXTRA_CSL_KEYS
 _MISSING = object()
 
 
@@ -87,6 +96,27 @@ def _record_from_item(item: dict[str, Any]) -> Record:
     for csl_key, record_key in _SIMPLE_CSL_KEYS.items():
         if csl_key in item:
             kwargs[record_key] = item[csl_key]
+
+    # 短名没给就用全称——"只写了一个 container-title"是最常见的情况，这一步让
+    # 它的行为和加这个字段之前完全一样。
+    if "container_title" not in kwargs and "container_title_full" in kwargs:
+        kwargs["container_title"] = kwargs["container_title_full"]
+
+    # CSL 的 accessed 是一个日期对象。我们这一列是自由文本（可能只有年月），
+    # 所以只认 `raw`（CSL 规范允许的原样字符串）和 `date-parts` 这两种常见写法，
+    # 认不出来就不要——比把它硬塞成一个错的日期好。
+    accessed = item.get("accessed")
+    if isinstance(accessed, dict):
+        if isinstance(accessed.get("raw"), str):
+            kwargs["accessed_date"] = accessed["raw"]
+        else:
+            parts = accessed.get("date-parts")
+            if isinstance(parts, list) and parts and isinstance(parts[0], list):
+                kwargs["accessed_date"] = "-".join(
+                    f"{int(v):02d}" if i else str(int(v))
+                    for i, v in enumerate(parts[0])
+                    if isinstance(v, (int, str)) and str(v).strip().isdigit()
+                )
 
     extra: dict[str, Any] = {"csl_type": csl_type}
     extra.update({k: v for k, v in item.items() if k not in _HANDLED_CSL_KEYS})
@@ -141,6 +171,15 @@ def _item_from_record(record: Record) -> dict[str, Any]:
         extra.pop(key, None)  # 别家格式的记号，不是真实的 CSL-JSON 字段
 
     item: dict[str, Any] = {"id": record.citekey or "", "type": csl_type}
+    # CSL 的 container-title 是全称。只有短名时就把短名写在那儿（我们确实
+    # 不知道全称，而留空会丢掉信息）；两个都有且不一样才写 container-title-short。
+    full = record.container_title_full or record.container_title
+    if full:
+        item["container-title"] = full
+    if record.container_title and record.container_title != full:
+        item["container-title-short"] = record.container_title
+    if record.accessed_date:
+        item["accessed"] = {"raw": record.accessed_date}
     if record.title:
         item["title"] = record.title
     if record.authors:

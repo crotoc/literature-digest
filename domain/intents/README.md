@@ -87,7 +87,7 @@ list_candidates(db, *, intent_id, discovery_run_id=None, limit=100) -> list[Cand
 
 | 没做的事 | 原因 |
 |---|---|
-| 候选文献与 `domain/works` 的去重比对（标题/标识符撞库） | 那是"要不要真的收进某个库"这一步的知识，属于 `features/reports`（E4）或后续的导入流程，不是发现阶段的职责——发现阶段只负责"这条来源记录我之前见过没有" |
+| 候选文献与 `domain/works` 的去重比对（标题/标识符撞库） | 那是"要不要真的收进某个库"这一步的知识，属于投递/报告那一侧或后续的导入流程，不是发现阶段的职责——发现阶段只负责"这条来源记录我之前见过没有" |
 | `query_json` 的结构校验 | 结构因数据源而异，交给 `features/query_planner`/`features/discovery` 自行约定和解释 |
 | 一个 intent 挂多个账号/共享给其他账号 | v1 没有这种协作场景 |
 | 发现运行的子级状态机（比如"正在查 crossref"/"正在查 pubmed"） | 规模小（固定两三个数据源），不需要 `domain/jobs` 那种"长流程批量每项一行"的粒度，`discovery_runs` 的粗粒度 status 够用 |

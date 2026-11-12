@@ -6,6 +6,7 @@ from caps.template.contract import (
     ON_MISSING_EMPTY,
     ON_MISSING_KEEP,
     ON_MISSING_RAISE,
+    SEPARATOR_CHARS,
     MissingValue,
     OutputTooLarge,
     Placeholder,
@@ -16,6 +17,7 @@ from caps.template.contract import (
     jinja_variables,
     render_bracket,
     render_jinja,
+    tidy_separators,
     validate_bracket_template,
 )
 
@@ -25,6 +27,7 @@ __all__ = [
     "ON_MISSING_EMPTY",
     "ON_MISSING_KEEP",
     "ON_MISSING_RAISE",
+    "SEPARATOR_CHARS",
     "MissingValue",
     "OutputTooLarge",
     "Placeholder",
@@ -34,6 +37,7 @@ __all__ = [
     "iter_placeholders",
     "jinja_variables",
     "render_bracket",
+    "tidy_separators",
     "render_jinja",
     "validate_bracket_template",
 ]

@@ -52,7 +52,7 @@ _ITEM_TYPE_TO_RIS_TYPE = {
 
 # 这些 tag 由本模块显式处理；其余全部落进 extra，key 用原始 tag 名。
 _HANDLED_TAGS = frozenset(
-    {"TY", "ER", "AU", "A1", "TI", "T1", "T2", "JO", "JF", "BT", "PY", "Y1",
+    {"TY", "ER", "AU", "A1", "TI", "T1", "T2", "JO", "J2", "JF", "BT", "PY", "Y1", "Y2",
      "VL", "IS", "SP", "EP", "PB", "DO", "SN", "UR", "AB", "N2", "LA", "N1"}
 )
 
@@ -113,11 +113,19 @@ def _record_from_fields(fields: dict[str, list[str]]) -> Record:
     authors = tuple(parse_person(v) for v in (fields.get("AU") or fields.get("A1") or []))
 
     title = _first(fields, "TI") or _first(fields, "T1")
-    container_title = _first(fields, "BT") or _first(fields, "T2") or _first(fields, "JO") or _first(
-        fields, "JF"
+    # JO/J2 是缩写刊名、JF 是全称（RIS 规范就这么分）。短名取不到时退回全称，
+    # 所以只写了 JF 的文件和以前的行为一样（那时四个标签是收进同一个字段的）。
+    container_title_full = _first(fields, "JF")
+    container_title = (
+        _first(fields, "BT")
+        or _first(fields, "T2")
+        or _first(fields, "JO")
+        or _first(fields, "J2")
+        or container_title_full
     )
 
     year, month, day = _parse_ris_date(_first(fields, "PY") or _first(fields, "Y1"))
+    accessed_date = _first(fields, "Y2")
 
     sp = _first(fields, "SP")
     ep = _first(fields, "EP")
@@ -148,9 +156,11 @@ def _record_from_fields(fields: dict[str, list[str]]) -> Record:
         month=month,
         day=day,
         container_title=container_title,
+        container_title_full=container_title_full,
         volume=_first(fields, "VL"),
         issue=_first(fields, "IS"),
         pages=pages,
+        accessed_date=accessed_date,
         publisher=_first(fields, "PB"),
         doi=_first(fields, "DO"),
         isbn=isbn,
@@ -209,10 +219,15 @@ def _serialize_one(record: Record) -> list[str]:
     if record.container_title:
         tag = "BT" if record.item_type in ("book", "book_chapter") else "T2"
         lines.append(f"{tag}  - {record.container_title}")
+    # 全称单独写一条 JF——只在确实有全称时写，不拿短名去冒充。
+    if record.container_title_full:
+        lines.append(f"JF  - {record.container_title_full}")
 
     if record.year is not None:
         date = f"{record.year}/{record.month or ''}/{record.day or ''}/"
         lines.append(f"PY  - {date}")
+    if record.accessed_date:
+        lines.append(f"Y2  - {record.accessed_date}")
 
     if record.volume:
         lines.append(f"VL  - {record.volume}")

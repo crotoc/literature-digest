@@ -242,6 +242,14 @@ def get_session(db: Session, session_id: int) -> SessionDTO:
     """校验一个从已验证签名的 cookie 里解出来的 session_id 还活着，顺手刷新
     `last_seen_at`。
 
+    这里是 `commit()`，不是 `flush()`：这行走在 `current_account` 依赖里，
+    几乎每个请求都会过一遍，而 FastAPI 的 `Depends(db)` 要等整个请求处理完
+    才收尾 commit——`flush()` 的话这个写事务会一直开到请求结束，期间同一条
+    SQLite 连接上任何别的写请求都会撞 `database is locked`（WAL 下写和写
+    仍然互斥）。请求量一高（比如扩展并发几个取件 job，每个都会调这条
+    鉴权）就很容易撞上。这里提前 commit 掉，锁立刻释放，不用等那条请求
+    剩下的逻辑跑完。
+
     Raises:
         SessionNotFound: 没这一行（比如数据被清过）。
         SessionRevoked: 这一行存在但已经被吊销。
@@ -252,7 +260,7 @@ def get_session(db: Session, session_id: int) -> SessionDTO:
     if row.revoked_at is not None:
         raise SessionRevoked(f"会话已吊销：{session_id}")
     row.last_seen_at = _utcnow()
-    db.flush()
+    db.commit()
     return _session_dto(row)
 
 
@@ -297,6 +305,14 @@ def create_api_token(db: Session, account_id: int, *, name: str | None = None) -
 def verify_api_token(db: Session, plaintext: str) -> ApiTokenDTO:
     """按明文校验 API token，顺手刷新 `last_used_at`。
 
+    这里是 `commit()`，不是 `flush()`——和 `get_session()` 同一个理由（见那边
+    docstring）：这行走在 `/api/extension/*`、`/api/v1/*` 每一个请求的鉴权
+    依赖里，`flush()` 的话这个写事务要等到整条请求结束才收尾。扩展那边轮询
+    `/pending`/`/next`/`/observe` 又勤又并发（§96 之后最多 4 条 job 同时处理），
+    这行事实上是全站写得最频繁的一条——不提前 commit 的话，别的并发请求
+    （包括这一行自己）很容易在 `busy_timeout`（15 秒）里互相等到
+    `database is locked`（实测抓到：`infra.db` 的慢事务诊断直接指到这一行）。
+
     Raises:
         TokenNotFound: 前缀都没查到匹配行。
         TokenRevoked: 查到了但已被吊销。
@@ -311,7 +327,7 @@ def verify_api_token(db: Session, plaintext: str) -> ApiTokenDTO:
     if not verify_token(plaintext, row.token_hash):
         raise InvalidCredentials("token 不对")
     row.last_used_at = _utcnow()
-    db.flush()
+    db.commit()
     return _token_dto(row)
 
 
@@ -335,6 +351,23 @@ def list_api_tokens(db: Session, account_id: int) -> list[ApiTokenDTO]:
     return [_token_dto(row) for row in rows]
 
 
+def has_browser_extension(db: Session, account_id: int) -> bool:
+    """这个账号装没装浏览器扩展——以"有没有一个没吊销的 api_token"为准。
+
+    **这是「要不要把取件任务交给扩展」这个问题的唯一住处**（2026-11-05，⑥.a）。
+    以前它住在 `app/pages/library/guards`，而且只有单篇那条路问它；批量那条路
+    §84 之后压根不问（于是批量拿不到机构会话，天花板是 239 篇里的 10 篇）。
+    ⑥ 把两条路收成一套，答案就只能有一个住处——而「这个账号装了什么」是个
+    **账号**问题，住在这里，不住在某个页面的 guard 里。
+
+    没装就别交接：那条 job 会停在等一个永远不会来的客户端，用户只看到一个一直
+    "进行中"的任务。没装时直接判失败、提示去装扩展，更诚实。
+    """
+    return any(token.revoked_at is None for token in db.scalars(
+        select(ApiToken).where(ApiToken.account_id == account_id)
+    ))
+
+
 # ── 密码重置 ───────────────────────────────────────────────────────────────
 
 
@@ -350,6 +383,14 @@ def request_password_reset(
     应该对"邮箱不存在"和"邮箱存在"展示同一句提示文案，不然等于告诉外部
     "这个邮箱注册过"。返回值里的明文同 API token，只在这一次能拿到，调用方
     负责发邮件，本模块不知道怎么发邮件。
+
+    这里是 `commit()`，不是 `flush()`——和 `get_session()`/`verify_api_token()`
+    同一个理由（见那两边 docstring）：调用方拿到返回值之后要去发邮件，那是一次
+    网络 I/O，`flush()` 的话这个写事务会一直开到那次发信也跑完、整条请求结束
+    才收尾，期间同一条 SQLite 连接上任何别的写请求都会撞 `database is locked`。
+    v1 这条路目前打不到（`SMTP_CONFIGURED` 恒为 `False`，见
+    `app/pages/auth/page.py`），但闸一旦打开，"发邮件时还攥着一把写锁"就是
+    立刻会撞上的那类问题，这里先按同一条纪律处理，不留给接线那天去踩。
     """
     if ttl_seconds <= 0:
         raise ValueError("ttl_seconds 必须为正")
@@ -366,7 +407,7 @@ def request_password_reset(
         expires_at=_utcnow() + timedelta(seconds=ttl_seconds),
     )
     db.add(reset)
-    db.flush()
+    db.commit()
     return _account_dto(row), token.plaintext
 
 

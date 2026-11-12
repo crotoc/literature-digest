@@ -14,6 +14,7 @@ from collections.abc import Sequence
 
 from caps.bibformats.record import (
     FORMAT_TYPE_KEYS,
+    FileRef,
     ParseError,
     Record,
     format_person,
@@ -57,6 +58,7 @@ _CONSUMED_FIELDS = frozenset(
     {
         "author", "title", "year", "month", "pages", "publisher", "school", "institution",
         "journal", "booktitle", "volume", "number", "doi", "pmid", "isbn", "issn", "url",
+        "urldate",
         "abstract", "language", "note",
     }
 )
@@ -135,6 +137,45 @@ def _unwrap_value(raw: str) -> str:
     return raw
 
 
+def _strip_protection(text: str | None) -> str | None:
+    """脱掉 BibTeX 的大小写保护花括号。
+
+    `_unwrap_value` 只脱**最外面那一对定界符**，里面的 `{CRISPR}` 原样留着。
+    而 Zotero 给每个缩写都套一层 `{}`，所以**几乎每条 Zotero 标题都会带着
+    花括号进库**（2026-10-26 实测）——这些字符在 BibTeX 里是**排版指令**，
+    不是标题的一部分。
+
+    ★ 刻意不用在三个地方：
+      - `author`：`parse_person` 正是靠 `{...}` 认机构作者的，先脱就认不出来了；
+      - `extra`：那半边的契约就是「没认出来的字段**按原名原样**留着」，
+        脱了就不是原样了（`file = {...}` 这种路径尤其不能动）；
+      - 标识符（doi/url/isbn/...）：它们本来就不该有保护组，真有的话原样留着
+        更容易看出是源文件写错了。
+
+    转义过的真花括号（`\\{` / `\\}`）**原样两个字符留着**：改成裸的 `{`
+    会让「解析再序列化回 BibTeX」吐出一个不配对的括号。
+    LaTeX 命令（`\\textbf{x}`）这里**不解释**——括号去掉、命令名留着，
+    和改之前一样是半截的；真要处理那是另一件事。
+    """
+    if text is None:
+        return None
+    out: list[str] = []
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\" and i + 1 < len(text) and text[i + 1] in "{}":
+            out.append(ch)
+            out.append(text[i + 1])
+            i += 2
+            continue
+        if ch in "{}":
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out).strip()
+
+
 def _record_from_entry(entry_type: str, body: str) -> Record:
     parts = _split_top_level(body)
     citekey = parts[0].strip() if parts else None
@@ -154,7 +195,7 @@ def _record_from_entry(entry_type: str, body: str) -> Record:
         names = raw_fields["author"].split(" and ")
         authors = tuple(parse_person(n) for n in names if n.strip())
 
-    title = raw_fields.get("title")
+    title = _strip_protection(raw_fields.get("title"))
     year = int(raw_fields["year"]) if raw_fields.get("year", "").strip().isdigit() else None
     month = _parse_month(raw_fields.get("month"))
     pages = raw_fields["pages"].replace("--", "-") if "pages" in raw_fields else None
@@ -162,11 +203,14 @@ def _record_from_entry(entry_type: str, body: str) -> Record:
     publisher = raw_fields.get("publisher")
     if publisher is None:
         publisher = raw_fields.get("school") or raw_fields.get("institution")
+    publisher = _strip_protection(publisher)
 
     extra = {"bibtex_type": entry_type}
     extra.update({k: v for k, v in raw_fields.items() if k not in _CONSUMED_FIELDS})
 
-    container_title = raw_fields.get("journal") or raw_fields.get("booktitle")
+    container_title = _strip_protection(raw_fields.get("journal") or raw_fields.get("booktitle"))
+    # BibTeX 不分全称/缩写，所以 journal 只进短名这一个字段——不猜它是哪种。
+    accessed_date = raw_fields.get("urldate")
 
     return Record(
         item_type=item_type,
@@ -176,6 +220,7 @@ def _record_from_entry(entry_type: str, body: str) -> Record:
         year=year,
         month=month,
         container_title=container_title,
+        accessed_date=accessed_date,
         volume=raw_fields.get("volume"),
         issue=raw_fields.get("number"),
         pages=pages,
@@ -185,9 +230,9 @@ def _record_from_entry(entry_type: str, body: str) -> Record:
         isbn=raw_fields.get("isbn"),
         issn=raw_fields.get("issn"),
         url=raw_fields.get("url"),
-        abstract=raw_fields.get("abstract"),
+        abstract=_strip_protection(raw_fields.get("abstract")),
         language=raw_fields.get("language"),
-        note=raw_fields.get("note"),
+        note=_strip_protection(raw_fields.get("note")),
         extra=extra,
     )
 
@@ -226,9 +271,12 @@ def _serialize_one(record: Record) -> str:
         fields.append(("title", record.title))
 
     is_conference_or_chapter = record.item_type in ("conference_paper", "book_chapter")
-    if record.container_title:
+    # 写出时全称优先：BibTeX 的 journal 字段会被 bst 原样排版，而大多数样式
+    # 期望的是拼全的刊名。
+    container_out = record.container_title_full or record.container_title
+    if container_out:
         key = "booktitle" if is_conference_or_chapter else "journal"
-        fields.append((key, record.container_title))
+        fields.append((key, container_out))
 
     if record.year is not None:
         fields.append(("year", str(record.year)))
@@ -255,6 +303,8 @@ def _serialize_one(record: Record) -> str:
         fields.append(("issn", record.issn))
     if record.url:
         fields.append(("url", record.url))
+    if record.accessed_date:
+        fields.append(("urldate", record.accessed_date))
     if record.abstract:
         fields.append(("abstract", record.abstract))
     if record.language:
@@ -267,3 +317,98 @@ def _serialize_one(record: Record) -> str:
 
     body = ",\n".join(f"  {key} = {{{value}}}" for key, value in fields)
     return f"@{entry_type}{{{citekey},\n{body}\n}}\n"
+
+
+#: Zotero 的 `file = {...}` 用 `;` 分条、每条 `标题:路径:MIME`，
+#: 三个分隔符（`\\` `:` `;`）在内容里出现时用反斜杠转义。
+_FILE_FIELD_SEPARATORS = ";:"
+
+
+def _split_escaped(text: str, separator: str) -> list[str]:
+    """按 `separator` 切，跳过被反斜杠转义的那些分隔符。
+
+    ★ **保留转义序列原样，不在这里解**。`file` 字段是**两层**分隔
+    （先 `;` 分条、再 `:` 分段），第一层就把 `\\:` 解成 `:` 的话，第二层
+    会拿着一个已经没有转义信息的字符串去切——`a\\:b:路径:MIME` 会裂成
+    `a` / `b` / `路径`，标题和路径全错位，而且**没有任何一步会报错**
+    （2026-10-26 实测踩到）。解转义统一放在最后一层。
+    """
+    out: list[str] = []
+    buf: list[str] = []
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\" and i + 1 < len(text):
+            buf.append(ch)
+            buf.append(text[i + 1])
+            i += 2
+            continue
+        if ch == separator:
+            out.append("".join(buf))
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    out.append("".join(buf))
+    return out
+
+
+def _unescape(text: str) -> str:
+    """解掉反斜杠转义。切完所有层之后才调（见 `_split_escaped`）。"""
+    out: list[str] = []
+    i = 0
+    while i < len(text):
+        if text[i] == "\\" and i + 1 < len(text):
+            out.append(text[i + 1])
+            i += 2
+            continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
+def parse_file_field(value: str) -> tuple[FileRef, ...]:
+    """解 Zotero 写的 `file` 字段。认不出形状的那一条**跳过**，不抛。
+
+    ★ 为什么宽容：这个字段的值完全由别人的软件决定，而它只是"顺带能不能
+    把附件也挂上"。一条畸形的记录不该让整个 `.bib` 导不进来——元数据本身
+    是好的（失败隔离，和 `features/importing` 对单条记录同一条规矩）。
+
+    只有**两段**（`路径:MIME`，某些版本的 Zotero 会省掉标题）也认；
+    路径为空的那条丢掉——没有路径就无从去压缩包里找。
+    """
+    refs: list[FileRef] = []
+    for chunk in _split_escaped(value, ";"):
+        if not chunk.strip():
+            continue
+        parts = _split_escaped(chunk, ":")
+        if len(parts) >= 3:
+            title, path, media_type = parts[0], parts[1], parts[2]
+        elif len(parts) == 2:
+            title, path, media_type = "", parts[0], parts[1]
+        else:
+            continue
+        path = _unescape(path).strip()
+        if not path:
+            continue
+        refs.append(
+            FileRef(
+                title=_unescape(title).strip(),
+                path=path,
+                media_type=_unescape(media_type).strip(),
+            )
+        )
+    return tuple(refs)
+
+
+def format_file_field(refs) -> str:
+    """`parse_file_field` 的逆。三个分隔符原样转义回去。"""
+
+    def esc(text: str) -> str:
+        out = text.replace("\\", "\\\\")
+        for ch in _FILE_FIELD_SEPARATORS:
+            out = out.replace(ch, "\\" + ch)
+        return out
+
+    return ";".join(f"{esc(r.title)}:{esc(r.path)}:{esc(r.media_type)}" for r in refs)

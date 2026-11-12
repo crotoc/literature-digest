@@ -26,30 +26,48 @@ from domain.folders import (
 from domain.jobs import JobDTO, create_job, transition, update_counts
 from domain.notes import set_note
 from domain.tags import (
+    TAG_DISABLED_HINT,
+    TagDisabled,
     TagDTO,
     WorkTagNotFound,
     add_tag_to_work,
     create_tag,
     get_tag,
     list_tags_for_work,
+    list_work_tags,
+    remove_ai_tags_from_work,
     remove_tag_from_work,
 )
-from domain.works import WorkDTO, get_work, purge_work, restore_work, soft_delete_work
+from domain.works import (
+    WorkDTO,
+    duplicate_work,
+    get_work,
+    purge_work,
+    restore_work,
+    soft_delete_work,
+)
 from infra.errors import AppError, Conflict
 
 JOB_KIND_ADD_TAG = "organize_add_tag"
 JOB_KIND_REMOVE_TAG = "organize_remove_tag"
+JOB_KIND_REMOVE_AI_TAGS = "organize_remove_ai_tags"
 JOB_KIND_ADD_FOLDER = "organize_add_folder"
 JOB_KIND_REMOVE_FOLDER = "organize_remove_folder"
 JOB_KIND_SOFT_DELETE = "organize_soft_delete"
 JOB_KIND_RESTORE = "organize_restore"
 JOB_KIND_PURGE = "organize_purge"
+JOB_KIND_DUPLICATE = "organize_duplicate"
 JOB_KIND_ITEM = "organize_batch_item"
 # 瞬时批量：和 features/uploading 的 upload_batch 同一个粒度规则（父 job
 # 一行 + counts_json，只有失败项才建子行）。计划里"两处已定"把"打标签/去
 # 标签/加移文件夹/删除"明确列进瞬时批量这一类，这里是字面落实。
 _PARENT_TRANSITIONS = {"queued": {"running"}, "running": {"succeeded", "failed"}}
 _CHILD_TRANSITIONS = {"queued": {"failed"}}
+
+# 复制复制了什么、没复制什么——单篇和批量两个入口的提示文案都读这一句，
+# 免得哪天改了范围只改一处（而用户看到的那句话正是他判断"复制完整不完整"
+# 的唯一依据）。
+DUPLICATE_SCOPE_NOTE = "标签和文件夹跟着复制了；标识符和附件没有"
 
 
 class WorkNotInTrash(Conflict):
@@ -128,6 +146,11 @@ def bulk_add_tag(
     tag = get_tag(db, tag_id)
     if tag.library_id != library_id:
         raise ValueError(f"tag_id 不属于这个库：{tag_id}")
+    # ★ 停用的标签打不上。**拦在批量开跑之前**（和上面那条库边界检查一起）：
+    # 让它在 `apply_one` 里逐条抛的话，会留下一条"10 篇全失败"的 job，而页面
+    # 只会说"10 篇失败"、不说为什么。
+    if not tag.enabled:
+        raise TagDisabled(TAG_DISABLED_HINT.format(name=tag.name))
 
     def apply_one(work_id: int) -> None:
         _check_work_scope(db, library_id=library_id, work_id=work_id)
@@ -135,6 +158,29 @@ def bulk_add_tag(
 
     return _run_batch(
         db, account_id=account_id, library_id=library_id, kind=JOB_KIND_ADD_TAG,
+        work_ids=work_ids, apply_one=apply_one,
+    )
+
+
+def bulk_remove_ai_tags(
+    db: Session, *, account_id: int, library_id: int, work_ids: Sequence[int]
+) -> BatchResult:
+    """把选中这些文献上**AI 贴的**标签全摘掉（标签本身留在标签池里）。
+
+    **没有 `tag_id`**——这是"按来源"而不是"按某个标签"的批量操作，也正是
+    `WorkTag.origin` 那一列的直接用处：在它之前，"把 AI 加的全撤掉"这句话在
+    这个系统里根本表达不出来，只能一个 pill 一个 pill 点 ×。
+
+    一篇文献上没有任何 AI 标签不算失败：目标状态（"没有 AI 贴的标签"）已经
+    达成，而混合选区里这是常态——和 `bulk_remove_tag` 同一个判断。
+    """
+
+    def apply_one(work_id: int) -> None:
+        _check_work_scope(db, library_id=library_id, work_id=work_id)
+        remove_ai_tags_from_work(db, work_id=work_id)
+
+    return _run_batch(
+        db, account_id=account_id, library_id=library_id, kind=JOB_KIND_REMOVE_AI_TAGS,
         work_ids=work_ids, apply_one=apply_one,
     )
 
@@ -255,7 +301,9 @@ def _purge_cascade(db: Session, *, library_id: int, work_id: int, blob_store) ->
     前提（虽然这几个 domain 其实都不检查 work_id 是否存在，但语义上
     "先清关联、再删本体"更安全）。
     """
-    for tag in list_tags_for_work(db, work_id):
+    # `include_disabled=True`：这是在**清关联**，漏掉停用的那几条就会留下
+    # 指向一篇已经不存在的文献的 work_tags 行。
+    for tag in list_tags_for_work(db, work_id, include_disabled=True):
         remove_tag_from_work(db, work_id=work_id, tag_id=tag.id)
     for folder in list_folders_for_work(db, work_id):
         remove_work_from_folder(db, work_id=work_id, folder_id=folder.id)
@@ -283,5 +331,65 @@ def purge_works(
 
     return _run_batch(
         db, account_id=account_id, library_id=library_id, kind=JOB_KIND_PURGE,
+        work_ids=work_ids, apply_one=apply_one,
+    )
+
+
+# ── 复制一份 ─────────────────────────────────────────────────────────────
+
+
+def duplicate_one_work(db: Session, *, library_id: int, work_id: int) -> WorkDTO:
+    """复制一篇文献，连它的标签和文件夹一起。
+
+    **横向组合在这一层，不在 domain 里**：`domain.works.duplicate_work` 只复制
+    `works` 表上的标量字段——它不认识标签/文件夹那两张别人的表，也刻意不复制
+    标识符（同一个库里一个 DOI 只能属于一条记录，见它自己的 docstring）。
+    "要不要连标签和文件夹一起复制"是编排决定，而 features 这一层的职责就是
+    编排多个 domain。
+
+    **刻意裁剪：不复制附件，也不复制笔记。** 复制附件要新建 blob（同一份字节
+    落两份）、要决定主附件归谁，是一个独立决策。范围写在 `DUPLICATE_SCOPE_NOTE`
+    里，两个入口的提示文案都读它。
+
+    标签/文件夹**先读后建**：`duplicate_work` 之后再读的话读到的是副本自己
+    （那时它还没有任何标签），顺序反了就等于什么都不复制。
+    """
+    _check_work_scope(db, library_id=library_id, work_id=work_id)
+    # `include_disabled=True`：这是在**搬关联**。漏掉停用的那几条就是静默丢
+    # 数据——而停用的全部意义就是"关联都还在，启用就回来"。
+    tags = list_tags_for_work(db, work_id, include_disabled=True)
+    # 连 origin 一起复制（同 dedupe_review._migrate_tags 的理由）：副本上那几个
+    # AI 贴的标签还是 AI 贴的，不会因为复制一下就变成人工的。
+    tag_origins = {link.tag_id: link.origin for link in list_work_tags(db, work_id)}
+    folders = list_folders_for_work(db, work_id)
+    copy = duplicate_work(db, work_id)
+    for tag in tags:
+        add_tag_to_work(
+            db,
+            library_id=library_id,
+            work_id=copy.id,
+            tag_id=tag.id,
+            origin=tag_origins.get(tag.id, "manual"),
+            # 搬一条已有的关联，不是新声明——停用的也要跟过来，否则静默丢数据
+            allow_disabled=True,
+        )
+    for folder in folders:
+        add_work_to_folder(db, library_id=library_id, work_id=copy.id, folder_id=folder.id)
+    return copy
+
+
+def bulk_duplicate(
+    db: Session, *, account_id: int, library_id: int, work_ids: Sequence[int]
+) -> BatchResult:
+    """批量复制。瞬时批量（父 job 一行 + counts，只有失败项落子行）。
+
+    单项失败**不回滚已经建好的副本**：那几份确实复制出来了，删掉它们比留着更
+    难解释（用户会以为"一份都没复制"）。失败的那几篇走子 job 行，提示里单独计数。
+    """
+    def apply_one(work_id: int) -> None:
+        duplicate_one_work(db, library_id=library_id, work_id=work_id)
+
+    return _run_batch(
+        db, account_id=account_id, library_id=library_id, kind=JOB_KIND_DUPLICATE,
         work_ids=work_ids, apply_one=apply_one,
     )

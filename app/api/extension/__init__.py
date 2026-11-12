@@ -7,8 +7,8 @@
 
 from fastapi import APIRouter
 
-from app.api.extension.fulltext import router as fulltext_router
 from app.api.extension.dist import router as dist_router
+from app.api.extension.fulltext import router as fulltext_router
 
 router = APIRouter(prefix="/api/extension", tags=["extension"])
 router.include_router(fulltext_router)

@@ -36,6 +36,25 @@ class Job(Base):
     counts_json: Mapped[dict] = mapped_column(JSON, default=dict)
     cursor: Mapped[str | None] = mapped_column(Text)
 
+    # ── worker 要的三列（2026-10-24）────────────────────────────────────
+    # 这三列合起来回答的是三个**不同**的问题，所以是三列不是一列：
+    #
+    #   payload_json  这个工单的参数是什么（worker 靠它重建那次调用）
+    #   worker_id     现在是哪个进程在跑它
+    #   leased_until  到什么时候还没跑完，就认为跑它的那个进程已经死了
+    #
+    # ★ `worker_id` 不是为了"支持多 worker"才加的——它是诊断用的。§12.3 记过一次
+    #   真实事故：pkill 没杀干净，**两个 uvicorn 同时跑在同一个 SQLite 上**。那种
+    #   情况如果发生在 worker 上，没有这一列就完全看不出来（只会看到任务莫名其妙
+    #   地被标成 worker_lost）。
+    #
+    # ★ `leased_until` 刻意**不建索引**：扫它的那条查询是
+    #   `status='running' AND leased_until < now`，而 `status` 本来就有索引、
+    #   且同时在跑的任务个数是 0~1。为一个永远只筛出个把行的条件建索引是纯负债。
+    payload_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    worker_id: Mapped[str | None] = mapped_column(String(64))
+    leased_until: Mapped[datetime | None] = mapped_column()
+
     created_at: Mapped[datetime] = mapped_column(insert_default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(insert_default=_utcnow, onupdate=_utcnow)
     started_at: Mapped[datetime | None] = mapped_column()

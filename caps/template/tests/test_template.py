@@ -3,6 +3,7 @@
 import pytest
 
 from caps.template import (
+    ON_MISSING_EMPTY,
     MissingValue,
     OutputTooLarge,
     TemplateError,
@@ -12,6 +13,7 @@ from caps.template import (
     jinja_variables,
     render_bracket,
     render_jinja,
+    tidy_separators,
     validate_bracket_template,
 )
 
@@ -307,3 +309,42 @@ class TestJinjaVariables:
     def test_syntax_error_raises(self):
         with pytest.raises(TemplateSyntaxInvalid):
             jinja_variables("{% if x %}")
+
+
+class TestTidySeparators:
+    """`on_missing="empty"` 留下的空段怎么收。"""
+
+    def test_collapses_a_run_keeping_the_first_one(self):
+        # 中间那个 `_` 本来属于空掉的占位；折叠后保留**第一个**，所以
+        # `Chen_-_Title` 里的 `_` 赢、`-` 掉——这样模板作者写的第一个
+        # 分隔符说话。
+        assert tidy_separators("Chen__2026") == "Chen_2026"
+        assert tidy_separators("Chen_-_Title") == "Chen_Title"
+        assert tidy_separators("a   b") == "a b"
+
+    def test_strips_both_ends(self):
+        assert tidy_separators("_2026_") == "2026"
+        assert tidy_separators("  -x-  ") == "x"
+
+    def test_all_placeholders_empty_renders_to_an_empty_string(self):
+        # 调用方据此决定退回用原始文件名——不然附件会叫 `.pdf`。
+        assert tidy_separators("__-__") == ""
+
+    def test_leaves_case_and_non_ascii_alone(self):
+        # 这是它和 `caps/slug.slugify` 的根本区别：大小写是 render_bracket
+        # 自己的功能，这一步不许碰。
+        assert tidy_separators("CHEN__Müller__深度学习") == "CHEN_Müller_深度学习"
+
+    def test_is_idempotent(self):
+        once = tidy_separators("_A__b-_c_")
+        assert tidy_separators(once) == once
+
+    def test_render_then_tidy_is_the_documented_pipeline(self):
+        rendered = render_bracket(
+            "[firstauthor]_[year]_[Title]",
+            {"firstauthor": None, "year": 2026, "Title": "A Title"},
+            on_missing=ON_MISSING_EMPTY,
+        )
+        assert rendered == "_2026_A Title"
+        assert tidy_separators(rendered) == "2026_A Title"
+

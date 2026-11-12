@@ -5,13 +5,25 @@ import pytest
 
 from caps.secrets import derive_key
 from domain.connections import create_connection
+from domain.jobs import claim_next_job, list_jobs
 from domain.libraries import create_library
-from domain.works import add_identifier, create_work, list_provenance
+from domain.works import (
+    add_identifier,
+    create_work,
+    get_work,
+    list_provenance,
+    purge_work,
+)
 from features.metadata_lookup import (
+    JOB_KIND_BULK_REFRESH_METADATA,
     MetadataLookupFailed,
+    enqueue_bulk_refresh_metadata,
+    fetch_records_by_pmids,
+    find_record_by_title,
     lookup_record,
     lookup_records,
     refresh_work_metadata,
+    run_bulk_refresh_job,
 )
 from infra.config import settings
 
@@ -365,3 +377,281 @@ def test_refresh_work_metadata_not_found_leaves_work_unchanged(db, library_id):
     )
     assert updated.title is None
     assert list_provenance(db, work.id) == []
+
+
+# ── find_record_by_title / fetch_records_by_pmids ────────────────────────
+
+_EFETCH_ONE = """<?xml version="1.0"?>
+<PubmedArticleSet><PubmedArticle>
+  <MedlineCitation><PMID>36693451</PMID><Article>
+    <Journal><Title>Ageing research reviews</Title>
+      <JournalIssue><PubDate><Year>2023</Year></PubDate></JournalIssue></Journal>
+    <ArticleTitle>Defective proteostasis in Alzheimer's disease.</ArticleTitle>
+    <Abstract><AbstractText>Proteostasis matters.</AbstractText></Abstract>
+    <AuthorList><Author><LastName>Cozachenco</LastName><ForeName>Danielle</ForeName></Author></AuthorList>
+  </Article></MedlineCitation>
+  <PubmedData><ArticleIdList><ArticleId IdType="pubmed">36693451</ArticleId></ArticleIdList></PubmedData>
+</PubmedArticle></PubmedArticleSet>"""
+
+_ESUMMARY_ONE = {
+    "result": {
+        "uids": ["36693451"],
+        "36693451": {
+            "uid": "36693451",
+            "title": "Defective proteostasis in Alzheimer's disease.",
+            "authors": [{"name": "Cozachenco D"}],
+            "pubdate": "2023 Mar",
+            "fulljournalname": "Ageing research reviews",
+        },
+    }
+}
+
+
+def _pubmed_search_transport(*, count, idlist, seen=None):
+    """esearch 回命中数+id，esummary 回那一条。`find_record_by_title` 的第二步
+    走的是 `lookup_record`（esummary），所以两个端点都要桩。"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if seen is not None:
+            seen.append(dict(request.url.params))
+        if "esearch.fcgi" in url:
+            return httpx.Response(200, json={"esearchresult": {"count": str(count), "idlist": idlist}})
+        return httpx.Response(200, json=_ESUMMARY_ONE)
+
+    return httpx.MockTransport(handler)
+
+
+def test_find_record_by_title_uses_the_title_field_and_asks_for_relevance(db):
+    """★ 两件都承重：检索式必须带 `[Title]`（否则是在全库自由词搜索），
+    `sort=relevance` 必须发出去（E-utilities 不传时按**最新**排，不是相关度）。
+    """
+    seen: list = []
+    match = find_record_by_title(
+        db, account_id=ACCOUNT, title="Defective proteostasis in Alzheimer's disease",
+        transport=_pubmed_search_transport(count=1, idlist=["36693451"], seen=seen),
+        resolve=_FAKE_RESOLVE,
+    )
+    esearch_params = seen[0]
+    assert esearch_params["term"].endswith("[Title]"), esearch_params["term"]
+    assert esearch_params["sort"] == "relevance"
+    assert match.hit_count == 1
+    assert match.identifier == "36693451"
+    assert match.record is not None
+
+
+def test_find_record_by_title_reports_zero_hits_without_a_record(db):
+    """`[Title]` 回 0 条时报出来，不退回自由词搜索——那会把"找不到"变成
+    "给你一篇别的"。"""
+    match = find_record_by_title(
+        db, account_id=ACCOUNT, title="No Such Paper Anywhere At All",
+        transport=_pubmed_search_transport(count=0, idlist=[]),
+        resolve=_FAKE_RESOLVE,
+    )
+    assert match.hit_count == 0
+    assert match.record is None
+    assert match.identifier is None
+
+
+def test_find_record_by_title_keeps_the_hit_count_when_there_are_many(db):
+    """命中 1 条是查找，命中两万条是猜。两者都产出一条 record，所以这个数
+    必须跟着回去。"""
+    match = find_record_by_title(
+        db, account_id=ACCOUNT, title="Amyloid beta and tau",
+        transport=_pubmed_search_transport(count=20567, idlist=["36693451"]),
+        resolve=_FAKE_RESOLVE,
+    )
+    assert match.hit_count == 20567
+    assert match.record is not None
+
+
+def test_find_record_by_title_refuses_an_empty_title(db):
+    match = find_record_by_title(db, account_id=ACCOUNT, title="   ")
+    assert match.record is None
+    assert match.error
+
+
+def test_fetch_records_by_pmids_returns_a_dict_keyed_by_pmid(db):
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert "efetch.fcgi" in str(request.url), "批量口必须走 efetch，不是 esummary"
+        return httpx.Response(200, content=_EFETCH_ONE.encode("utf-8"))
+
+    out = fetch_records_by_pmids(
+        db, account_id=ACCOUNT, pmids=["36693451", "11111111"],
+        transport=httpx.MockTransport(handler), resolve=_FAKE_RESOLVE,
+    )
+    assert set(out) == {"36693451"}, "查不到的 PMID 用键不存在表达"
+    assert out["36693451"].abstract == "Proteostasis matters."
+
+
+def test_fetch_records_by_pmids_wraps_a_transport_failure(db):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500)
+
+    with pytest.raises(MetadataLookupFailed):
+        fetch_records_by_pmids(
+            db, account_id=ACCOUNT, pmids=["36693451"],
+            transport=httpx.MockTransport(handler), resolve=_FAKE_RESOLVE,
+        )
+
+
+# ── 批量补元数据：排队 + worker handler ────────────────────────────────────────
+#
+# 2026-10-29 之前这条路是 `bulk_refresh_metadata`，在请求里逐篇同步查完，而它
+# 在这一层**一条测试都没有**——唯一钉它的是 `app/api/v1/tests/test_exe.py` 里那条
+# 「注入的 transport 真的被用上了」。那条判据跟着实现一起搬到这里：端点现在只排队，
+# 那段网络 I/O 发生在 worker 里，端点那一层**量不到**它了。
+#
+# `_claim` 用真的 `claim_next_job`（照 features/ai_enrichment 那份），所以验到的是
+# 真实顺序：排队 → 抢（queued → running）→ handler 收尾。handler 自己**不**做
+# queued → running 那一步，那是 claim 的事；它收到的 job 已经是 running 了。
+
+
+def _claim(db):
+    claimed = claim_next_job(
+        db, kinds=[JOB_KIND_BULK_REFRESH_METADATA], worker_id="test-worker", lease_seconds=600
+    )
+    assert claimed is not None, "排了队却抢不到——是不是 kind 写错了"
+    return claimed
+
+
+def _work_with_doi(db, library_id, *, doi="10.1038/s41586-019-1234-5"):
+    work = create_work(db, library_id=library_id, title=None)
+    add_identifier(db, library_id=library_id, work_id=work.id, scheme="doi", value=doi)
+    return work
+
+
+def test_enqueue_bulk_refresh_leaves_it_queued_and_looks_nothing_up(db, library_id):
+    """★ 承重的是**最后那句**：排队的时候一次查询都不该发生。
+
+    只断言 `status == "queued"` 的话，"排了队顺手还是在请求里跑完了"也照样绿——
+    而那正是这一轮要消掉的东西（整段 I/O 攥着 SQLite 的写锁，§12.2）。标题还是
+    `None` 才是"它真的什么都没做"的证据。
+    """
+    work = _work_with_doi(db, library_id)
+
+    job = enqueue_bulk_refresh_metadata(
+        db, account_id=ACCOUNT, library_id=library_id, source="crossref", work_ids=[work.id]
+    )
+
+    assert job.status == "queued"
+    # 分母在排队的那一刻就是已知的，所以 total 现在就写进 counts——等 worker 跑
+    # 起来才写的话，队列里那段时间进度条没有分母。
+    assert job.counts == {"total": 1, "done": 0, "failed": 0}
+    assert job.payload == {"source": "crossref", "work_ids": [work.id]}
+    assert get_work(db, work.id).title is None
+
+
+def test_enqueue_bulk_refresh_rejects_an_unknown_source_without_leaving_a_job(db, library_id):
+    """一次性校验留在请求里——而且**不许留下一条 job**。
+
+    留下的话用户在任务列表里看到一条莫名其妙失败（或永远 queued）的任务，而病根
+    是他漏选了来源，那是他点之前就能改掉的。
+    """
+    work = _work_with_doi(db, library_id)
+    before = len(list_jobs(db, account_id=ACCOUNT))
+
+    with pytest.raises(ValueError):
+        enqueue_bulk_refresh_metadata(
+            db, account_id=ACCOUNT, library_id=library_id, source="scopus", work_ids=[work.id]
+        )
+
+    assert len(list_jobs(db, account_id=ACCOUNT)) == before
+
+
+def test_run_bulk_refresh_job_fills_fields_through_the_injected_transport(db, library_id):
+    """★ 这条钉的是「**注入的** transport 真的被用上了」——原来住在
+    `app/api/v1/tests/test_exe.py` 的那条判据，搬到了这里。
+
+    `"A Great Paper"` 这个字符串只可能来自固件里那个假 transport。handler 要是把
+    transport 丢了没往 `refresh_work_metadata` 传，那一篇就会去打真的 Crossref，
+    于是标题不是这个（或者查不到、记成 failed）——两种结局都红。
+    """
+    work = _work_with_doi(db, library_id)
+    enqueue_bulk_refresh_metadata(
+        db, account_id=ACCOUNT, library_id=library_id, source="crossref", work_ids=[work.id]
+    )
+
+    result = run_bulk_refresh_job(
+        db, _claim(db), transport=_crossref_transport(), resolve=_FAKE_RESOLVE
+    )
+
+    assert result.job.status == "succeeded"
+    assert result.job.counts == {"total": 1, "done": 1, "failed": 0}
+    assert get_work(db, work.id).title == "A Great Paper"
+
+
+def test_run_bulk_refresh_job_isolates_one_failure_and_still_does_the_rest(db, library_id):
+    """单篇失败隔离：没有对应 scheme 标识符的那一篇记一条 failed outcome，
+    其余照查。父 job 收成 `failed`——"2 篇里 1 篇失败"这个结论只有 handler 算得
+    出来，交给 worker 兜底的话它只知道"handler 没抛异常"。
+    """
+    good = _work_with_doi(db, library_id)
+    bare = create_work(db, library_id=library_id, title=None)  # 一个标识符都没有
+    enqueue_bulk_refresh_metadata(
+        db, account_id=ACCOUNT, library_id=library_id, source="crossref",
+        work_ids=[good.id, bare.id],
+    )
+
+    result = run_bulk_refresh_job(
+        db, _claim(db), transport=_crossref_transport(), resolve=_FAKE_RESOLVE
+    )
+
+    assert result.job.status == "failed"
+    assert result.job.counts == {"total": 2, "done": 1, "failed": 1}
+    statuses = {outcome.work_id: outcome.status for outcome in result.outcomes}
+    assert statuses == {good.id: "done", bare.id: "failed"}
+    assert get_work(db, good.id).title == "A Great Paper"
+
+
+def test_run_bulk_refresh_job_reads_the_source_from_the_payload(db, library_id):
+    """★ `source` 必须从 payload 读，不能在 handler 里写死一个。
+
+    判据造得能分辨：这一篇只有 **doi**，而 payload 里写的是 **pubmed**（要 pmid）。
+    照 payload 走 → 这篇没有 pmid → failed；写死 crossref 的话，固件那个 transport
+    会让它成功。所以"写死 crossref"和"照 payload 走"在这条断言上结局相反。
+    """
+    work = _work_with_doi(db, library_id)
+    enqueue_bulk_refresh_metadata(
+        db, account_id=ACCOUNT, library_id=library_id, source="pubmed", work_ids=[work.id]
+    )
+
+    result = run_bulk_refresh_job(
+        db, _claim(db), transport=_crossref_transport(), resolve=_FAKE_RESOLVE
+    )
+
+    assert result.job.counts == {"total": 1, "done": 0, "failed": 1}
+    assert get_work(db, work.id).title is None
+
+
+def test_run_bulk_refresh_job_survives_a_work_deleted_after_it_was_queued(db, library_id):
+    """★★ 排队化**新开**了一个时间窗：排队到真跑之间，文献可以被删掉。
+
+    那时 `refresh_work_metadata` 第一行的 `get_work` 抛 `WorkNotFound`——它继承
+    `NotFound`/`AppError`，**不是** `ValueError`。同步那版只接
+    `(ValueError, MetadataLookupFailed)`，照搬过来的话这个异常会穿过逐篇隔离、
+    把整条 job 炸掉：50 篇里第 3 篇被删了，后面 47 篇一篇都不跑。
+
+    这条测试是 2026-10-29 实跑抓到那个缺陷之后补的（探针自己 purge 了那篇，而
+    worker 还没轮到它，job 的 reason 就是一句「文献不存在：927」）。承重的是
+    **后面那篇照样跑完**——只断言 job 收成 failed 的话，"整条炸掉"也是 failed。
+    """
+    gone = _work_with_doi(db, library_id, doi="10.1000/gone")
+    survivor = _work_with_doi(db, library_id)
+    enqueue_bulk_refresh_metadata(
+        db, account_id=ACCOUNT, library_id=library_id, source="crossref",
+        work_ids=[gone.id, survivor.id],
+    )
+    purge_work(db, gone.id)          # 排完队之后它没了
+    db.commit()
+
+    result = run_bulk_refresh_job(
+        db, _claim(db), transport=_crossref_transport(), resolve=_FAKE_RESOLVE
+    )
+
+    assert result.job.status == "failed"
+    assert result.job.counts == {"total": 2, "done": 1, "failed": 1}
+    statuses = {outcome.work_id: outcome.status for outcome in result.outcomes}
+    assert statuses == {gone.id: "failed", survivor.id: "done"}
+    # ★ 这一句才是"没被整条炸掉"的证据
+    assert get_work(db, survivor.id).title == "A Great Paper"

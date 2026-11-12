@@ -9,11 +9,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
-from caps.bibformats import BibFormatsError, Record, parse
+from caps.bibformats import BibFormatsError, Record, keywords_of, parse
 from domain.jobs import JobDTO, create_job, transition, update_counts
 from domain.libraries import resolve_scope
+from domain.tags import add_tag_to_work, canonical_tag_key, create_tag, list_tags
 from domain.works import (
     add_identifier,
     create_work,
@@ -36,7 +38,31 @@ _CHILD_TRANSITIONS = {"queued": {"succeeded", "failed"}}
 # 按识别力由强到弱的顺序尝试标识符命中合并；url 故意不在这个列表里——同一篇
 # 文章常有多个不同的 url（出版商页/机构代理/预印本镜像），拿 url 做身份判定
 # 风险太高，见 README「为什么不用 url 做合并依据」。
-IDENTIFIER_SCHEMES_FOR_MATCHING = ("doi", "pmid", "isbn", "issn")
+#: 哪些标识符能回答「这是不是同一篇」，也就是**哪些值能进 `work_identifiers`**。
+#: 只有 doi 和 pmid。
+#:
+#: ★ 2026-10-28 把 `issn`/`isbn` 从这里删掉了。这是个真 bug，而且比看上去深
+#: 一层：`work_identifiers` 上有 `UniqueConstraint(library_id, scheme,
+#: value_norm)`——**这张表的含义就是"这个值在这个库里唯一指向一条 work"**。
+#: ISSN 标识的是期刊、ISBN 标识的是一本书，同刊的两篇文章、同书的两个章节
+#: 共用同一个值，所以它们永远满足不了这个前提。
+#:
+#: 原来把 issn 放进这个列表，恰恰是在**掩盖**那个约束冲突：第二篇先在匹配
+#: 那一步命中第一篇、走了合并分支，于是根本不会去插那行重复的 issn。代价是
+#: 两篇不同的文章并成了一条，而且没有任何一步会报错。
+#:
+#: 实证（lib 33，12 个真实 PMID）：三篇 Ageing Research Reviews 的文章并成
+#: 一条 work，那条 work 身上挂着三个 DOI、三个 PMID，标题是第一篇的。
+#:
+#: bibtex 解析器一直在读 `issn`（`parsers/bibtex.py`），所以这个 bug 对 .bib
+#: 导入早就是活的；PubMed 侧此前走 esummary（从不设 issn）才没踩到，这一轮
+#: 换 efetch（带 ISSN）把它踩了出来。
+#:
+#: 代价：ISSN/ISBN 从此不落库。这不是真的丢数据——`works` 表本来就没有 issn
+#: 列，所以此前它只是（不一致地）躺在 work_identifiers 里：同一个期刊只有
+#: **第一篇**留下了那行，后面的都被合并吞掉了。真要存期刊 ISSN，该给
+#: `works` 加一列（那是"这本期刊是哪本"的答案，不是"这是哪一篇"），另一轮。
+IDENTIFIER_SCHEMES_FOR_MATCHING = ("doi", "pmid")
 
 # 合并时只填充 existing 里还没有值的字段——「标识符命中自动合并（不覆盖已有
 # 字段）」是计划里明确定的规则，这个元组就是"已有字段"检查会过一遍的字段集合。
@@ -80,6 +106,19 @@ class ImportItemOutcome:
 class ImportResult:
     job: JobDTO
     outcomes: tuple[ImportItemOutcome, ...]
+    #: 这一批解析出来的记录，和 `outcomes` **按下标一一对应**（
+    #: 下面 `import_records` 里每读一条 record 就 append 恰好一个 outcome，所以
+    #: 这个对应关系是构造出来的，不是碰巧成立的）。
+    #:
+    #: zip 导入（bib + 附件）靠它拿每条记录的 `extra[「file」]`——Zotero 把附件
+    #: 在包里的相对路径写在那个字段里——再把对应的字节挂到 `outcomes[i].work_id`
+    #: 上。不让调用方拿着同一段文本再 parse 一遍：那是白跑一次解析，而且
+    #: 「第 i 条记录对应第 i 个结果」这件事**写在返回值里**比靠两边心照不宣
+    #: 可靠得多。
+    #:
+    #: 故意不给默认值：全仓库只有一处构造 `ImportResult`，给了默认值反而让
+    #: 以后新增的构造点能悄悄漏掉它，拿到一个空 tuple 当真话用。
+    records: tuple[Record, ...]
 
 
 def _is_empty(value) -> bool:
@@ -136,6 +175,7 @@ def _import_one(db, *, library_id: int, record: Record) -> ImportItemOutcome:
         month=record.month,
         day=record.day,
         container_title=record.container_title,
+        container_title_full=record.container_title_full,
         volume=record.volume,
         issue=record.issue,
         pages=record.pages,
@@ -143,6 +183,7 @@ def _import_one(db, *, library_id: int, record: Record) -> ImportItemOutcome:
         abstract=record.abstract,
         language=record.language,
         note=record.note,
+        accessed_date=record.accessed_date,
     )
     _attach_identifiers(db, library_id=library_id, work_id=work.id, record=record)
 
@@ -168,7 +209,76 @@ def _import_one(db, *, library_id: int, record: Record) -> ImportItemOutcome:
     return ImportItemOutcome(work_id=work.id, status="created")
 
 
-def import_records(db, *, account_id: int, library_id: int, format: str, raw_text: str) -> ImportResult:
+def _tag_index(db, *, library_id: int) -> dict[str, object]:
+    """库里现有的标签，按「算不算同一个写法」的键索引（`canonical_tag_key`）。
+
+    ★ `include_disabled=True` 是**故意**的，而且它承重：用户说过"别用
+    CRISPR"，那导入就不该换个写法（`crispr`）把它新建回来。不看停用的那些，
+    对齐这一步就看不见 `CRISPR`，于是正好新建一个**启用的**重复写法——
+    停用那条设置就这么被绕过去了。
+    和 `features/ai_enrichment._align_tags` 同一条规矩，判据也是同一个
+    函数（2026-10-26 搬到 `domain/tags` 就是为了这个）。
+
+    **一批只读一次**：N 条记录各读一遍标签池是 N 次全表扫，而这一批里新建的
+    标签由 `_apply_keywords` 顺手写回这个 dict，所以后面的记录看得见。
+    """
+    return {
+        canonical_tag_key(tag.name): tag
+        for tag in list_tags(db, library_id=library_id, include_disabled=True)
+    }
+
+
+def _apply_keywords(db, *, library_id: int, work_id: int, record: Record, index: dict) -> tuple[int, int]:
+    """把这条记录的关键词（Zotero 的 `keywords=` / RIS 的 `KW`）变成标签打上。
+
+    返回 `(打上几个, 跳过几个)`。「打上」数的是**声明**——`add_tag_to_work`
+    是幂等的，所以一个这篇文献本来就有的标签也算一次。要数"新增了几个"就得
+    每篇先读一遍已有标签，一批几十条就是几十次查询，不值。
+
+    `origin` 用默认的 `"manual"`：这些关键词是人在 Zotero 里自己敲的，不是
+    AI 产出的建议。记成 `"ai"` 会让"撤掉 AI 加的标签"那个批量操作把用户自己
+    的关键词顺手删掉，而那是不可撤销的。
+
+    ★ 失败一律**不往上抛**：文献本身已经进库了，为了一个打不上的标签把它记成
+    `failed` 是在撒谎，而用户看到的是"这条导入失败"然后去重导一遍。
+    """
+    applied = skipped = 0
+    for raw_name in keywords_of(record):
+        key = canonical_tag_key(raw_name)
+        name = raw_name
+        existing = index.get(key)
+        if existing is not None:
+            # 对齐到库里已经在用的那个写法：`CRISPR` 已经在用，Zotero 里写的
+            # 是 `crispr` 就还打 `CRISPR`，不新建一个只差大小写的。
+            #
+            # ★ 这里**不**自己判"这个标签停用了吗"。停用的打不上这句话由
+            # `domain/tags.add_tag_to_work` 说（它抛 `TagDisabled`），下面那个
+            # except 接住就记一次 skipped，结果和自己先判一遍一模一样——
+            # 2026-10-26 加了个显式分支，变异测试发现它删掉后 16 条测试全绿，
+            # 就是说它一行都不承重，只是把同一个判据抄了第二遍。
+            # （`features/ai_enrichment` 那边**要**自己先判：它得避免连"提议"
+            # 都不提，而且要在调用之前就把名字整个丢掉。这里没这个需求。）
+            name = existing.name
+        try:
+            tag = create_tag(db, library_id=library_id, name=name)
+            add_tag_to_work(db, library_id=library_id, work_id=work_id, tag_id=tag.id)
+        except (AppError, ValueError):
+            skipped += 1
+            continue
+        index[key] = tag
+        applied += 1
+    return applied, skipped
+
+
+def import_records(
+    db,
+    *,
+    account_id: int,
+    library_id: int,
+    format: str,
+    raw_text: str,
+    apply_keywords: bool = True,
+) -> ImportResult:
     """解析 `raw_text`，把每条记录分别导入 `library_id`。
 
     每条记录一个子 job（计划里「长流程批量」的粒度规则——导入和全文下载/AI
@@ -176,15 +286,58 @@ def import_records(db, *, account_id: int, library_id: int, format: str, raw_tex
     created/merged/flagged_duplicate/failed 四类计数。单条记录处理失败不影响
     其它记录（失败隔离），父 job 最终状态是 `failed` 当且仅当至少一条子项
     失败。
-    """
-    resolve_scope(db, account_id=account_id, library_id=library_id)
 
+    `apply_keywords` 开着（默认）时，每条记录的关键词会变成这个库里的标签打到
+    对应文献上（见 `_apply_keywords`）。**打标签失败从不影响这条记录的成败**，
+    只进 counts 的 `tags_skipped`——文献本身已经进库了。
+    """
     try:
         records = parse(format, raw_text)
     except BibFormatsError as exc:
         raise ImportParseFailed(f"解析 {format!r} 文本失败：{exc}") from exc
 
-    counts = {"total": len(records), "created": 0, "merged": 0, "flagged_duplicate": 0, "failed": 0}
+    return import_parsed_records(
+        db,
+        account_id=account_id,
+        library_id=library_id,
+        records=records,
+        apply_keywords=apply_keywords,
+    )
+
+
+def import_parsed_records(
+    db,
+    *,
+    account_id: int,
+    library_id: int,
+    records: Sequence[Record],
+    apply_keywords: bool = True,
+) -> ImportResult:
+    """导入**已经解析好**的记录——`import_records` 去掉"解析那一步"之后剩下的
+    全部。整批 job、失败隔离、counts、关键词打标签都在这里，`import_records`
+    现在只是"先 parse 再调它"的五行壳子，所以这些判断仍然只有一个住处。
+
+    抽出来的理由是出现了第二种**输入**：`app/api` 那条「给我一堆标题或 PMID，
+    你去 PubMed 把元数据查回来」的路手里拿到的已经是 `Record`，没有原始文本
+    可以 parse。让它先把 Record 序列化成 BibTeX 再调 `import_records`，等于为了
+    迁就一个参数名绕一圈，而且那一圈里每一次序列化/再解析都是新的失真机会。
+    """
+    resolve_scope(db, account_id=account_id, library_id=library_id)
+    records = list(records)
+
+    # `tags_*` 两个键**永远在**（关掉时就是 0），不随 `apply_keywords` 变形状：
+    # 消费方（结果页、jobs 页）读一个固定形状比读一个"有时候有这个键"的 dict
+    # 省心得多，而 0 和"没这个键"对用户是同一句话。
+    counts = {
+        "total": len(records),
+        "created": 0,
+        "merged": 0,
+        "flagged_duplicate": 0,
+        "failed": 0,
+        "tags_applied": 0,
+        "tags_skipped": 0,
+    }
+    tag_index = _tag_index(db, library_id=library_id) if apply_keywords else {}
     parent = create_job(db, account_id=account_id, kind=JOB_KIND, library_id=library_id, counts=counts)
     transition(db, parent.id, "running", allowed=_PARENT_TRANSITIONS)
 
@@ -200,6 +353,14 @@ def import_records(db, *, account_id: int, library_id: int, format: str, raw_tex
             transition(db, child.id, "failed", reason=str(exc), allowed=_CHILD_TRANSITIONS)
         else:
             transition(db, child.id, "succeeded", allowed=_CHILD_TRANSITIONS)
+            # 子 job 先落成 succeeded 再打标签：这条记录的成败已经定了，
+            # 标签打不上不该把它翻回 failed（见 `_apply_keywords`）。
+            if apply_keywords and outcome.work_id is not None:
+                applied, skipped = _apply_keywords(
+                    db, library_id=library_id, work_id=outcome.work_id, record=record, index=tag_index
+                )
+                counts["tags_applied"] += applied
+                counts["tags_skipped"] += skipped
         counts[outcome.status] += 1
         outcomes.append(outcome)
         update_counts(db, parent.id, counts)
@@ -208,4 +369,4 @@ def import_records(db, *, account_id: int, library_id: int, format: str, raw_tex
     final_reason = None if counts["failed"] == 0 else f"{counts['failed']} 条导入失败，详见各子 job"
     parent = transition(db, parent.id, final_status, reason=final_reason, allowed=_PARENT_TRANSITIONS)
 
-    return ImportResult(job=parent, outcomes=tuple(outcomes))
+    return ImportResult(job=parent, outcomes=tuple(outcomes), records=tuple(records))

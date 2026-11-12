@@ -1,0 +1,45 @@
+# literature-digest-v2 的 HTTPS 入口。
+#
+# 为什么要这么一层：v2 的 app 是**裸 uvicorn**（宿主机 :18002），不是容器，
+# 而这台机器上的 traefik **只开了 docker provider**
+# （`--providers.docker...`，没有 `--providers.file...`）。所以 traefik 只能
+# 路由到"某个容器的某个端口"，没法直接指向宿主机的一个端口。
+#
+# 本来可以给 traefik 加上 file provider，但那要改它的静态启动参数并重启
+# traefik——会把这台机器上**所有**走 traefik 的服务一起打断几秒。这一层
+# socat 的代价只是一个 2MB 的容器，对别的服务零影响，而且 `docker rm -f
+# litdigest-proxy` 就能完全撤销。
+#
+# socat 是**纯 TCP 转发**，所以 traefik 自己加的 `X-Forwarded-Proto` /
+# `X-Forwarded-For` 这些头原样走到 app（traefik 是 HTTP 层代理，socat 在它
+# 下面只搬字节）。
+#
+# 172.25.0.1 是 `my-shared-network` 的网关，也就是从这个网络看到的宿主机
+# （`docker network inspect my-shared-network` 里的 Gateway；已实测 nc 通）。
+#
+# 起它：
+#   docker compose -f litdigest-proxy.yaml up -d
+# 撤销：
+#   docker compose -f litdigest-proxy.yaml down
+#
+# 标签照抄 cms 那份已经验证过的写法：不写 entrypoints、不写 tls.certresolver
+# ——TLS 由 traefik 的 entrypoint 全局管（`--entryPoints.websecure.http.tls
+# .certResolver=myresolver`），三个域的通配证书 acme.json 里已经有了。
+
+services:
+  litdigest-proxy:
+    container_name: litdigest-proxy
+    image: alpine/socat:latest
+    restart: unless-stopped
+    command: TCP-LISTEN:80,fork,reuseaddr TCP:172.25.0.1:18002
+    networks:
+      - my-shared-network
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.litdigest.rule=Host(`litdigest.mystreaming.top`) || Host(`litdigest.crazystreaming.net`) || Host(`litdigest.crnethub.cn`)"
+      - "traefik.http.routers.litdigest.service=litdigest"
+      - "traefik.http.services.litdigest.loadbalancer.server.port=80"
+
+networks:
+  my-shared-network:
+    external: true

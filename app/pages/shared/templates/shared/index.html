@@ -1,0 +1,130 @@
+{#- 公开分享页。收件人不是这个站的用户：没有导航、没有任何需要登录才能用的
+    控件、也没有"看看这个库里还有什么"的入口。
+
+    卡片的形状照文献库页那一版（标题 / 作者·年·期刊·类型 / 标识符链接 /
+    附件 / 笔记），但**全部是死的**——没有勾选框、没有 ⋯ 菜单、没有编辑。
+    这不是"把库页禁用一遍"，是另一组更少的东西，所以单独写一份模板而不是
+    去复用 library/index.html（那份模板里每一块都挂着批量表单和登录态）。 -#}
+{% extends "base.html" %}
+
+{% block title %}{{ view.owner_name }} 分享的文献 · literature-digest{% endblock %}
+
+{% block head_extra %}
+  {#- 这是一条"知道地址就能看"的链接，不是希望被搜到的页面。
+      路由上还有一个同义的 X-Robots-Tag 响应头，双保险。 -#}
+  <meta name="robots" content="noindex, nofollow">
+{% endblock %}
+
+{% block nav %}
+  <header class="shared-header">
+    <div class="container shared-header-inner">
+      <span class="shared-brand">literature-digest</span>
+      <span class="muted shared-header-note">
+        {% if view.owner_name %}{{ view.owner_name }}{% else %}有人{% endif %}
+        分享了 {{ view.works | length }} 篇文献
+      </span>
+    </div>
+  </header>
+{% endblock %}
+
+{% block content %}
+  {% if view.is_empty %}
+    {#- 铸造时不许为空（domain/shares.EmptyShare），所以走到这里只有一种
+        可能：分享出去之后，那几篇被丢进回收站了。照实说，别假装链接坏了。 -#}
+    <p class="muted">这条链接里的文献已经被分享者删除了。</p>
+  {% else %}
+    <ul class="list-group shared-list">
+      {% for item in view.works %}
+        {% set work = item.work %}
+        {% set doi = item.identifiers | selectattr('scheme', 'equalto', 'doi') | map(attribute='value') | first %}
+        {% set url_id = item.identifiers | selectattr('scheme', 'equalto', 'url') | map(attribute='value') | first %}
+        {% set pmid = item.identifiers | selectattr('scheme', 'equalto', 'pmid') | map(attribute='value') | first %}
+        <li class="work-card list-group-item shared-card">
+          <h3 class="work-title-line mb-1">{{ work.title or '（无标题）' }}</h3>
+
+          {#- 先收集有值的几项再 join，不要每项自己带一个前导 " · "：
+              那样没有作者的文献会渲染成「· 2026 · Genome Biology」。
+              类型徽标是 HTML，不能进 join（会被转义），单独接在后面。 -#}
+          {%- set author_names = [] -%}
+          {%- for person in work.authors -%}
+            {%- set _ = author_names.append(person.family or person.literal or person.given or '') -%}
+          {%- endfor -%}
+          {%- set meta_parts = [] -%}
+          {%- if author_names | select | list -%}
+            {%- set _ = meta_parts.append(author_names | select | join('; ')) -%}
+          {%- endif -%}
+          {%- if work.year %}{% set _ = meta_parts.append(work.year | string) %}{% endif -%}
+          {%- if work.container_title %}{% set _ = meta_parts.append(work.container_title) %}{% endif -%}
+          <p class="work-meta work-authors-line muted mb-1">
+            {{- meta_parts | join(' · ') -}}
+            {%- if work.item_type -%}
+              {%- if meta_parts %} · {% endif -%}
+              <span class="badge bg-secondary-lt work-item-type-badge">{{ work.item_type }}</span>
+            {%- endif -%}
+          </p>
+
+          {% if work.abstract %}
+            <details class="shared-abstract">
+              <summary class="muted">摘要</summary>
+              <p class="mb-0">{{ work.abstract }}</p>
+            </details>
+          {% endif %}
+
+          {#- 链接组：和库页卡片同一套推导（有 url 标识符就用它，否则按 DOI 拼）。
+              这里不做"选中才显示"——公开页没有选中这个概念。 -#}
+          {% if url_id or doi or pmid %}
+            <p class="work-link-row shared-links mb-1">
+              {% if url_id or doi %}
+                <a href="{{ url_id or ('https://doi.org/' ~ doi) }}" target="_blank" rel="noopener nofollow">Website</a>
+              {% endif %}
+              {% if pmid %}
+                · <a href="https://pubmed.ncbi.nlm.nih.gov/{{ pmid }}/" target="_blank" rel="noopener nofollow">PubMed</a>
+              {% endif %}
+            </p>
+          {% endif %}
+
+          {#- 附件和笔记在这里**不需要再判开关**：开关关着时 features/sharing
+              交回来的就是空元组和空串，页面拿不到任何可显示的东西。 -#}
+          {% if item.attachments %}
+            <ul class="shared-attachments">
+              {% for attachment in item.attachments %}
+                <li>
+                  <a href="/s/{{ token | urlencode }}/a/{{ attachment.id }}">{{ attachment.filename }}</a>
+                  <span class="muted shared-attachment-size">{{ (attachment.size / 1024) | round | int }} KB</span>
+                </li>
+              {% endfor %}
+            </ul>
+          {% endif %}
+
+          {% if item.note %}
+            <div class="shared-note">
+              <div class="muted shared-note-title">分享者的笔记</div>
+              <p class="mb-0">{{ item.note }}</p>
+            </div>
+          {% endif %}
+        </li>
+      {% endfor %}
+    </ul>
+  {% endif %}
+
+  {#- 导出。Paperpile 的分享页没有这个，是我们加的——收件人多半是要把这几条
+      塞进自己的文献管理器，让他一条条抄标题没道理。
+      **不是新的权限面**：吐出来的东西他在这页上本来就看得到；两个开关原样
+      跟着走（没给附件就没有 ZIP 这一项）。 -#}
+  {% if not view.is_empty %}
+    <div class="shared-export">
+      <span class="muted">导出这 {{ view.works | length }} 篇：</span>
+      <a href="/s/{{ token | urlencode }}/export?format=ris">RIS</a>
+      <a href="/s/{{ token | urlencode }}/export?format=bibtex">BibTeX</a>
+      <a href="/s/{{ token | urlencode }}/export?format=csljson">CSL-JSON</a>
+      {% if view.share.include_files %}
+        <a href="/s/{{ token | urlencode }}/export?format=ris&amp;attachments=true"
+           title="一个 ZIP：根目录一份 RIS，attachments/ 下是各篇的附件原文件">含附件打包 ZIP</a>
+      {% endif %}
+    </div>
+  {% endif %}
+
+  <p class="muted shared-footer">
+    这是一条私密分享链接：拿到地址的人都能看到这个页面。
+  </p>
+{% endblock %}

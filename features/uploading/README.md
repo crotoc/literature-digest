@@ -12,7 +12,8 @@ from features.uploading import (
     UploadInput, UploadOutcome, BatchUploadResult,
     UploadRejected, FilenameConflict,
     upload_file, upload_batch, download_attachment, remove_attachment,
-    resolve_naming_template, set_naming_template,
+    resolve_naming_template, add_naming_template, edit_naming_template,
+    preview_naming, validate_naming_pattern,
 )
 
 attachment = upload_file(
@@ -42,13 +43,18 @@ result = upload_batch(
 `features/metadata_lookup` 同一个套路。重命名模板还需要用到文献的
 标题/年份/第一作者，这进一步要求本模块认识 `WorkDTO`。
 
-## `_naming_values` 和 `features/exporting` 里同名函数重复
+## ~~`_naming_values` 和 `features/exporting` 里同名函数重复~~（2026-10-23 解决了）
 
-和 `metadata_lookup`/`importing` 的 `_fill_missing_fields` 是同一类重复：
-两个 feature 禁止互相 import（规则 4），"从 `WorkDTO` 提取
-firstauthor/year/title 三个命名用字段"这段逻辑在两个模块里各留一份——
-它不是哪个 domain 的不变量，只是"按模板命名文件"这个编排动作里的一步，
-不值得为它单独开一个 caps/domain 模块。
+原来这里写的是"两个 feature 禁止互相 import（规则 4），所以这段逻辑各留一份、
+不值得为它单独开一个 caps/domain 模块"。**那个判断在扩词表的时候不成立了**：
+两份拷贝是**逐字相同**的，而词表从 3 个占位扩到 12 个之后，漂移的代价
+（上传能用的占位和导出能用的不一样，而且没有任何报错）明显大于一个 cap 函数。
+
+现在词表在 **`caps/bibformats.naming_values` / `NAMING_KEY_HINTS`**——那里本来
+就住着 `Record`、`first_author_sort_key`、`authors_search_text`，"一条书目记录
+能拿出哪些字段"正是它的职责。折叠缺值留下的分隔符在
+**`caps/template.tidy_separators`**（渲染器自己产出的形状，由它自己收）。
+两个 feature 各自只剩"把 `WorkDTO` 摊成 `Record`"这一步。
 
 ## 两个真实想清楚才落地的编排细节
 
@@ -90,14 +96,30 @@ digest），先删旧附件行再建新附件行的话，`count_references` 在�
 看。所以归为**瞬时批量**：`upload_batch` 建一个父 job（`counts_json`
 记 total/created/failed），只有失败的文件才建子 job 记原因。
 
-## 账号级命名模板设置
+## 命名模板：多条、一条生效（2026-10-23 从单值设置搬过来的）
 
-`resolve_naming_template`/`set_naming_template` 走 `domain/settings` 的
-`(module="uploading", key="attachment_filename_template")`，不是业务表
-字段——和规避清单第 7 条一致（旧代码把这类设置塞进 `workspace.*_json` 列）。
-模板语法由 `set_naming_template` 在写入前用
-`caps.template.validate_bracket_template(allowed_keys=("firstauthor","year","title"))`
-校验，拒绝未知占位符而不是等渲染时静默吞掉。
+原来这是 `domain/settings` 里的**一个值**（`(module="uploading",
+key="attachment_filename_template")`）。用户 2026-10-22 要求四张单值卡片都改成
+"添加多条，然后启用一条"，所以搬到了 `domain/naming` 的一张小表上
+（迁移 `6a1f0b7c4e52`，**必须回填**——不搬的话用户配好的模板静悄悄不生效了）。
+
+本模块在那张表外面只加两件事，都是**业务知识**（所以不在 domain 里）：
+
+1. **校验 pattern**（`validate_naming_pattern`）：合法占位有哪些取决于上传时
+   能填出什么——`caps.template.validate_bracket_template(allowed_keys=NAMING_KEYS)`，
+   词表来自 `caps/bibformats`。和 `domain/connections` 存 `config_json` 自由
+   dict、而 `features/fulltext` 去查"有没有 `$@`"是同一个分工。
+   **在保存那一刻就拒**，不是等几天后上传时才发现名字写错了。
+2. **"加第一条就直接生效"**（`add_naming_template`）：产品决定，镜像
+   `features/fulltext.add_proxy`。`domain/naming.create_naming_template` 的
+   `is_active` 要调用方显式传。
+
+`resolve_naming_template(db, *, account_id)` 的**签名一个字都没变**（`None` =
+保留原始文件名），所以 `app/pages/library/routes_attachments.py` 那两个调用点
+没动过——"命名模板存在哪"换了，"上传时按哪条 pattern 改名"这个问题没换。
+
+`preview_naming` 拿一条**固定的假记录**渲染一遍给设置页看：用户填模板时手上
+没有文献，而一条固定示例让几条模板的效果可以横着比。
 
 ## 依赖方向
 

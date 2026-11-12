@@ -1,31 +1,25 @@
-"""domain/traces 的公开接口：DTO + 签名 + 异常。"""
+"""domain/traces 的对外表面。外部只许 import 这里的东西，不碰 models.py。"""
 
-from dataclasses import dataclass
-from datetime import datetime
+from domain.traces.service import (
+    TraceDTO,
+    TraceNotFound,
+    TraceStepDTO,
+    add_step,
+    create_trace,
+    finalize_trace,
+    find_trace_for_job,
+    get_trace,
+    list_traces_for_work,
+)
 
-
-class TraceNotFound(Exception):
-    pass
-
-
-@dataclass
-class TraceDTO:
-    id: int
-    work_id: int
-    source_url: str
-    final_status: str
-    final_reason: str | None
-    created_at: datetime
-    completed_at: datetime | None
-    steps: list["TraceStepDTO"]
-
-
-@dataclass
-class TraceStepDTO:
-    id: int
-    step_type: str
-    action: str | None
-    observation: dict
-    error_message: str | None
-    recovery_suggestion: str | None
-    created_at: datetime
+__all__ = [
+    "TraceDTO",
+    "TraceNotFound",
+    "TraceStepDTO",
+    "add_step",
+    "create_trace",
+    "finalize_trace",
+    "find_trace_for_job",
+    "get_trace",
+    "list_traces_for_work",
+]

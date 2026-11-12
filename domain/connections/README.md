@@ -51,7 +51,7 @@ AI 配置语义上只能有一个默认（调用时不知道用哪个就用默�
 `check(config) -> ProbeResult`"的约定，具体怎么测一个 AI key 是否有效、一个 Telegram bot token
 是否能发消息、一个代理是否可达——这些测法彼此毫无共性，如果把它们塞进
 `domain/connections`，这个模块就会变成一个按 `kind` 分支的大 switch，而且会被迫
-import 各个 `adapters/llm`、`adapters/delivery` 等模块，违反 domain 不应该知道
+import 各个 `adapters/llm`、`adapters/sources` 等模块，违反 domain 不应该知道
 具体 adapter 实现的分层原则。
 
 所以 `domain/connections.record_check_result(db, connection_id, *, ok, message)` 只做

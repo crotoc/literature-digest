@@ -12,6 +12,7 @@ from domain.works.service import (
     add_relation,
     count_works,
     create_work,
+    duplicate_work,
     find_by_identifier,
     find_candidates_by_title_year_key,
     get_work,
@@ -20,7 +21,10 @@ from domain.works.service import (
     list_provenance,
     list_relations,
     list_work_ids,
+    list_work_ids_incomplete,
+    list_work_ids_starred,
     list_works,
+    metadata_field_count,
     purge_work,
     record_duplicate_candidate,
     record_provenance,
@@ -28,6 +32,7 @@ from domain.works.service import (
     remove_relation,
     resolve_duplicate_candidate,
     restore_work,
+    set_work_starred,
     soft_delete_work,
     update_work,
 )
@@ -586,3 +591,275 @@ def test_record_provenance_does_not_dedupe_repeated_pulls(db):
 def test_list_provenance_empty_for_work_with_none(db):
     work = _make_work(db)
     assert list_provenance(db, work.id) == []
+
+
+# ── 收藏 ───────────────────────────────────────────────────────────────────
+
+
+def test_set_starred_then_list_starred_ids(db):
+    kept = _make_work(db, title="Keep me")
+    _make_work(db, title="Not starred")
+
+    dto = set_work_starred(db, kept.id, starred=True)
+
+    assert dto.starred is True
+    assert list_work_ids_starred(db, library_id=LIBRARY) == {kept.id}
+
+
+def test_set_starred_is_idempotent_not_a_toggle(db):
+    """重复设成同一个值不会把它翻回去。
+
+    页面上那颗星是从一屏可能已经过期的 HTML 上点的——如果这里是 toggle，
+    两次快速点击（或者两个标签页同时点）会互相抵消，用户看到的是"点了没反应"。
+    """
+    work = _make_work(db)
+
+    set_work_starred(db, work.id, starred=True)
+    set_work_starred(db, work.id, starred=True)
+    assert list_work_ids_starred(db, library_id=LIBRARY) == {work.id}
+
+    set_work_starred(db, work.id, starred=False)
+    set_work_starred(db, work.id, starred=False)
+    assert list_work_ids_starred(db, library_id=LIBRARY) == set()
+
+
+def test_new_work_is_not_starred(db):
+    assert _make_work(db).starred is False
+
+
+def test_starred_ids_are_scoped_to_one_library(db):
+    mine = _make_work(db, library_id=LIBRARY)
+    theirs = _make_work(db, library_id=LIBRARY + 1)
+    set_work_starred(db, mine.id, starred=True)
+    set_work_starred(db, theirs.id, starred=True)
+
+    assert list_work_ids_starred(db, library_id=LIBRARY) == {mine.id}
+
+
+def test_set_starred_rejects_unknown_work(db):
+    with pytest.raises(WorkNotFound):
+        set_work_starred(db, 999999, starred=True)
+
+
+# ── 复制一份 ───────────────────────────────────────────────────────────────
+
+
+def test_duplicate_copies_the_scalar_fields(db):
+    original = _make_work(
+        db, title="Original", year=2020, authors=[Person(family="Lee", given="Ann")],
+        container_title="Nature", volume="7", issue="2", pages="1-9", abstract="abs",
+    )
+
+    copy = duplicate_work(db, original.id)
+
+    assert copy.id != original.id
+    for field in ("title", "year", "container_title", "volume", "issue", "pages", "abstract", "item_type"):
+        assert getattr(copy, field) == getattr(original, field), field
+    assert copy.authors == original.authors
+
+
+def test_duplicate_does_not_copy_identifiers(db):
+    """同一个库里一个 DOI 只能属于一条记录（work_identifiers 上有唯一约束）。
+
+    所以副本不带标识符——不是漏做，是复制过去必然撞约束，而且两条记录共享
+    一个 DOI 本身就是矛盾的。
+    """
+    original = _make_work(db)
+    add_identifier(db, library_id=LIBRARY, work_id=original.id, scheme="doi", value="10.1/abc")
+
+    copy = duplicate_work(db, original.id)
+
+    assert list_identifiers(db, copy.id) == []
+    assert [i.value for i in list_identifiers(db, original.id)] == ["10.1/abc"]
+
+
+def test_duplicate_does_not_copy_starred(db):
+    """收藏是"我关注这一条"，不是这条记录的属性。"""
+    original = _make_work(db)
+    set_work_starred(db, original.id, starred=True)
+
+    assert duplicate_work(db, original.id).starred is False
+
+
+def test_duplicate_rejects_unknown_work(db):
+    with pytest.raises(WorkNotFound):
+        duplicate_work(db, 999999)
+
+
+# ── 按作者排序（第一作者的姓）────────────────────────────────────────────
+
+
+def test_list_works_sort_by_author_uses_the_first_authors_family_name(db):
+    """排的是第一作者的姓，不是整串作者、也不是第二个作者。
+
+    三条记录的第一作者姓分别是 Zhang / aaronson / Müller，升序应该是
+    aaronson → muller（去了变音符号）→ zhang。
+    """
+    _make_work(db, title="Z paper", authors=[Person(family="Zhang", given="Wei")])
+    _make_work(db, title="A paper", authors=[Person(family="aaronson", given="S")])
+    _make_work(
+        db, title="M paper",
+        authors=[Person(family="Müller", given="K"), Person(family="Aalto", given="A")],
+    )
+
+    titles = [w.title for w in list_works(db, library_id=LIBRARY, sort_by="author", sort_dir="asc")]
+
+    assert titles == ["A paper", "M paper", "Z paper"]
+
+
+def test_works_without_authors_sort_first_ascending(db):
+    """没有作者的排序键是空串 → 升序排最前面，降序排最后。"""
+    _make_work(db, title="has author", authors=[Person(family="Brown")])
+    _make_work(db, title="no author")
+
+    asc = [w.title for w in list_works(db, library_id=LIBRARY, sort_by="author", sort_dir="asc")]
+    desc = [w.title for w in list_works(db, library_id=LIBRARY, sort_by="author", sort_dir="desc")]
+
+    assert asc[0] == "no author"
+    assert desc[0] == "has author"
+
+
+def test_updating_authors_updates_the_sort_key(db):
+    """派生列必须跟着 update_work 一起走——漏了它排序会按旧作者排，而且不报错。"""
+    work = _make_work(db, title="renamed", authors=[Person(family="Zzz")])
+    other = _make_work(db, title="other", authors=[Person(family="Mmm")])
+
+    update_work(db, work.id, authors=[Person(family="Aaa")])
+
+    titles = [w.title for w in list_works(db, library_id=LIBRARY, sort_by="author", sort_dir="asc")]
+    assert titles == ["renamed", "other"], titles
+    assert other.id != work.id
+
+
+def test_sorting_is_stable_when_the_sort_column_ties(db):
+    """主排序列撞了的时候次序按 id——不然分页会漏记录也会重复记录。
+
+    三条都是同一个姓，两次查询（整份 vs 分两页取）必须给出同一个顺序。
+    """
+    for index in range(3):
+        _make_work(db, title=f"same surname {index}", authors=[Person(family="Smith")])
+
+    whole = [w.id for w in list_works(db, library_id=LIBRARY, sort_by="author", sort_dir="asc")]
+    first_page = [
+        w.id for w in list_works(db, library_id=LIBRARY, sort_by="author", sort_dir="asc", limit=2)
+    ]
+    second_page = [
+        w.id
+        for w in list_works(
+            db, library_id=LIBRARY, sort_by="author", sort_dir="asc", limit=2, offset=2
+        )
+    ]
+
+    assert first_page + second_page == whole
+    assert len(set(whole)) == 3
+
+
+# ── 元数据不完整（= 引用不出来）──────────────────────────────────────────
+
+
+def test_incomplete_flags_the_four_things_a_citation_cannot_do_without(db):
+    """标准是用户 2026-10-19 定的：缺作者 / 缺年份 / 缺标题 / 期刊论文缺期刊名。"""
+    full = create_work(
+        db, library_id=LIBRARY, item_type="journal_article", title="Complete",
+        year=2020, container_title="Nature", authors=[Person(family="Brown")],
+    )
+    no_author = _make_work(db, title="No author", year=2020)
+    no_year = _make_work(db, title="No year", year=None, authors=[Person(family="Brown")])
+    no_title = _make_work(db, title="", year=2020, authors=[Person(family="Brown")])
+    no_journal = create_work(
+        db, library_id=LIBRARY, item_type="journal_article", title="No journal",
+        year=2020, authors=[Person(family="Brown")],
+    )
+
+    incomplete = list_work_ids_incomplete(db, library_id=LIBRARY)
+
+    assert full.id not in incomplete
+    assert {no_author.id, no_year.id, no_title.id, no_journal.id} <= incomplete
+
+
+def test_a_book_without_a_journal_name_is_not_incomplete(db):
+    """"缺期刊名"只对期刊论文成立——书当然没有期刊名，那不是缺陷。"""
+    book = create_work(
+        db, library_id=LIBRARY, item_type="book", title="A Book",
+        year=1999, authors=[Person(family="Knuth")],
+    )
+
+    assert book.id not in list_work_ids_incomplete(db, library_id=LIBRARY)
+
+
+def test_missing_abstract_or_pages_is_not_incomplete(db):
+    """刻意不算摘要和卷号/页码。
+
+    实测把它们算进去会标出库里 100% 的文献（在线优先出版和预印本本来就没有
+    卷号页码，book/thesis 本来就没有摘要）——一个标出全部的分面没有信息量。
+    """
+    bare = create_work(
+        db, library_id=LIBRARY, item_type="journal_article", title="No abstract no pages",
+        year=2020, container_title="Nature", authors=[Person(family="Brown")],
+    )
+
+    assert bare.id not in list_work_ids_incomplete(db, library_id=LIBRARY)
+
+
+def test_incomplete_includes_soft_deleted_works(db):
+    """回收站视图下同样要能按"不完整"筛，所以这个 getter 不过滤已软删的。"""
+    work = _make_work(db, title="Deleted and incomplete", year=None)
+    soft_delete_work(db, work.id)
+
+    assert work.id in list_work_ids_incomplete(db, library_id=LIBRARY)
+
+
+def test_filling_in_the_missing_fields_makes_it_complete(db):
+    """补齐之后就不在"不完整"里了——这个分面筛出来的东西是可操作的。
+
+    ★ 这条顺带钉住一个容易写错的地方：`create_work` 的 item_type 默认就是
+    `journal_article`，所以光补作者还不够——期刊论文还得有期刊名，两项都缺
+    就得都补上。我第一版测试只补了作者然后断言"完整了"，当场失败，而失败是
+    对的。
+    """
+    work = _make_work(db, title="Will be fixed", year=2020)
+    assert work.id in list_work_ids_incomplete(db, library_id=LIBRARY)
+
+    update_work(db, work.id, authors=[Person(family="Fixed", given="A")])
+    assert work.id in list_work_ids_incomplete(db, library_id=LIBRARY), "期刊名还缺着"
+
+    update_work(db, work.id, container_title="Nature")
+
+    assert work.id not in list_work_ids_incomplete(db, library_id=LIBRARY)
+
+
+# ── metadata_field_count ─────────────────────────────────────────────────
+
+
+def test_metadata_field_count_counts_only_what_is_filled_in(db):
+    bare = _make_work(db, title="Bare", year=None)
+    rich = _make_work(
+        db, title="Rich", year=2020, container_title="Nature", abstract="A.",
+        volume="7", pages="1-9", authors=(Person(family="Zhao", given="Qian"),),
+    )
+    assert metadata_field_count(bare) == 1, "只有标题"
+    assert metadata_field_count(rich) == 7, "标题+年+期刊+摘要+卷+页+作者"
+
+
+def test_metadata_field_count_treats_blank_and_empty_as_not_filled(db):
+    """★ 空串和空作者列表算**没填**。不这样的话，一条"字段都在但全是空串"的
+    记录会在 `keep=fullest` 里赢过一条真有内容的——而赢的那一刻另一篇被彻底
+    删掉了。"""
+    blank = _make_work(db, title="Blank bits", year=2020,
+                       container_title="   ", abstract="", authors=())
+    assert metadata_field_count(blank) == 2, "只有标题和年份算填了"
+
+
+def test_metadata_field_count_ignores_starred_and_derived_fields(db):
+    """★ `starred` 是**用户意图**，不是元数据——数进去的话"我给它点了星"会
+    变成"它元数据更全"，而那是两个不同的问题。`title_year_key` 是派生的，
+    `item_type` 永远有值，都不数。"""
+    plain = _make_work(db, title="Same fields", year=2020)
+    starred = _make_work(db, title="Same fields too", year=2020)
+    set_work_starred(db, starred.id, starred=True)
+
+    assert metadata_field_count(get_work(db, starred.id)) == metadata_field_count(plain)
+    #: 两条都有 title_year_key（标题+年份齐了就会算出来），所以它要是被数进去，
+    #: 上面那个相等还是成立——这条断言才是钉住它的那一句：
+    assert get_work(db, starred.id).title_year_key is not None
+    assert metadata_field_count(plain) == 2

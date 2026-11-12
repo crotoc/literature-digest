@@ -1,14 +1,9 @@
 """features/extension_dist 的公开接口。"""
 
-from dataclasses import dataclass
+from features.extension_dist.service import (
+    ExtensionPackageDTO,
+    ExtensionPackageError,
+    package_extension,
+)
 
-
-@dataclass
-class ExtensionPackageDTO:
-    filename: str  # e.g. "literature-digest-ext.zip"
-    content: bytes
-    content_type: str = "application/zip"
-
-
-class ExtensionPackageError(Exception):
-    pass
+__all__ = ["ExtensionPackageDTO", "ExtensionPackageError", "package_extension"]

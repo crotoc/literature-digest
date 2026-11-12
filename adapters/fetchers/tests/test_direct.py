@@ -103,3 +103,20 @@ def test_fetch_pdf_custom_max_bytes(pdf_bytes):
     )
     assert isinstance(result, Failed)
     assert "probe_failed" in result.reason
+
+
+def test_a_web_page_says_so_instead_of_blaming_the_mime_whitelist(mock_transport_not_pdf):
+    """★ 取回来是网页时，那句诊断要说「不是 PDF」，不要说「类型不在允许集合」。
+
+    为什么这条值得钉：`caps/fileprobe` 那句原话在**它自己那一层**是对的（它是个通用
+    cap，白名单是调用方传的），但在取件诊断里会把人引到「是不是白名单太窄了」上去。
+    2026-11-03 我就是被它引错的——据此往计划里写了「要搬上游 18 家的
+    `allowed_mime_types`」，而真相是 `media_type` **按字节魔数**认的，认成 text/plain
+    就是说取回来的字节本来就是文本。library 3 里 128 条失败全是这一类，
+    一句误导的诊断乘了 128 次。
+    """
+    result = fetch_pdf("https://example.com/page.html", transport_mock=mock_transport_not_pdf)
+    assert isinstance(result, Failed)
+    assert "probe_failed" in result.reason, "机器读的前缀不能变"
+    assert "不是 PDF" in result.reason
+    assert "允许集合" not in result.reason, "别再把人引到白名单上去"

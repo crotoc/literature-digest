@@ -36,6 +36,33 @@ from caps.bibformats import parse_ris, serialize_bibtex
 异常：`ParseError`（语法错误）/ `UnsupportedFormat`（`parse()`/`serialize()`
 传了不认识的格式名），共同基类 `BibFormatsError`。
 
+## 派生数据：排序键 / 搜索文本 / 命名词表
+
+```python
+from caps.bibformats import (
+    first_author_sort_key,     # 第一作者的姓，casefold + 去变音符号 → ORDER BY 用
+    authors_search_text,       # 全部作者的姓，原样可读、不折叠 → ILIKE 用
+    NAMING_KEY_HINTS,          # 占位名 → 一句人话（顺序就是设置页列出来的顺序）
+    NAMING_KEYS,               # tuple(NAMING_KEY_HINTS)，给 validate_bracket_template
+    naming_values,             # Record → {占位名: 值}，缺的是 None
+)
+```
+
+这几样放在这儿是因为它们回答的都是**"一条书目记录能拿出什么"**，而这正是
+`Record` 自己的职责。三处值得记的事：
+
+- **排序键和搜索文本是两列、两种归一化，刻意不复用**（`domain/works` 上是
+  `first_author_sort` 和 `authors_text`）：排序要折叠大小写和变音符号才不依赖
+  数据库的 collation；而 `ILIKE` 要原样——用折叠过的那一列做包含匹配，用户搜
+  `Müller` 会得到一组和他输入对不上的结果。
+- **`naming_values` 缺值给 `None` 而不是 `"unknown"`/`"nd"`**：文件名里不该出现
+  用户没写过的词。`caps/template` 把 `None` 当缺值，`on_missing="empty"` 渲染成
+  空，空段留下的分隔符由 `caps/template.tidy_separators` 收掉。
+- **词表只有这一处定义。** 它原来在 `features/uploading` 和
+  `features/exporting` 里各有一份**逐字相同**的拷贝（跨 feature 禁止 import 逼
+  出来的）。3 个占位的时候还行，扩到 12 个之后漂移的代价是"上传能用的占位和
+  导出能用的不一样，而且没有任何报错"。设置页那张卡片的占位说明也读它。
+
 ## 字段建模原则：只建模三者共有且语义明确的部分
 
 `Record` 的字段是三种格式的交集，不是并集——格式特有、或者语义拿不准的字段

@@ -9,6 +9,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.shell import registry
 from app.shell.middleware import RequestContextMiddleware
+from app.shell.people import display_name
 from app.shell.templating import templates
 from infra import logging as app_logging
 from infra.config import REPO_ROOT, settings
@@ -25,12 +26,17 @@ def create_app(*, create_tables: bool | None = None) -> FastAPI:
     for page in pages:
         application.include_router(page.router)
 
-    from app.api.extension import router as extension_router
-    application.include_router(extension_router)
+    for api_router in registry.discover_apis():
+        application.include_router(api_router)
 
     nav = registry.nav_items(pages)
     templates.env.globals["nav_items"] = nav
     templates.env.globals["active_nav"] = None
+    # ★ 作者名怎么写只有一个住处（`app/shell/people`）：模板里走这个过滤器，
+    #   服务端拼 JSON（待处理栈那个 popup）走同一个函数。以前它只住在
+    #   `library/_macros.html` 的宏里，去重那张页面还抄了一份。
+    #   和 `nav_items` 一样**在启动时注册一次**——这一层没有按请求注入的机制。
+    templates.env.filters["author_display"] = display_name
 
     application.mount("/static", StaticFiles(directory=REPO_ROOT / "app" / "static"), name="static")
 

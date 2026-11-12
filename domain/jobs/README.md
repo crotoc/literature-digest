@@ -11,9 +11,14 @@
 这是错的：状态应该是一个有限、粗粒度、本模块定义的集合，错误/卡点原因应该是
 一个细粒度、调用方自定义、本模块只存不解释的字符串。所以拆成两个字段：
 
-- `status`：`STATUSES = {"queued", "running", "succeeded", "failed", "cancelled"}`，
-  `TERMINAL_STATUSES = {"succeeded", "failed", "cancelled"}`。本模块定义这个
-  集合，所有 kind 共用。
+- `status`：`STATUSES = {"queued", "running", "blocked", "succeeded", "failed",
+  "cancelled"}`，`TERMINAL_STATUSES = {"succeeded", "failed", "cancelled"}`。
+  本模块定义这个集合，所有 kind 共用。它回答的问题是**谁在推进这条 job**。
+  `blocked` = 停下来等人动手（2026-10-30 加；`jobs.status` 是 `String(32)`、
+  有索引、无 check 约束，所以加值不用迁移）。
+  ★ 问「这条 job 结束了没」一律用 `TERMINAL_STATUSES`，**不要**写
+  `status == "running"` 或者枚举非终态——加 `blocked` 那次，全站五处这么写的
+  地方有四处当场成了 bug（最狠的一处让「去解决」按钮整个失效）。
 - `reason`：任意字符串，调用方自己定义意义（比如 `"no_candidate"` /
   `"network_timeout"` / `"awaiting_resume"`），`domain/jobs` 只负责存下来，
   从不对它做任何判断或分支。
@@ -84,11 +89,64 @@ retry_job(db, job_id) -> JobDTO                                          # 新�
 不依赖任何其他 `domain/*`，不依赖任何 `caps/*`、`adapters/*`、`features/*`——
 这是本模块"不认识任何具体业务"这条设计原则在依赖图上的体现。
 
+## ★ 为什么 `claim_next_job` / `expire_overdue_jobs` 住在这里（2026-10-24）
+
+这两个函数看着像"worker 的事"，而 worker 住在 `app/worker/`。判据是
+**不变式归谁**：
+
+> "两个 worker 不可能抢到同一行"只有**拥有这张表的 SQL** 的那一层能保证，
+> 而 `app/` 这一层按架构约定不写 SQL（`scripts/lint.sh` 规则 5 在守）。
+
+所以分界是这样的：
+
+| 住在 `domain/jobs` | 住在 `app/worker/` |
+|---|---|
+| 怎么原子地占一行（`claim_next_job`） | 多久轮询一次、一次抢几条 |
+| 租约过期算什么状态（`expire_overdue_jobs`） | 哪个 kind 交给哪个函数跑（派发表） |
+| `payload_json` 存不存、存成什么 | payload 里**有什么**（那是各 kind 自己的知识） |
+| | 进程怎么起、怎么优雅停（systemd） |
+
+### `claim_next_job` 是 `status` 的第二个写入点，这件事必须写下来
+
+本模块原来只有一个地方改 `status`——`transition()`，而它会照调用方传进来的
+转移表校验。`claim_next_job` 是**刻意的例外**：占座（写 `worker_id` /
+`leased_until`）和改状态必须在同一条语句里完成，拆成两步中间就有窗口。
+
+它安全的理由不是"我们小心"，是那条 UPDATE 自己带的 `WHERE status = 'queued'`：
+- 抢输的那个进程 `rowcount == 0`，看到的是"没抢到"；
+- 一个已经终态的 job **不可能**被它复活；
+- 它走的 `queued → running` 这条边，在每个 feature 声明的转移表里都是合法的。
+
+以后再想加第三个写 `status` 的地方，先回来读这一段。
+
+### 租约过期为什么是 failed，而不是退回 queued
+
+`retry_job()` 的哲学是「重试 = 新建一个从 `queued` 起的 job，**不倒退已有 job
+的状态**」。退回 `queued` 会和它矛盾，而且：
+
+1. 重排一个跑了一半的批量任务，需要"这个 handler 重跑安不安全"这种**按 kind
+   才知道**的知识，而这一层不认识任何 kind；
+2. 倒退会把"这次尝试死了"这个事实擦掉，而那正是用户要看见的东西。
+
+所以 `expire_overdue_jobs` 只负责把它钉成一个**可见的失败**
+（`reason="worker_lost"`），重试交给已有的 `retry_job()`。因此也**不需要**
+`attempts` 列，round one 也不带任何自动重试。
+
+### `worker_id` 是诊断用的，不是为了"支持多 worker"
+
+§12.3 记过一次真实事故：`pkill` 没杀干净，**两个 uvicorn 同时跑在同一个
+SQLite 上**。那种情况如果发生在 worker 上，没有这一列就完全看不出来——只会
+看到任务莫名其妙地被标成 `worker_lost`。
+
+`leased_until` 刻意**不建索引**：扫它的那条查询是
+`status='running' AND leased_until < now`，而 `status` 本来就有索引、同时在跑
+的任务个数是 0~1。为一个永远只筛出个把行的条件建索引是纯负债。
+
 ## 刻意裁剪的范围
 
 | 没做的事 | 原因 |
 |---|---|
 | 内置任何具体 kind 的转移规则 | 会让本模块认识它不该认识的业务语义；转移表改由调用方声明并传入 |
-| 并发/分布式调度（谁去抢一个 queued job 执行） | v1 同步执行，不需要；真正的任务队列/worker 池属于以后的部署层决策，不是这张表的职责 |
+| worker 的循环节奏、kind→handler 的派发表、进程怎么起怎么停 | 那些是装配/部署的决定，住在 `app/worker/`。**但「抢占」本身留在这里**，理由见下面那一节 |
 | 单个 job 上维护 `retry_count` | 查 `parent_job_id` + `kind` 相同的一串历史 job 就是重试次数，不需要额外字段 |
 | `counts_json` 的字段结构校验 | 结构因 kind 而异，交给调用方自行约定和解释 |

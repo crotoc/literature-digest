@@ -9,7 +9,10 @@ from domain.attachments.service import (
     create_attachment,
     delete_attachment,
     get_attachment,
+    list_attachments_for_library,
     list_attachments_for_work,
+    list_work_ids_with_pdf,
+    rename_attachment,
     set_main_attachment,
 )
 
@@ -22,6 +25,9 @@ __all__ = [
     "create_attachment",
     "delete_attachment",
     "get_attachment",
+    "list_attachments_for_library",
     "list_attachments_for_work",
+    "list_work_ids_with_pdf",
+    "rename_attachment",
     "set_main_attachment",
 ]

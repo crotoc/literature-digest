@@ -2,9 +2,9 @@
 结果）+ 投递记录的 CRUD。
 
 本模块不认识 `domain.intents`/`domain.connections`/`adapters.llm`/
-`adapters.delivery` 的任何东西——`intent_id`/`discovery_run_id`/
+任何投递适配器（现在一个都没有）——`intent_id`/`discovery_run_id`/
 `connection_id` 全是裸 `int`，`payload_json`/`raw_json`/`tags_json` 的内部
-结构完全由 `features/reports`/`features/delivery` 自己解释，这里只负责
+结构完全由调用方（目前是 `app/pages/reports`）自己解释，这里只负责
 存取。状态设计延续 `domain/jobs` 的 status + reason 两个独立字段的约定
 （见 domain/jobs/README.md）：报告和条目的每个阶段都有一个本模块定义的、
 有限的粗粒度 `*_status`，以及一个调用方自定义、本模块只存不解释的
@@ -271,7 +271,7 @@ def update_report(
 ) -> ReportDTO:
     """整体更新报告的阶段状态/计数——传哪个改哪个，不传的保持原值。阶段
     状态的合法取值集合由本模块定义（`PHASE_STATUSES`），具体什么时候算
-    `"partial"`（有条目失败但不整体失败）由调用方（`features/reports`）
+    `"partial"`（有条目失败但不整体失败）由调用方（`app/pages/reports`）
     根据条目结果自己判断后传进来，本模块不做这个聚合判断。"""
     row = _get_report_row(db, report_id)
     if title_screen_status is not _UNSET:

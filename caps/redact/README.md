@@ -6,7 +6,7 @@
 
 三个地方要用：**结构化日志**（`infra/logging`）、**发给 LLM 的 prompt**
 （`features/ai_enrichment`）、**连接测试的 probe 结果**（`features/connection_setup`、
-`features/diagnostics`）。这三处各写一套的话，迟早有一处漏。
+展示层）。这几处各写一套的话，迟早有一处漏。
 
 ## 两种手段，可靠性差一个数量级
 

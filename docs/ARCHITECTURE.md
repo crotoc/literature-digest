@@ -48,3 +48,7 @@ app/       ← 只调 features / domain 的 contract；唯一允许横向组合�
 7. 设置值不塞业务表的 JSON 列
 8. 不造不入库的影子 ORM 对象，不用魔法主键
 9. 状态和错误消息分两个字段（`status` + `reason` + 显式转移表）
+10. **加/改列必须走 alembic**（`revision --autogenerate` → 看一眼 → `upgrade head`），
+    不要手动 `ALTER TABLE`：`init_db()` 的 `create_all` 不会给已存在的表加列，
+    手动改过的库和迁移链就此分叉。第一个版本是
+    `migrations/versions/5fff76785273_*.py`，它的 docstring 里写了全过程

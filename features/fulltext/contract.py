@@ -1,44 +1,175 @@
-"""features/fulltext 的公开接口：DTO、签名、异常、状态机。"""
+"""features/fulltext 的公开接口：DTO、签名、异常、阶段词汇。
 
-from dataclasses import dataclass
-from enum import Enum
+外部（`app/pages/library`、`app/api/extension`）只许 import 这里（或包本身），
+不碰 `service.py` 的私有细节，更不碰任何 domain 的 models。
+"""
+
+from features.fulltext.service import (
+    EXTENSION_REASONS,
+    FAILED_CARD_TTL_SECONDS,
+    FULLTEXT_BATCH_SIZE,
+    FULLTEXT_STAGE_LABELS,
+    FULLTEXT_TRANSITIONS,
+    HUMAN_ACTION_REASONS,
+    JOB_KIND_BULK_FULLTEXT,
+    JOB_KIND_FULLTEXT,
+    JOB_KIND_PROXY_TEST,
+    MAX_PDF_BYTES,
+    MAX_RESUME_RECHECKS,
+    PROXY_CONNECTION_KIND,
+    PROXY_PLACEHOLDER,
+    PROXY_PROBE_URL,
+    REASON_ACCESS_RESTRICTED,
+    REASON_AUTH_REQUIRED,
+    REASON_AWAITING_RESUME,
+    REASON_CAPTCHA_REQUIRED,
+    REASON_CRA_UNSOLVABLE,
+    REASON_FETCH_EXHAUSTED,
+    REASON_FETCHING,
+    REASON_NO_CANDIDATE,
+    REASON_NO_PROXY_CONFIGURED,
+    REASON_PDF_FOUND,
+    REASON_PDF_NOT_FOUND,
+    REASON_PROXY_LOGIN,
+    REASON_PROXY_LOGIN_AWAITING,
+    REASON_PROXY_NOT_SIGNED_IN,
+    REASON_PROXY_OK,
+    REASON_PROXY_PROBE,
+    REASON_PROXY_RETRY,
+    REASON_RECHECK,
+    REASON_RESOLVING,
+    REASON_RESUME_REQUESTED,
+    REASON_RESUME_TIMED_OUT,
+    RETRYABLE_FAILURE_REASONS,
+    TERMINAL_FAILURES,
+    BulkFulltextResult,
+    FulltextOutcome,
+    FulltextWorkState,
+    PendingFulltextJob,
+    ProxyTestStatus,
+    active_proxy,
+    add_proxy,
+    cancel_fulltext_job,
+    classify_observation,
+    delete_proxy,
+    enqueue_bulk_fulltext,
+    history_for_work,
+    initiate_fulltext_download,
+    latest_states_for_works,
+    list_pending_for_extension,
+    list_proxies,
+    next_command_for_job,
+    proxy_login_running,
+    proxy_template,
+    proxy_template_of,
+    proxy_test_status,
+    proxy_url,
+    record_observation,
+    record_upload,
+    request_resume,
+    run_bulk_fulltext_job,
+    set_active_proxy,
+    set_proxy_enabled,
+    start_proxy_login,
+    start_proxy_test,
+    update_proxy,
+)
+
+# 流水线的阶段词汇。**这些不是 `domain/jobs` 的 status**——那边的状态词汇
+# 固定是 queued/running/succeeded/failed/cancelled 五个，它刻意不认识任何
+# 具体 kind。阶段记在 `transition(..., reason=...)` 和 trace 的 step_type
+# 里，所以一条 job 看起来是 `status=running, reason="fetching"`。
+#
+# 顺序就是设计文档里那条流水线：服务端无身份直取（resolving）→ 交给扩展
+# （fetching）→ 遇验证码/要登录就停下**等用户在卡片上点一下**
+# （captcha_required / auth_required → resume_requested → awaiting_resume）→
+# 用户弄完，关掉那页重新隐形开文章页（recheck）→ 扩展在页面上找到 PDF
+# （pdf_found）→ 取回字节校验（validating）→ 落盘挂附件（uploading）→ stored。
+FULLTEXT_STAGES = (
+    "resolving",
+    "proxy_retry",
+    "fetching",
+    "captcha_required",
+    "auth_required",
+    "resume_requested",
+    "awaiting_resume",
+    "recheck",
+    "pdf_found",
+    "pdf_not_found",
+    "validating",
+    "uploading",
+    "stored",
+)
 
 
-class FulltextJobStatus(str, Enum):
-    """12 态状态机（via domain/jobs.status + reason）。"""
-    QUEUED = "queued"
-    RESOLVING = "resolving"  # 推导候选
-    FETCHING = "fetching"  # 试 direct 或 extension
-    CAPTCHA_REQUIRED = "captcha_required"  # 等人点 captcha
-    AUTH_REQUIRED = "auth_required"  # 等人登录
-    VALIDATING = "validating"  # fileprobe 校验
-    UPLOADING = "uploading"  # 上传 blobstore
-    SUCCESS = "success"
-    FAILED = "failed"
-
-
-# 状态转移表（由 features/fulltext 传给 domain/jobs.transition）
-FULLTEXT_TRANSITIONS = {
-    "queued": ["resolving"],
-    "resolving": ["fetching", "failed"],
-    "fetching": ["captcha_required", "auth_required", "validating", "failed"],
-    "captcha_required": ["fetching"],
-    "auth_required": ["fetching"],
-    "validating": ["uploading", "failed"],
-    "uploading": ["success", "failed"],
-}
-
-
-@dataclass
-class DownloadProxyConfig:
-    """EZproxy 或机构代理配置。"""
-    url_template: str  # e.g. "https://proxy.example.edu/login?url={url}"
-    enabled: bool = True
-
-
-class DownloadProxyError(Exception):
-    pass
-
-
-class FulltextJobError(Exception):
-    pass
+__all__ = [
+    "active_proxy",
+    "add_proxy",
+    "enqueue_bulk_fulltext",
+    "run_bulk_fulltext_job",
+    "BulkFulltextResult",
+    "cancel_fulltext_job",
+    "classify_observation",
+    "delete_proxy",
+    "EXTENSION_REASONS",
+    "FAILED_CARD_TTL_SECONDS",
+    "FULLTEXT_BATCH_SIZE",
+    "FULLTEXT_STAGE_LABELS",
+    "FULLTEXT_STAGES",
+    "FULLTEXT_TRANSITIONS",
+    "FulltextOutcome",
+    "FulltextWorkState",
+    "history_for_work",
+    "HUMAN_ACTION_REASONS",
+    "initiate_fulltext_download",
+    "JOB_KIND_BULK_FULLTEXT",
+    "JOB_KIND_FULLTEXT",
+    "JOB_KIND_PROXY_TEST",
+    "latest_states_for_works",
+    "list_pending_for_extension",
+    "list_proxies",
+    "MAX_PDF_BYTES",
+    "MAX_RESUME_RECHECKS",
+    "next_command_for_job",
+    "PendingFulltextJob",
+    "PROXY_CONNECTION_KIND",
+    "proxy_login_running",
+    "PROXY_PLACEHOLDER",
+    "PROXY_PROBE_URL",
+    "proxy_template",
+    "proxy_template_of",
+    "proxy_test_status",
+    "proxy_url",
+    "ProxyTestStatus",
+    "REASON_ACCESS_RESTRICTED",
+    "REASON_AUTH_REQUIRED",
+    "REASON_AWAITING_RESUME",
+    "REASON_CAPTCHA_REQUIRED",
+    "REASON_CRA_UNSOLVABLE",
+    "REASON_FETCH_EXHAUSTED",
+    "REASON_FETCHING",
+    "REASON_NO_CANDIDATE",
+    "REASON_NO_PROXY_CONFIGURED",
+    "REASON_PDF_FOUND",
+    "REASON_PDF_NOT_FOUND",
+    "REASON_PROXY_NOT_SIGNED_IN",
+    "REASON_PROXY_LOGIN",
+    "REASON_PROXY_LOGIN_AWAITING",
+    "REASON_PROXY_OK",
+    "REASON_PROXY_PROBE",
+    "REASON_PROXY_RETRY",
+    "REASON_RECHECK",
+    "REASON_RESOLVING",
+    "REASON_RESUME_REQUESTED",
+    "REASON_RESUME_TIMED_OUT",
+    "record_observation",
+    "record_upload",
+    "request_resume",
+    "RETRYABLE_FAILURE_REASONS",
+    "set_active_proxy",
+    "set_proxy_enabled",
+    "start_proxy_login",
+    "start_proxy_test",
+    "TERMINAL_FAILURES",
+    "update_proxy",
+]

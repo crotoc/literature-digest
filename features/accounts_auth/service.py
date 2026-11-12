@@ -65,11 +65,11 @@ class EmailInvalid(ValidationFailed):
 
 
 class PasswordResetUnavailable(AppError):
-    """SMTP 没配时密码重置入口显示不可用——v1 没有 `adapters/delivery/mailer`
-    （计划里是 E4 阶段才做），所以这个分支在 v1 几乎总是会被触发；调用方
+    """SMTP 没配时密码重置入口显示不可用——这个项目没有发邮件的能力（原来有个
+    零引用的 SMTP 适配器，2026-10-18 删了），所以这个分支实际总是会被触发；调用方
     (`app/pages/auth`) 应该同时用同一个 `smtp_configured` 标志隐藏/禁用
     "忘记密码"链接，不要让用户点进去才看到这个异常。保留这条路径是为了
-    E4 接上真的 mailer 之后，这个函数不用改签名。
+    以后真接上发信时，这个函数不用改签名。
     """
 
     status_code = 503
@@ -205,8 +205,8 @@ def request_password_reset(
     `smtp_configured` 来自调用方（最终是 `.env` 有没有配 SMTP，v1 目前
     `infra/config.py` 根本没有这几个字段，所以这个参数在 v1 实际总是
     `False`）——这不是本模块关心邮件怎么发，而是在"入口要不要可用"这件事上
-    和 `caps/authn` 的"策略由调用方决定"原则保持一致：真要发邮件是
-    `adapters/delivery/mailer`（E4）的事，本模块只负责在没有它时诚实地
+    和 `caps/authn` 的"策略由调用方决定"原则保持一致：真要发邮件是某个
+    SMTP 适配器的事（现在没有），本模块只负责在没有它时诚实地
     报不可用，而不是悄悄发出一个永远没人去用的令牌。
 
     邮箱不存在时返回 `None`（而不是异常）的反枚举设计，原样继承自

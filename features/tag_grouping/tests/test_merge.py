@@ -1,6 +1,15 @@
 import pytest
 
-from domain.tags import TagNotFound, create_tag, list_tags, list_tags_for_work, list_work_ids_for_tag
+from domain.tags import (
+    TagNotFound,
+    add_tag_to_work,
+    create_tag,
+    list_tags,
+    list_tags_for_work,
+    list_work_ids_for_tag,
+    list_work_ids_with_ai_tags,
+    list_work_tags,
+)
 from domain.works import create_work
 from features.tag_grouping import merge_tags
 
@@ -91,3 +100,27 @@ def test_merge_tags_deduplicates_tag_that_already_has_the_target_tag(db, library
     assert result.works_retagged == 1
     assert [t.id for t in list_tags_for_work(db, w)] == [a.id]
     assert list_work_ids_for_tag(db, a.id) == [w]
+
+
+def test_merging_tags_keeps_the_ai_ones_ai(db, library_id):
+    """★★ 这一条最要紧：AI「找重复」的提案点下去走的就是 `merge_tags`。
+
+    不继承 origin 的话，"用 AI 清理 AI 贴的标签"每跑一次就把一批 AI 标签洗成
+    人工的——而那正是"撤掉 AI 加的"要能找到的东西，等于这个功能自己把自己
+    的数据抹掉。
+    """
+    by_ai = create_work(db, library_id=library_id, title="AI 贴的").id
+    by_hand = create_work(db, library_id=library_id, title="手打的").id
+    lower = create_tag(db, library_id=library_id, name="crispr")
+    upper = create_tag(db, library_id=library_id, name="CRISPR")
+    add_tag_to_work(db, library_id=library_id, work_id=by_ai, tag_id=lower.id, origin="ai")
+    add_tag_to_work(db, library_id=library_id, work_id=by_hand, tag_id=upper.id)
+
+    merge_tags(
+        db, account_id=ACCOUNT, library_id=library_id,
+        tag_ids=[lower.id, upper.id], target_name="CRISPR",
+    )
+
+    assert {link.origin for link in list_work_tags(db, by_ai)} == {"ai"}
+    assert {link.origin for link in list_work_tags(db, by_hand)} == {"manual"}
+    assert list_work_ids_with_ai_tags(db, library_id=library_id) == {by_ai}

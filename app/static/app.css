@@ -28,8 +28,6 @@
 .work-item-body { flex: 1 1 auto; min-width: 0; }
 .identifier-list { margin: 0.35rem 0; font-size: 0.85em; }
 .identifier-chip { margin-right: 0.75rem; user-select: all; }
-.work-tags, .work-folders { margin: 0.35rem 0; }
-.work-tags .badge, .work-folders .badge { margin-right: 0.35rem; margin-bottom: 0.25rem; }
 
 .tag-remove-form, .attachment-delete-form, .attachment-set-main-form, .tag-move-form { display: inline; }
 .tag-remove-form button, .attachment-delete-form button {
@@ -39,19 +37,61 @@
 .attachment-set-main-form button { border: none; background: none; cursor: pointer; opacity: 0.7; color: inherit; font: inherit; text-decoration: underline; }
 .attachment-set-main-form button:hover { opacity: 1; }
 
-.tag-add-form, .attachment-upload-form { display: inline-flex; gap: 0.35rem; margin-top: 0.4rem; align-items: center; flex-wrap: wrap; }
+.attachment-upload-form {
+  display: flex; gap: 0.5rem; margin-top: 0.4rem; align-items: center; flex-wrap: wrap;
+  border: 1px dashed transparent; border-radius: 0.4rem; padding: 0.2rem 0.3rem;
+}
+.attachment-upload-form.dragover { border-color: var(--tblr-primary); }
+.attachment-upload-hint { font-size: 0.8rem; }
+
+/* 附件每行三段对齐：文件名占满中间、大小右侧定宽、操作按钮最右。 */
+.attachment-row { display: flex; align-items: center; gap: 0.5rem; padding: 0.25rem 0; background: none; border: none; }
+.attachment-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attachment-size { flex: 0 0 auto; font-size: 0.8rem; font-variant-numeric: tabular-nums; }
+.attachment-actions { flex: 0 0 auto; display: flex; align-items: center; gap: 0.15rem; }
+.attachment-action {
+  border: none; background: none; cursor: pointer; font: inherit; color: var(--tblr-secondary-color);
+  text-decoration: none; padding: 0.1rem 0.3rem; border-radius: 0.25rem; line-height: 1.3;
+}
+.attachment-action:hover { background: var(--tblr-bg-surface-secondary, rgba(0, 0, 0, 0.06)); }
 
 .connection-actions { display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; margin-top: 0.5rem; }
 .connection-inline-form { display: inline-flex; gap: 0.25rem; align-items: center; }
-.connection-create-form { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; }
 
 .log-filter-form { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; }
 .log-actions { display: flex; gap: 0.5rem; align-items: center; margin: 0.5rem 0; }
 .log-inline-form { display: inline-flex; }
 .log-entry-list { max-height: 480px; overflow-y: auto; }
+/* 折叠起来的日志卡片。`<summary>` 本身就是 card-header，所以只要把浏览器
+   默认那个三角换成自己画的箭头，别的沿用 header 的样式。 */
+/* 日志卡片的折叠触发器。2026-10-22 之前它**就是** card-header（`<summary>` 上
+   挂着 card-header 这个类），后来标题行要放 `?` 气泡，而 `<details>` 塞进
+   `<summary>` 是非法 HTML、点了还会把外层折起来——所以触发器挪成了标题行
+   下面自己一行。 */
+.logs-summary { cursor: pointer; list-style: none; display: flex; align-items: baseline; gap: 0.5rem; padding: 0.5rem 1rem; font-size: 0.9rem; color: var(--tblr-secondary-color); }
+.logs-summary:hover { background: var(--tblr-bg-surface-secondary, rgba(0, 0, 0, 0.04)); }
+.logs-summary::-webkit-details-marker { display: none; }
+.logs-summary::after { content: " ▾"; margin-left: auto; color: var(--tblr-secondary-color); }
+.logs-details[open] > .logs-summary::after { content: " ▴"; }
+.logs-summary-hint { font-size: 0.85rem; font-weight: 400; }
+.log-entry-count { font-size: 0.85rem; margin-bottom: 0.35rem; }
 .log-entry-list td { font-family: var(--tblr-font-monospace, monospace); font-size: 0.85rem; }
 .log-level-error .log-level-badge, .log-level-critical .log-level-badge { background: var(--tblr-danger-lt); color: var(--tblr-danger); }
 .log-level-warning .log-level-badge { background: var(--tblr-warning-lt); color: var(--tblr-warning); }
+
+/* AI 提案卡片：标题行 + 右上角那个关掉整张卡的 ×。
+   和文献库页卡片上那个 .chip-remove 不是同一个东西（那个是 hover 才滑出来、
+   要省空间）；这里是一张临时弹出来的卡片，× 应该一直看得见。 */
+.ai-proposal-head { display: flex; align-items: baseline; gap: 0.5rem; }
+/* 一条建议一行：标签名 → 合并后的名字 → 确认 / 取消。两个按钮之后不横排的话
+   窄屏上会折得很难看。 */
+.ai-proposal-form { display: flex; align-items: center; gap: 0.35rem; flex-wrap: wrap; margin-top: 0.3rem; }
+.ai-proposal-close {
+  margin-left: auto; border: none; background: none; cursor: pointer;
+  font: inherit; line-height: 1; padding: 0 0.15rem; border-radius: 0.2rem;
+  color: var(--tblr-secondary-color);
+}
+.ai-proposal-close:hover { background: var(--tblr-bg-surface-secondary, rgba(0, 0, 0, 0.06)); color: inherit; }
 
 .export-with-attachments { display: inline-flex; gap: 0.25rem; align-items: center; font-size: 0.9rem; }
 
@@ -63,3 +103,1124 @@
 .dedupe-pair-sides { display: flex; gap: 1rem; flex-wrap: wrap; }
 .dedupe-side { flex: 1 1 260px; }
 .dedupe-merge-form, .dedupe-dismiss-form { margin-top: 0.5rem; }
+
+/* ── E7 文献库页面布局重构：左侧栏 + 工具栏 + 卡片 ──────────────────────
+   `{% block sidebar %}{% endblock %}` 在 base.html 对每个页面都存在，但
+   只有 library/index.html 把 container_class 换成 library-layout——其他
+   页面 sidebar block 留空、container_class 仍是默认的 "container"，这条
+   grid 规则不会套用到它们身上。 */
+.library-layout { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 1.5rem; align-items: start; }
+@media (max-width: 760px) {
+  .library-layout { grid-template-columns: 1fr; }
+}
+
+/* ── 两列各滚各的（2026-10-27，用户：「左边和右边的panel需要单独的下拉条」）──
+   原来是整页一个滚动条 + 侧栏 `position: sticky; top: 1rem`。侧栏比视口高时
+   （文件夹/标签一多就会）sticky 把它钉在顶上不动，于是**底下那几项永远够不着**
+   ——页面怎么滚都没用，因为侧栏根本不跟着滚了。回收站那一行就是这么被吃掉的。
+
+   现在整页不滚，左右两列各自是一个滚动容器。
+   ★ 只在宽屏生效：手机上是单列，一个页面滚动条才是对的。 */
+@media (min-width: 761px) {
+  body:has(.library-layout) {
+    height: 100vh;
+    overflow: hidden;            /* 滚动条交给两列，body 自己不要 */
+    display: flex;
+    flex-direction: column;
+  }
+  /* ★ `min-height: 0` 省不得：flex item 默认 `min-height: auto`，会被内容
+     撑到比剩余空间还高，于是两列的 `max-height: 100%` 算出来也跟着超，
+     滚动条又悄悄回到 body 上——看起来就是"改了没效果"。 */
+  body:has(.library-layout) > main.library-layout {
+    flex: 1 1 auto;
+    min-height: 0;
+    align-items: stretch;        /* 盖掉 `align-items: start`：占满高度才滚得起来 */
+  }
+  .library-layout > .library-sidebar,
+  .library-layout > .page-main {
+    min-height: 0;
+    max-height: 100%;
+  }
+  .library-layout > .library-sidebar {
+    overflow-y: auto;
+    padding-right: 0.35rem;      /* 文字别贴着滚动条 */
+  }
+  /* 自己能滚之后 sticky 就没用了。但**不能直接删掉 position**：上面那段长
+     注释说的层叠上下文是 sticky 顺带开出来的，换成 relative 才有同样效果，
+     否则侧栏里的 `···` 面板又会被右边的卡片底盖住。 */
+  .library-layout > .library-sidebar { position: relative; top: auto; overflow-x: hidden; }
+
+  /* ── 右边这一列自己不整体滚：工具栏/搜索/排序+计数行钉在顶上不动，只有
+     卡片列表那一块滚（用户：「搜索和各种功能栏都应该固定在顶部，不随着
+     右边的滚动条动，滚动条只管文章卡片」）。`.page-main` 原来是"自己整个
+     滚"，换成 flex 列：上面几段（横幅/工具栏/#list-region 里的排序+计数行）
+     走正常流占自己的高度，真正的滚动容器收进 `.list-region-scroll`
+     （`#list-region` 内部，见 `_list_region.html`）。 */
+  .page-main {
+    display: flex;
+    flex-direction: column;
+  }
+  #list-region {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 auto;
+    min-height: 0;               /* 不设的话会被卡片撑高，滚动条又跑回整页上 */
+  }
+  .list-region-scroll {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    padding-right: 0.35rem;      /* 文字别贴着滚动条，和侧栏那条一致 */
+  }
+
+  /* ★ 侧栏成了滚动容器之后，`overflow-y: auto` **连带把 `overflow-x` 也变成
+     auto**（CSS 规定两轴不能一个 visible 一个 auto）。于是上面第 218 行那条
+     「面板压到右边去」（`min-width: 15rem` = 240px，比这一列的 220px 宽，
+     当初是故意的）就被裁掉半截——现象是 `···` 点开只剩一列图标，外加侧栏
+     底下冒出一条横向滚动条。
+     前提变了，那条做法就得跟着变：面板收进侧栏宽度之内，并且从 `···` 的右
+     边缘往左展开（`···` 本来就在行尾）。这不是推翻当初的判断，是当初那个
+     判断依赖的「侧栏不裁切」这个条件没有了。 */
+  .library-sidebar .dropdown-sidebar-more .dropdown-panel {
+    left: auto;
+    right: 0;
+    min-width: 0;
+    width: 12.5rem;
+  }
+}
+/* grid item 默认 min-width:auto，会被里面最宽的不可收缩内容（比如工具栏
+   一长串按钮）撑开，让这一列实际渲染得比 minmax(0, 1fr) 算出来的轨道还
+   宽，`.library-toolbar-row` 的 flex-wrap 就判断不出该在哪里换行——类似
+   flex item 的经典坑，grid item 上同样要显式清零 min-width 才会真的服从
+   轨道宽度。 */
+.page-main { min-width: 0; }
+
+/* ★ `z-index` 这一条省不得，而且它不是为了侧栏本身：`position: sticky`
+   会**自己开一个层叠上下文**（和 `position: relative` + `z-index: auto` 不一样），
+   所以侧栏里那些 `···` 面板的 `z-index: 20` 只在**侧栏内部**排序；到了根层叠
+   上下文里，侧栏整个人仍然是「定位了、但 z-index: auto」。而右边文献列里的
+   `.dropdown-toolbar` / `.dropdown-more` / `.facet-details` / `.dropdown-card-more`（都是
+   `position: relative`）在 DOM 里排在侧栏**后面**，于是它们连同自己那块卡片
+   底一起盖在面板上——现象就是菜单被右边那块白底切掉半截。
+   面板 `min-width: 15rem`（240px）而这一列只有 220px，**设计上就是要压到右边去的**，
+   所以不能靠改宽度绕开，只能把整个上下文抬起来。
+   10 够了：页面上所有下拉本来就互斥（`TOOLBAR_DROPDOWN_SELECTOR` 里已经包含
+   `.dropdown-sidebar-more`，§57.4⑦），不会出现面板压面板，没必要去跟那几个 20 比大小。 */
+.library-sidebar { display: flex; flex-direction: column; gap: 1.25rem; position: sticky; top: 1rem; z-index: 10; }
+.library-sidebar-section { display: flex; flex-direction: column; gap: 0.15rem; }
+.library-sidebar-title { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--tblr-secondary-color); margin: 0.5rem 0 0.15rem; display: flex; align-items: center; justify-content: space-between; }
+/* 标题行里的 `＋`（目前只有"标签"用）：别的 `.dropdown-sidebar-more` 默认
+   hover 一行才显（§5.2，为了不让按钮一直占着视觉噪音），但这个不挂在某一
+   行上、本身就是标题行唯一的交互点，所以常驻可见。 */
+.library-sidebar-title .dropdown-sidebar-more { visibility: visible; }
+/* 侧栏里标签分组的小标题。比 .library-sidebar-title（"标签"/"文件夹"那一级）
+   小半档、不大写、略微内缩——它是那一级下面的一层，不能看起来平级。 */
+.library-sidebar-subtitle {
+  display: flex; align-items: center; justify-content: space-between; gap: 0.5rem;
+  font-size: 0.72rem; color: var(--tblr-secondary-color); margin: 0.35rem 0 0.1rem 0.5rem;
+  padding: 0.15rem 0.35rem; border-radius: 0.3rem; text-decoration: none;
+}
+/* 它现在多半是个链接（点一个组 = 筛这一组）。hover/active 的手感照
+   `.sidebar-link` 来，只是整体小半档——同一个侧栏里两种"可点的一行"长得
+   不一样会让人以为其中一个点不了。 */
+a.library-sidebar-subtitle:hover { background: var(--tblr-bg-surface-secondary, rgba(0,0,0,0.04)); }
+a.library-sidebar-subtitle.active { background: var(--tblr-primary-lt); color: var(--tblr-primary); font-weight: 600; }
+.library-sidebar-subtitle .count { font-size: 0.7rem; }
+/* 「未分组」那一行：不是组、点不了，所以不给它 padding 之外的任何按钮感。 */
+.library-sidebar-subtitle-plain { padding-left: 0.35rem; }
+.sidebar-link {
+  display: flex; align-items: center; justify-content: space-between; gap: 0.5rem;
+  padding: 0.3rem 0.5rem; border-radius: 0.375rem; color: inherit; text-decoration: none; font-size: 0.92rem;
+}
+.sidebar-link:hover { background: var(--tblr-bg-surface-secondary, rgba(0,0,0,0.04)); }
+.sidebar-link.active { background: var(--tblr-primary-lt); color: var(--tblr-primary); font-weight: 600; }
+.sidebar-link .count { color: var(--tblr-secondary-color); font-size: 0.82rem; flex: 0 0 auto; }
+/* 名字长了**截断**，不是把计数和 `···` 挤走（§39.B3）。`min-width: 0` 单独
+   给不了这个效果——flex 子项的默认 min-width 是 auto，不压到 0 的话
+   `text-overflow` 永远不会触发。 */
+.sidebar-link > span:first-child {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.sidebar-link.is-disabled { color: var(--tblr-secondary-color); cursor: not-allowed; pointer-events: none; opacity: 0.65; }
+.sidebar-tag-dot { display: inline-block; width: 0.6rem; height: 0.6rem; border-radius: 50%; margin-right: 0.4rem; }
+.sidebar-empty { padding: 0.15rem 0.5rem; font-size: 0.85rem; }
+
+/* 库名切换器——是整个侧栏内容的根折叠节点（和 folder-toggle 同一个"默认
+   展开、点了收起子树"的思路，用 <details> 原生折叠不需要 JS）：折起来的
+   时候 .library-switcher-body 里全部东西（全部/文件夹/标签/其他库/回收
+   站）都跟着隐藏，只留库名一行。 */
+.library-switcher-summary { cursor: pointer; list-style: none; font-weight: 600; }
+.library-switcher-summary::-webkit-details-marker { display: none; }
+.library-switcher-summary::after { content: "▾"; font-size: 0.75rem; color: var(--tblr-secondary-color); }
+.library-switcher[open] > .library-switcher-summary::after { content: "▴"; }
+.library-switcher-body { display: flex; flex-direction: column; gap: 1.25rem; margin-top: 0.4rem; }
+
+/* 文件夹树——只有真的带子文件夹的节点才画折叠箭头（folder-toggle），
+   叶子节点用等宽的占位 spacer 对齐，不然缩进会参差不齐。 */
+.sidebar-folder-row { display: flex; align-items: center; gap: 0.1rem; }
+.sidebar-folder-row > .sidebar-link { flex: 1 1 auto; min-width: 0; }
+.sidebar-folder-children { margin-left: 1.1rem; border-left: 1px solid var(--tblr-border-color, rgba(0,0,0,0.08)); padding-left: 0.1rem; }
+.sidebar-folder-node.collapsed > .sidebar-folder-children { display: none; }
+.folder-toggle, .folder-toggle-spacer { flex: 0 0 1.1rem; width: 1.1rem; height: 1.1rem; }
+.folder-toggle {
+  border: none; background: none; cursor: pointer; color: var(--tblr-secondary-color);
+  font-size: 0.7rem; padding: 0; display: flex; align-items: center; justify-content: center;
+  transition: transform 0.1s ease;
+}
+.sidebar-folder-node.collapsed > .sidebar-folder-row > .folder-toggle { transform: rotate(-90deg); }
+
+/* 侧栏文件夹行末尾那个 `···`（照真实 Paperpile：hover 整行才浮出来）。
+   ★ 用 visibility 不用 display——它要**始终占位**，否则鼠标移上去整行的
+   文件夹名会横着跳一下（和卡片右上角那个 `···` 同一个理由）。
+   `[open]` 那一条是必须的：鼠标从行里移进浮层时会离开行的矩形，没有它
+   菜单会闪掉。 */
+/* 标签那一行：和文件夹行同一套三段式——左边的筛选链接吃掉剩余宽度（而且
+   `min-width: 0` 才让它真的能截断），右边的 `···` 固定不被挤走。
+   **不 flex-wrap**：名字长了截断，不是把 `···` 推到下一行。 */
+.sidebar-tag-row { display: flex; align-items: center; gap: 0.1rem; }
+.sidebar-tag-row > .sidebar-link { flex: 1 1 auto; min-width: 0; }
+
+.dropdown-sidebar-more { position: relative; flex: 0 0 auto; visibility: hidden; }
+.sidebar-folder-row:hover .dropdown-sidebar-more,
+.sidebar-tag-row:hover .dropdown-sidebar-more,
+.dropdown-sidebar-more[open] { visibility: visible; }
+.dropdown-sidebar-more > summary { list-style: none; }
+.dropdown-sidebar-more > summary::-webkit-details-marker { display: none; }
+.sidebar-more-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 1.3rem; height: 1.3rem; border-radius: 0.25rem;
+  color: var(--tblr-secondary-color); cursor: pointer; font-size: 0.8rem; line-height: 1;
+}
+.sidebar-more-btn:hover { background: var(--tblr-bg-surface-secondary, rgba(0, 0, 0, 0.08)); }
+/* 面板从 `···` 往右展开、盖在列表上面——和 Paperpile 一样（它那个菜单就是
+   浮在文献列表之上的）。侧栏本身太窄，往左对齐会贴着视口边。 */
+.dropdown-sidebar-more .dropdown-panel { left: 0; right: auto; min-width: 15rem; }
+.sidebar-more-list { display: flex; flex-direction: column; }
+.sidebar-form-label { font-size: 0.78rem; color: var(--tblr-secondary-color); margin-bottom: 0.2rem; }
+.sidebar-form-note { font-size: 0.8rem; line-height: 1.45; margin-bottom: 0.35rem; }
+.sidebar-form-check { display: flex; align-items: center; gap: 0.35rem; font-size: 0.82rem; margin-bottom: 0.4rem; }
+.sidebar-form-actions { display: flex; gap: 0.35rem; justify-content: flex-end; }
+
+/* 占位禁用控件的统一视觉角标——和"没选中文献所以禁用"的禁用态区分开，
+   专门标记"这是 TODO 清单里还没实现的功能"。 */
+.todo-badge {
+  display: inline-flex; align-items: center; gap: 0.25rem; opacity: 0.6; cursor: not-allowed;
+}
+.todo-badge::after { content: "🚧"; font-size: 0.75rem; }
+button.todo-badge, a.todo-badge { pointer-events: none; }
+
+.library-toolbar-row { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 0.75rem; }
+.library-toolbar-row .btn-icon { padding: 0.3rem 0.55rem; }
+.toolbar-search { flex: 1 1 220px; display: flex; gap: 0.35rem; align-items: center; min-width: 180px; }
+.toolbar-search input[type="search"] { flex: 1 1 auto; }
+
+/* #batch-form 本身只装隐藏字段——工具栏里真正可见的按钮/下拉靠 `form=""`
+   属性从页面任意位置关联到它，不是它的 DOM 子元素，所以这个 <form> 永
+   远是空壳、不该占布局空间。 */
+.visually-hidden-form { display: none; }
+
+.toolbar-selection-group .dropdown-panel { min-width: 12rem; }
+
+/* 文件夹▾/标签▾/引用▾/更多▾ 共用的下拉弹层——summary 本身就是一个
+   `.btn.btn-sm`（Tabler 按钮样式），这里只补"点开后浮在上面、不把下面
+   内容推开"的定位，以及三个按钮共用的"选中 0 篇时禁用"视觉态。 */
+.dropdown-toolbar, .dropdown-more { position: relative; }
+.dropdown-toolbar > summary, .dropdown-more > summary { list-style: none; }
+.dropdown-toolbar > summary::-webkit-details-marker, .dropdown-more > summary::-webkit-details-marker { display: none; }
+.dropdown-toolbar > summary::after, .dropdown-more > summary::after { content: " ▾"; }
+.dropdown-panel {
+  position: absolute; z-index: 20; top: 100%; left: 0; margin-top: 0.25rem;
+  min-width: 14rem; max-height: 20rem; overflow-y: auto;
+  box-shadow: 0 0.25rem 0.75rem rgba(0, 0, 0, 0.15);
+}
+.dropdown-list { max-height: 14rem; overflow-y: auto; margin: 0.25rem 0; }
+.dropdown-list-row { display: flex; align-items: center; gap: 0.4rem; padding: 0.15rem 0.2rem; font-size: 0.88rem; }
+.dropdown-list-row:hover { background: var(--tblr-bg-surface-secondary, rgba(0, 0, 0, 0.04)); }
+
+/* 文件夹▾/标签▾ 的"一个框"：搜不到完全同名的那一项时，面板底部才浮出
+   这一行新建入口（Paperpile 的 `Create new folder "xxx"` 同款位置）。 */
+.dropdown-create-row {
+  display: block; width: 100%; text-align: left;
+  border: none; background: none; cursor: pointer; font: inherit;
+  font-size: 0.85rem; color: var(--tblr-primary);
+  padding: 0.3rem 0.2rem; border-radius: 0.25rem;
+  border-top: 1px solid var(--tblr-border-color, rgba(0, 0, 0, 0.08));
+  margin-top: 0.25rem;
+}
+.dropdown-create-row:hover { background: var(--tblr-bg-surface-secondary, rgba(0, 0, 0, 0.04)); }
+.dropdown-empty {
+  display: block; text-align: center; padding: 0.75rem 0;
+  font-size: 0.85rem; color: var(--tblr-secondary-color);
+}
+
+/* 选中 0 篇时的禁用态——和"占位禁用" .todo-badge 视觉上刻意不同（这些
+   是真实功能，只是现在没满足"至少选中 1 篇"的前提条件），所以复用
+   `.sidebar-link.is-disabled` 同一条朴素规则（变灰 + 不可点），不画
+   🚧角标。<details> 没有原生 disabled 属性，这里额外挡一下点击本身。 */
+.is-disabled { opacity: 0.5; cursor: not-allowed; pointer-events: none; }
+
+/* 标签▾ 下拉里每个标签的三态方框（all=实心/some=半实心/none=空心），
+   数据来自 `aggregate_states()`——本来就是为这个三态场景设计的函数。 */
+.tag-state-row { display: block; }
+.tag-state-btn {
+  display: flex; align-items: center; gap: 0.4rem; width: 100%; text-align: left;
+  border: none; background: none; cursor: pointer; font: inherit; padding: 0.2rem 0.2rem; border-radius: 0.25rem;
+}
+.tag-state-btn:hover { background: var(--tblr-bg-surface-secondary, rgba(0, 0, 0, 0.04)); }
+.tag-state-check {
+  display: inline-block; width: 0.85rem; height: 0.85rem; border-radius: 0.2rem; flex: 0 0 auto;
+  border: 1px solid var(--tblr-secondary-color);
+}
+.tag-state-all .tag-state-check { background: var(--tblr-primary); border-color: var(--tblr-primary); }
+.tag-state-some .tag-state-check { background: linear-gradient(135deg, var(--tblr-primary) 50%, transparent 50%); }
+
+/* 排序+计数行：Paperpile 核对下来是紧贴列表上沿的一条右对齐窄行，整行
+   都是无边框的小字灰字（排序方向是个 ↓/↑ 箭头，计数是个按钮），不是两
+   个带框下拉各占一行。 */
+.library-sort-row {
+  display: flex; align-items: center; justify-content: flex-end;
+  gap: 0.75rem; flex-wrap: wrap; margin-bottom: 0.4rem;
+  font-size: 0.85rem; color: var(--tblr-secondary-color);
+  flex: 0 0 auto;   /* #list-region 是 flex 列之后，这一行不该被挤着收缩 */
+}
+.library-sort-row .sort-form { display: flex; gap: 0.15rem; align-items: center; }
+.sort-dir-toggle, .sort-by-select, .library-count-trigger {
+  border: none; background: none; cursor: pointer; font: inherit;
+  color: inherit; padding: 0.15rem 0.3rem; border-radius: 0.3rem;
+}
+.sort-by-select { padding-right: 0.1rem; }
+.library-count-trigger { list-style: none; }
+.library-count-trigger::-webkit-details-marker { display: none; }
+.sort-dir-toggle:hover, .sort-by-select:hover, .library-count-trigger:hover {
+  background: var(--tblr-bg-surface-secondary, rgba(0, 0, 0, 0.04));
+}
+
+/* 分面面板跟工具栏那几个下拉一样浮在上面、不把列表推开，并且靠右对齐
+   （触发它的计数按钮本身就在行尾）。 */
+.facet-details { position: relative; }
+.facet-panel {
+  position: absolute; z-index: 20; top: 100%; right: 0; margin: 0.25rem 0 0;
+  display: flex; flex-wrap: wrap; gap: 0.75rem 1.5rem; padding: 0.75rem 1rem;
+  min-width: 32rem; max-height: 24rem; overflow-y: auto;
+  box-shadow: 0 0.25rem 0.75rem rgba(0, 0, 0, 0.15);
+}
+.facet-group { display: flex; flex-direction: column; gap: 0.2rem; min-width: 10rem; }
+.facet-group-title { font-size: 0.75rem; color: var(--tblr-secondary-color); text-transform: uppercase; letter-spacing: 0.03em; }
+.facet-row { display: flex; justify-content: space-between; gap: 0.5rem; font-size: 0.88rem; }
+.facet-row a { color: inherit; text-decoration: none; }
+.facet-row a:hover { text-decoration: underline; }
+/* 整行可点：鼠标压上去浮出一块浅底，和排序行那几个控件同一个手感（见计划 §2）。
+   注意这里用 0.04——别统一成别处的值，那套透明度梯度是刻意分级的（§0.2）。 */
+.facet-row:hover { background: var(--tblr-bg-surface-secondary, rgba(0, 0, 0, 0.04)); border-radius: 0.25rem; }
+/* 选中态。**不是 .is-disabled 那种灰**：这一行是"现在生效的筛选"，要看得出来，
+   所以用主色 + 加粗，再点一下是取消（链接本身给的就是 facet=）。 */
+.facet-row.is-active { font-weight: 600; }
+.facet-row.is-active a { color: var(--tblr-primary); }
+.facet-active-note {
+  flex: 1 1 100%;
+  font-size: 0.85rem;
+  color: var(--tblr-secondary-color);
+  padding-bottom: 0.4rem;
+  border-bottom: 1px solid var(--tblr-border-color, rgba(0, 0, 0, 0.08));
+}
+.facet-active-note code { font-size: 0.85em; }
+.facet-active-note a { margin-left: 0.5rem; }
+/* 计数行上那一小段"（no_pdf）"：面板关着的时候这是唯一的线索，所以给主色，
+   不能用次要文字灰——整行本来就是灰的，灰在灰里等于没有。 */
+.library-active-facet { color: var(--tblr-primary); }
+
+.work-authors-line { font-size: 0.9em; }
+
+/* 标题行：标签彩色 pill 跟在标题末尾同一行流式换行（Paperpile 核对过的
+   位置），所以标题本身不能是独占一行的块级大标题。 */
+.work-title-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 0.5rem; }
+.work-title-row > h3 { flex: 1 1 auto; min-width: 0; }
+.work-title-line { display: inline; font-size: 1rem; font-weight: 600; line-height: 1.45; }
+.work-title-line .badge { font-size: 0.7rem; vertical-align: middle; font-weight: 500; }
+
+/* 卡片右上角 ⋯ 菜单：默认隐形、鼠标移到卡片上才浮出来。用 visibility 而
+   不是 display，按钮始终占位，hover 时标题不会跳动；`[open]` 那条是必须
+   的——鼠标从卡片移进浮层时会离开卡片矩形，没有它菜单会闪掉。 */
+.dropdown-card-more { position: relative; flex: 0 0 auto; visibility: hidden; }
+.work-card:hover .dropdown-card-more,
+.dropdown-card-more[open] { visibility: visible; }
+.dropdown-card-more > summary { list-style: none; }
+.dropdown-card-more > summary::-webkit-details-marker { display: none; }
+.dropdown-card-more .dropdown-panel { left: auto; right: 0; min-width: 18rem; }
+.card-more-item {
+  display: flex; align-items: center; gap: 0.5rem; width: 100%; text-align: left;
+  border: none; background: none; cursor: pointer; font: inherit; font-size: 0.9rem;
+  color: inherit; text-decoration: none;
+  padding: 0.35rem 0.4rem; border-radius: 0.25rem;
+}
+.card-more-item:hover { background: var(--tblr-bg-surface-secondary, rgba(0, 0, 0, 0.04)); }
+.card-more-danger { color: var(--tblr-danger, #d63939); }
+.card-more-key { margin-left: auto; font-size: 0.75rem; color: var(--tblr-secondary-color); }
+.card-more-sep { border-top: 1px solid var(--tblr-border-color, rgba(0, 0, 0, 0.08)); margin: 0.25rem 0; }
+
+/* AI 贴的标签 pill 前面那个 ✨。刻意只是一个小记号、**不换 pill 的颜色**：
+   颜色那一维已经归用户自定义的标签色了（app/shell/tagcolors.py），拿它表示
+   来源会和用户自己选的颜色打架。 */
+.tag-ai-mark {
+  font-size: 0.85em;
+  margin-right: 0.15em;
+  opacity: 0.85;
+}
+
+/* 标签/文件夹徽标上悬停才滑出的 × ——宽度 0→1em 的过渡，不是 display
+   切换，这样 pill 变宽有个 80ms 的缓冲而不是"啪"地跳一下。 */
+.chip-remove {
+  border: none; background: none; cursor: pointer; font: inherit;
+  font-size: 0.85em; line-height: 1; color: inherit; padding: 0;
+  display: inline-block; width: 0; overflow: hidden; vertical-align: baseline;
+  transition: width 0.08s linear;
+}
+.chip-removable:hover .chip-remove { width: 1em; margin-left: 0.2em; }
+.chip-remove:hover { color: var(--tblr-danger, #d63939); }
+
+/* 图标行：摘要/附件/笔记/AI点评是一排朴素小按钮，文件夹徽标跟在后面。 */
+.work-icon-row { display: flex; gap: 0.25rem; align-items: center; flex-wrap: wrap; margin: 0.35rem 0 0; font-size: 0.85rem; }
+.work-icon-btn {
+  border: none; background: none; cursor: pointer; font: inherit; color: var(--tblr-secondary-color);
+  padding: 0.15rem 0.4rem; border-radius: 0.3rem;
+}
+.work-icon-btn:hover { background: var(--tblr-bg-surface-secondary, rgba(0, 0, 0, 0.05)); }
+.work-icon-count { font-size: 0.65rem; margin-left: 0.1rem; }
+.work-icon-dot {
+  display: inline-block; width: 0.35rem; height: 0.35rem; border-radius: 50%;
+  background: var(--tblr-primary); vertical-align: top; margin-left: 0.1rem;
+}
+.work-icon-btn.active { background: var(--tblr-bg-surface-secondary, rgba(0, 0, 0, 0.08)); color: inherit; }
+/* 图标行最右边的 PDF 入口（Paperpile 同位置）：margin-left:auto 把它顶到
+   行尾，和左边那排图标隔开。 */
+.work-pdf-slot { margin-left: auto; display: inline-flex; align-items: center; gap: 0.35rem; }
+.work-pdf-btn { font-size: 0.75rem; padding: 0.1rem 0.5rem; }
+/* 取件卡住时就地显示的一行字 + 按钮（Paperpile 的 `Not signed in to proxy`
+   同款位置）。字是安静的灰，按钮才有颜色——卡住本身不是错误，是在等你。 */
+.work-ft-slot { display: inline-flex; align-items: center; gap: 0.35rem; }
+.work-ft-state { font-size: 0.78rem; color: var(--tblr-secondary-color); }
+/* 失败不是"错误"，是"这次没取到"——用危险色但不加边框/底色，保持一行安静的小字 */
+.work-ft-failed { color: var(--tblr-danger, #d63939); }
+.work-ft-resolve { font-size: 0.75rem; padding: 0.1rem 0.5rem; color: var(--tblr-primary); border-color: var(--tblr-primary); }
+.dropdown-add-pdf { visibility: visible; }
+.dropdown-add-pdf > summary::after { content: " ▾"; }
+.work-folder-chips { display: inline-flex; align-items: center; gap: 0.25rem; margin-left: 0.25rem; }
+.work-folder-chips .badge { font-size: 0.7rem; font-weight: 500; }
+
+/* 展开区：摘要/附件/笔记/AI点评/编辑共用这一块，一次只显示一个。 */
+.work-panels > .work-panel { margin-top: 0.4rem; padding: 0.5rem 0.75rem; border-radius: 0.4rem; background: var(--tblr-bg-surface-secondary, rgba(0, 0, 0, 0.03)); }
+/* Website · PubMed · Cited by 这一组：平时不占位，选中卡片才出现
+   （Paperpile 的 toolbar_links 平时就是个空 div）。用 display 而不是
+   visibility——这一组在图标行里是流式排布的，隐藏时不该留下空白。 */
+.work-link-row {
+  font-size: 0.85rem;
+  display: none;
+  align-items: center;
+  gap: 0.25rem;
+}
+.work-card.is-selected .work-link-row { display: inline-flex; }
+.work-link-row a { color: var(--tblr-primary); text-decoration: none; }
+.work-link-row a:hover { text-decoration: underline; }
+.work-item-type-badge { font-size: 0.75rem; text-transform: uppercase; }
+
+/* 卡片标题前的收藏星。默认是空心的浅灰 ☆，收藏之后换成实心 ★ 并上暖色——
+   不靠颜色单独表意（空心/实心本身就区分开了），色弱也能分辨。
+   `.is-on` 不用 `.active`：`.active` 在这一页已经是"展开中的那个图标按钮"
+   的意思（见 .work-icon-btn.active），同一个类名两种语义迟早打架。 */
+.work-star {
+  border: none;
+  background: none;
+  cursor: pointer;
+  font-size: 1rem;
+  line-height: 1;
+  padding: 0 0.15rem 0 0;
+  color: var(--tblr-secondary-color);
+  vertical-align: baseline;
+}
+.work-star:hover { color: var(--tblr-yellow, #f59f00); }
+.work-star.is-on { color: var(--tblr-yellow, #f59f00); }
+
+/* 分面面板里「不完整 = 缺作者、年份…」那一行说明。
+   比 .facet-row 更小更淡：它不是一个可点的筛选项，只是解释上面那一行到底
+   在筛什么。不用 .muted 是因为那个类在卡片里到处都是、字号不对。 */
+.facet-row-note {
+  font-size: 0.75rem;
+  line-height: 1.35;
+  color: var(--tblr-secondary-color);
+  padding-top: 0.15rem;
+}
+
+/* 设置页「标签库」里每一行标签的颜色小圆点。
+   和文献库页侧栏的 .sidebar-tag-dot 刻意同款（同一个视觉语言："这个颜色
+   就是这个标签"），但那边在侧栏链接里、这边在列表行里，所以单独一个类名。
+   改色的下拉**不在行上了**（§39.H1 之后它收进「改色」那一块面板，用的是普通
+   的 .form-select-sm）——原来那个常驻在行上、hover 才浮出来的 .settings-tag-color
+   跟着删了。 */
+.settings-tag-dot {
+  display: inline-block;
+  width: 0.6rem;
+  height: 0.6rem;
+  border-radius: 50%;
+  padding: 0;
+}
+/* 单篇视图里的「取件历史」。只在 /l/<库>/w/<id> 这条固定链接下渲染。
+   样式刻意比卡片安静一档：它是"发生过什么"的记录，不是当前状态。 */
+.work-history { margin-top: 0.75rem; padding: 0.6rem 0.9rem; }
+.work-history-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 0.5rem;
+  font-size: 0.85rem; color: var(--tblr-secondary-color);
+  padding-bottom: 0.35rem; border-bottom: 1px solid var(--tblr-border-color, rgba(0, 0, 0, 0.08));
+}
+.work-history-list { list-style: none; margin: 0.35rem 0 0; padding: 0; }
+.work-history-row {
+  display: flex; align-items: baseline; gap: 0.6rem;
+  padding: 0.2rem 0; font-size: 0.88rem;
+}
+/* 时间等宽，多行才对得齐（和附件行的 .attachment-size 同一个理由） */
+.work-history-when { flex: 0 0 auto; font-variant-numeric: tabular-nums; color: var(--tblr-secondary-color); }
+.work-history-what { flex: 1 1 auto; min-width: 0; }
+.work-history-job { flex: 0 0 auto; font-size: 0.78rem; }
+
+/* 高级搜索面板。照 Paperpile 实测的形状：一张操作符速查表，不是表单。
+   每行「说明在左、触发字符在右」，和卡片 ⋯ 菜单的 .card-more-key 同一个
+   三段式排布（那边右边放快捷键，这边放触发字符）。 */
+.search-advanced-panel { min-width: 18rem; }
+.search-hint-row {
+  display: flex; align-items: center; gap: 0.5rem;
+  padding: 0.25rem 0.2rem; font-size: 0.88rem;
+}
+.search-hint-row .muted { font-size: 0.82rem; }
+.search-hint-key {
+  margin-left: auto; font-size: 0.8rem;
+  padding: 0 0.35rem; border-radius: 0.25rem;
+  background: var(--tblr-bg-surface-secondary, rgba(0, 0, 0, 0.06));
+  color: var(--tblr-secondary-color);
+}
+.search-field-title {
+  font-size: 0.75rem; color: var(--tblr-secondary-color);
+  text-transform: uppercase; letter-spacing: 0.03em;
+  margin: 0.35rem 0 0.2rem;
+}
+.search-field-chips { display: flex; flex-wrap: wrap; gap: 0.3rem; }
+/* 胶囊：点一下往搜索框里插一段。做成按钮而不是纯文字，是因为它真的可点。 */
+.search-field-chip {
+  border: 1px solid var(--tblr-border-color, rgba(0, 0, 0, 0.12));
+  background: none; cursor: pointer; font: inherit; font-size: 0.8rem;
+  padding: 0.1rem 0.4rem; border-radius: 0.8rem; color: inherit;
+}
+.search-field-chip:hover { background: var(--tblr-bg-surface-secondary, rgba(0, 0, 0, 0.04)); }
+/* 「pdf: 不是能搜的字段」这类提示，安静地挂在排序行左边 */
+.search-ignored { font-size: 0.8rem; margin-right: auto; }
+
+/* ── 分享面板（工具栏 Share▾）──────────────────────────────────────────
+   面板本体复用 .dropdown-panel 的定位/阴影，这里只管里面的排布。
+   悬停底色沿用全页那套刻意分级的透明度梯度（下拉行 .04），别统一成别的值。 */
+.share-dropdown .dropdown-panel {
+  min-width: 20rem;
+}
+.share-section-title {
+  font-size: 0.75rem;
+  color: var(--tblr-secondary-color);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  margin-bottom: 0.25rem;
+}
+.share-hint {
+  font-size: 0.8rem;
+  margin: 0 0 0.4rem;
+}
+.share-toggle {
+  font-size: 0.88rem;
+  padding: 0.15rem 0.2rem;
+  border-radius: 0.25rem;
+  cursor: pointer;
+}
+.share-toggle:hover {
+  background: var(--tblr-bg-surface-secondary, rgba(0, 0, 0, 0.04));
+}
+#share-error {
+  color: var(--tblr-danger, #d63939);
+}
+/* 生成出来的那条链接：等宽 + 全选，方便一眼看清和复制。 */
+#share-result-url {
+  font-family: var(--tblr-font-monospace, monospace);
+  font-size: 0.8rem;
+}
+.share-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 10rem;
+  overflow-y: auto;
+}
+.share-list-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: 0.82rem;
+  padding: 0.15rem 0.2rem;
+  border-radius: 0.25rem;
+}
+.share-list-row:hover {
+  background: var(--tblr-bg-surface-secondary, rgba(0, 0, 0, 0.04));
+}
+.share-list-meta {
+  color: var(--tblr-secondary-color);
+}
+.share-revoke {
+  flex: 0 0 auto;
+  border: none;
+  background: none;
+  cursor: pointer;
+  font: inherit;
+  font-size: 0.8rem;
+  color: var(--tblr-danger, #d63939);
+  padding: 0 0.2rem;
+  border-radius: 0.25rem;
+}
+.share-revoke:hover {
+  background: rgba(214, 57, 57, 0.08);
+}
+
+/* ── 公开分享页（/s/<token>）────────────────────────────────────────────
+   收件人不是这个站的用户：没有导航、没有任何需要登录的控件。
+   这里只有一条窄头 + 一列死卡片。 */
+.shared-header {
+  border-bottom: 1px solid var(--tblr-border-color, rgba(0, 0, 0, 0.08));
+  padding: 0.6rem 0;
+  margin-bottom: 1rem;
+}
+.shared-header-inner {
+  display: flex;
+  align-items: baseline;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+.shared-brand {
+  font-weight: 600;
+}
+.shared-header-note {
+  font-size: 0.88rem;
+}
+.shared-card {
+  padding: 0.75rem 1rem;
+}
+.shared-abstract > summary {
+  cursor: pointer;
+  font-size: 0.85rem;
+}
+.shared-abstract > p {
+  margin-top: 0.35rem;
+  font-size: 0.9rem;
+}
+/* 公开页没有"选中"这个概念，所以链接组一直显示——覆盖掉库页那条
+   .work-link-row{display:none}（那边是"选中才出现"）。 */
+.shared-links {
+  display: inline-flex;
+}
+.shared-attachments {
+  list-style: none;
+  margin: 0.35rem 0 0;
+  padding: 0;
+  font-size: 0.85rem;
+}
+.shared-attachment-size {
+  font-size: 0.8rem;
+  font-variant-numeric: tabular-nums;
+  margin-left: 0.4rem;
+}
+.shared-note {
+  margin-top: 0.4rem;
+  padding: 0.5rem 0.75rem;
+  border-radius: 0.4rem;
+  background: var(--tblr-bg-surface-secondary, rgba(0, 0, 0, 0.03));
+  font-size: 0.9rem;
+}
+.shared-note-title {
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  margin-bottom: 0.2rem;
+}
+.shared-footer {
+  font-size: 0.8rem;
+  margin-top: 1.25rem;
+}
+
+/* 公开分享页上的导出行：一行小字 + 几个链接，不是按钮组——它是"顺手带走"
+   的入口，不该比内容本身更显眼。 */
+.shared-export {
+  display: flex;
+  align-items: baseline;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+  font-size: 0.85rem;
+  margin-top: 1rem;
+}
+.shared-export a {
+  color: var(--tblr-primary);
+  text-decoration: none;
+}
+.shared-export a:hover {
+  text-decoration: underline;
+}
+
+/* 设置页 SMTP 表单：每个字段是"小灰标题 + 输入框"竖着一组，横向排布靠外层
+   的 d-flex。单独给一个类是因为 <label> 默认是 inline，撑不起这个结构。 */
+.mail-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  font-size: 0.85rem;
+}
+
+/* AI 点评的小节（卡片 🤖 面板里）。一节 = 设置页里的一个点评模板。 */
+.ai-section {
+  margin-bottom: 0.5rem;
+  padding-bottom: 0.5rem;
+  border-bottom: 1px solid var(--tblr-border-color, rgba(0, 0, 0, 0.08));
+}
+.ai-section:last-of-type { border-bottom: none; }
+.ai-section-head {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 0.9rem;
+  margin-bottom: 0.2rem;
+}
+.ai-section-tag { font-size: 0.75rem; }
+.ai-section-body { font-size: 0.9rem; }
+/* 操作行平时很安静：这一块是读的，不是一排按钮。 */
+.ai-section-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  margin-top: 0.25rem;
+}
+.ai-section-note { font-size: 0.8rem; }
+.ai-overwrite-pick { font-size: 0.85rem; margin-right: 0.5rem; }
+.ai-template-link { font-size: 0.85rem; margin-left: 0.5rem; }
+.work-panel-ai .ai-assess-form {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+/* 设置页卡片标题栏里那个 `?`。
+
+   说明文字不再占着卡片正文（用户 2026-10-20："你现在搞的这一套其实看起来很
+   累"）——点一下才出来，再点任何地方收起。原生 <details> + 绝对定位面板，和
+   文献库页工具栏那几个下拉同一套底子，没引入新的交互机器。 */
+.help-pop { position: relative; display: inline-flex; }
+.help-pop > summary {
+  list-style: none;
+  cursor: pointer;
+  width: 1.35rem;
+  height: 1.35rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--tblr-border-color, rgba(0, 0, 0, 0.12));
+  border-radius: 50%;
+  font-size: 0.8rem;
+  line-height: 1;
+  font-weight: 400;
+  color: var(--tblr-secondary-color);
+}
+.help-pop > summary::-webkit-details-marker { display: none; }
+.help-pop > summary:hover {
+  background: var(--tblr-bg-surface-secondary, rgba(0, 0, 0, 0.05));
+}
+.help-pop-panel {
+  position: absolute;
+  z-index: 30;
+  top: 100%;
+  right: 0;
+  margin-top: 0.25rem;
+  width: min(28rem, 80vw);
+  max-height: 24rem;
+  overflow-y: auto;
+  box-shadow: 0 0.25rem 0.75rem rgba(0, 0, 0, 0.15);
+  font-size: 0.85rem;
+  font-weight: 400;
+  text-align: left;
+  white-space: normal;
+}
+.help-pop-panel p:last-child { margin-bottom: 0; }
+
+/* 行上那个倒三角：点一下看 AI 写的那段要求，默认收着。
+
+   用的是原生 <details>/<summary> 自带的三角（它本来就会跟着展开翻转），所以这里
+   只摆版，不自己画箭头。summary 默认是 list-item，要显式关掉 flex 之类的覆盖。 */
+/* 左半边吃掉剩下的宽度、**并且允许被压缩**（`min-width:0`，不然 flex 子项
+   的最小内容宽度会把它撑开、把按钮挤到下一行）。右边那组按钮不收缩。
+   = §3.6 附件行那套三段式对齐的同一个办法。 */
+.settings-row-head > .settings-row-main { flex: 1 1 auto; min-width: 0; }
+.settings-row-actions { flex: 0 0 auto; }
+/* ── 设置页列表行的公共件（§39.K）─────────────────────────────────────
+   下面这组 `.settings-*` 被**每一张列表式的设置卡片**共用（AI 点评模板 /
+   浏览器扩展令牌 / …）。要给新卡片加标记就套这几个类，**不要再抄一份**。
+
+   标记行：照文章卡图标行那一套（§3.4）——只有图标，**有圆点就表示有内容**，
+   说明全走 `title`。那边的 `.work-icon-dot` / `.work-icon-count` 是文献卡片语义
+   的类名，这里不复用、各写一份四行 CSS，**但两处的视觉要一致**：改了一边记得
+   看另一边。 */
+.settings-marks {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.2rem;
+  /* 和右边那排按钮之间留出比按钮间距更宽的一道缝——不然这几个图标看着像是
+     按钮组的一部分。 */
+  margin-right: 0.4rem;
+  flex: 0 0 auto;
+  font-size: 0.85rem;
+  color: var(--tblr-secondary-color);
+}
+/* 图标按钮：和文章卡的 `.work-icon-btn` 同一套手感（无边框、灰、hover 浅底、
+   展开中 `.active` 更深一档并恢复正常文字色——一眼能看出现在开着的是哪个）。
+   那边的类名是文献卡片语义的，这里不复用；**两处视觉要一致**，改了一边看另一边。 */
+.settings-mark-icon {
+  border: none;
+  background: none;
+  cursor: pointer;
+  font: inherit;
+  color: var(--tblr-secondary-color);
+  padding: 0.1rem 0.25rem;
+  border-radius: 0.3rem;
+  white-space: nowrap;
+  /* 等宽：emoji 的字形宽度各家字体不一样，不固定的话两个图标的间距会一行一个
+     样。圆点和 `!` 本身也是永远占位的（见模板里那段注释）。 */
+  min-width: 2.6rem;
+  text-align: left;
+}
+.settings-mark-icon:hover { background: rgba(0, 0, 0, 0.05); }
+.settings-mark-icon.active { background: rgba(0, 0, 0, 0.08); color: inherit; }
+/* 小圆点 = 这一块有内容（= 文章卡 `.work-icon-dot`）。"这段要求是谁写的"由
+   图标本身表达（`✨` AI / `✍` 手写），不靠圆点的实心空心——一个点要同时说
+   "有没有"和"谁写的"，两件事会互相盖掉。 */
+.settings-mark-dot {
+  display: inline-block;
+  width: 0.35rem;
+  height: 0.35rem;
+  border-radius: 50%;
+  margin-left: 0.15rem;
+  vertical-align: top;
+  background: var(--tblr-primary);
+}
+.settings-mark-warn {
+  font-size: 0.7rem;
+  margin-left: 0.1rem;
+  color: var(--tblr-warning, #f76707);
+}
+/* 这一行现在算不算数：绿点 = 能用（启用中 / 令牌可用），红点 = 不能用
+   （已停用 / 已吊销）。比那两个内容圆点大一点——它比"这一块有没有内容"要紧。
+   用户 2026-10-21："启用中用个绿色的圆表示就好。不启用就是红色。" */
+.settings-state-dot {
+  display: inline-block;
+  width: 0.55rem;
+  height: 0.55rem;
+  border-radius: 50%;
+  cursor: help;
+  flex: 0 0 auto;
+}
+.settings-state-dot.is-on { background: var(--tblr-success, #2fb344); }
+.settings-state-dot.is-off { background: var(--tblr-danger, #d63939); }
+/* 名字那一行**只有名字**（标记搬到按钮组前面了，内容都在图标展开的面板
+   里），所以它永远只有一行高，按钮不可能被挤下去（§39.B1/B3）。 */
+.settings-row-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.settings-row-main > summary { cursor: pointer; }
+.settings-row-title { display: block; }
+/* 面板区：**一行里只有这一块地方**，这一行的几个图标共用它（= 文章卡的
+   `.work-panels`，连底色都比图标 hover 还浅一档，是一块安静的底）。
+   `pre-wrap`：里面常常是分行的文字（AI 写的要求、令牌的几项属性），挤成
+   一段就看不出结构了。 */
+.settings-panels > .settings-panel {
+  margin-top: 0.4rem;
+  padding: 0.5rem 0.65rem;
+  border-radius: 0.4rem;
+  background: var(--tblr-bg-surface-secondary, rgba(0, 0, 0, 0.03));
+  font-size: 0.85rem;
+  white-space: pre-wrap;
+  max-width: 46rem;
+}
+
+/* 设置页：分组的「编辑」面板里那一列标签复选框。
+
+   一列（不是流式换行的横排）：每行要带颜色点、名字、「已停用」、以及"现在在
+   哪个组"几段，横排会在任意宽度下断得乱七八糟。限高 + 滚动是因为标签多了之后
+   这块面板会把整页撑得很长，而它只是一个行内面板。 */
+.settings-member-picks {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  max-height: 16rem;
+  overflow-y: auto;
+  margin: 0.15rem 0 0.35rem;
+  padding: 0.25rem 0.1rem;
+  border: 1px solid var(--tblr-border-color, rgba(0, 0, 0, 0.08));
+  border-radius: 0.3rem;
+}
+
+.settings-member-pick {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.15rem 0.25rem;
+  border-radius: 0.25rem;
+  font-size: 0.88rem;
+  cursor: pointer;
+}
+
+.settings-member-pick:hover {
+  background: var(--tblr-bg-surface-secondary, rgba(0, 0, 0, 0.04));
+}
+
+/* 行内的编辑面板：**向下展开的内嵌块**，不是弹窗——用户 2026-10-20："如果
+   不弹窗，就像文献库的文章 tab 一样，出一个向下扩展内嵌的框也可以。"
+   「＋ 加一个…」展开的那一块用的是同一个类（新建和编辑同形，§39.E1）。 */
+.settings-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  margin-top: 0.6rem;
+  padding-top: 0.6rem;
+  border-top: 1px solid var(--tblr-border-color, rgba(0, 0, 0, 0.08));
+  max-width: 46rem;
+}
+.settings-edit-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+}
+/* 编辑面板里每个输入框上面那个小标签。几个长得一样的 textarea 挨着放时，
+   没标签分不清哪个是哪个。 */
+.settings-field-label {
+  display: block;
+  font-size: 0.78rem;
+  margin: 0.2rem 0 0;
+}
+/* 编辑面板里那个反馈位：一次慢动作（比如 AI 编译要求）唯一的说话的地方，
+   成功/失败/"先写描述"都写在这儿。`__cancelSettingsEdit` 收起时会清空它。 */
+.settings-edit-note { font-size: 0.8rem; }
+/* `?` 面板里那几句示例描述——是读的，不是控件，所以不用列表符号。 */
+.ai-template-examples {
+  list-style: none;
+  padding-left: 0.2rem;
+  margin-bottom: 0.75rem;
+  font-size: 0.85rem;
+}
+.ai-template-examples li { margin-bottom: 0.15rem; }
+.ai-template-examples li::before { content: "“"; }
+.ai-template-examples li::after { content: "”"; }
+
+/* ── 设置页：左菜单 + tab ────────────────────────────────────────────────
+   用户 2026-10-21："你要不把 setting 的卡片做成 tab 形式，setting 菜单在
+   左边，点击就进入对应的 tab。"
+
+   ★ 显隐的开关是 `[data-tabs-on]`，而这个属性**是 JS 加的**。所以没有 JS 的
+   时候下面两条规则一条都不生效，所有卡片照旧全露着、`#mail` 照旧滚过去——和
+   改成 tab 之前的页面一模一样，不是降级版。
+   （和文献库页 `.work-link-row` 那个"选中才出现"刻意相反：那边隐藏的是行内
+   流式排布的一小段，要用 display 免得留白；这里隐藏的是整块卡片，用 display
+   才能真的不占地方。） */
+.settings-layout {
+  display: grid;
+  grid-template-columns: 180px minmax(0, 1fr);
+  gap: 1.5rem;
+  align-items: start;
+}
+@media (max-width: 760px) {
+  /* 窄屏菜单落到上面去，变成一串可点的分区名——不值得为它做抽屉。 */
+  .settings-layout { grid-template-columns: 1fr; }
+}
+/* grid item 默认 min-width:auto，会被里面最宽的不可收缩内容撑开（和
+   `.page-main` 那条同一个坑，见上面那段注释）。 */
+.settings-panes { min-width: 0; }
+
+.settings-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  position: sticky;
+  top: 1rem;
+}
+.settings-menu-group { display: flex; flex-direction: column; gap: 0.1rem; }
+.settings-menu-group-title {
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--tblr-secondary-color);
+  margin-bottom: 0.1rem;
+}
+.settings-menu-item {
+  display: block;
+  padding: 0.3rem 0.5rem;
+  border-radius: 0.375rem;
+  color: inherit;
+  text-decoration: none;
+  font-size: 0.92rem;
+}
+.settings-menu-item:hover { background: var(--tblr-bg-surface-secondary, rgba(0, 0, 0, 0.04)); }
+/* 现在在看哪一块。比 hover 深一档并且加粗——和文献库页侧栏 `.sidebar-link.active`
+   同一个手感。 */
+.settings-menu-item.active {
+  background: var(--tblr-bg-surface-secondary, rgba(0, 0, 0, 0.08));
+  font-weight: 600;
+}
+/* 这两条就是 tab 本身。只在 JS 把 `data-tabs-on` 挂上之后才生效。 */
+.settings-layout[data-tabs-on] .settings-panes > [data-tab] { display: none; }
+.settings-layout[data-tabs-on] .settings-panes > [data-tab].is-active { display: block; }
+
+/* 「这一条是默认的」= 一颗 ★（§39.G1）。
+
+   和绿点/红点并排，但说的是**另一件事**：绿点说"这条能不能用"（enabled），
+   ★ 说"不特别指定时用哪条"（is_default）。混成一个标记以后必然解释不清——
+   停用掉默认那条之后，"默认"这个属性还在库里，而它已经不能用了。
+
+   和那两个一样：**永远渲染、靠 visibility 显隐**，否则这一格的宽度会一行一个
+   样，几行并排看是歪的。 */
+.settings-mark-flag {
+  display: inline-block;
+  min-width: 1rem;
+  text-align: center;
+  cursor: help;
+  flex: 0 0 auto;
+  color: var(--tblr-warning, #f76707);
+}
+
+/* 设置页「机构代理」那张卡片里的机构清单（按需搜出来的片段）。
+   悬停底色 0.04 和文献库页那些下拉行一致——那套透明度梯度是刻意分级的
+   （§0.1），别统一成别处的值。 */
+.proxy-picks-slot {
+  max-height: 11rem;
+  overflow-y: auto;
+  margin: 0.25rem 0;
+}
+.proxy-picks {
+  margin: 0;
+}
+.proxy-pick {
+  display: block;
+  width: 100%;
+  text-align: left;
+  border: none;
+  background: none;
+  cursor: pointer;
+  font: inherit;
+  font-size: 0.88rem;
+  padding: 0.15rem 0.25rem;
+  border-radius: 0.25rem;
+}
+.proxy-pick:hover {
+  background: var(--tblr-bg-surface-secondary, rgba(0, 0, 0, 0.04));
+}
+
+/* ★ `.ai-progress` 在这里活到 2026-10-30：那条「后台正在 AI 点评」的进度条
+   搬到了导航栏，样式跟着改名叫 `.activity-banner`（在本文件末尾）。留着一条
+   没有任何元素会命中的规则，下一个人会照着它以为那个元素还在。 */
+
+/* ── 导入弹层（工具栏 ＋Add） ─────────────────────────────────────────────
+   2026-10-27 从一张单独的页面搬进这个面板。
+
+   ★ 比别的下拉面板宽、也高：里头是**一个表单加一份结果报告**（计数、逐条
+   结果、附件没挂上的原因、包里没人引用的文件），按 `.dropdown-panel` 的
+   14rem / 20rem 摆的话每一行都要折两次，附件那串原因根本读不了。
+   `max-height` 用 vh 而不是 rem：结果长度取决于导了多少条，而屏幕高度是
+   唯一真正的上限。`.dropdown-panel` 本身已经有 `overflow-y: auto`。 */
+/* ★ min-width 必须自己收窄：CSS 里 min-width 永远压过 max-width，所以原来
+   那个写死的 26rem 在 390px 的手机上把面板右半边顶出了屏幕，而 max-width
+   那条形同虚设。2026-10-27 截的 390px 图才看见。 */
+.import-panel {
+  min-width: min(26rem, calc(100vw - 2rem));
+  max-width: min(34rem, calc(100vw - 2rem));
+  max-height: 72vh;
+}
+
+/* 上传进度条。★ 只有上传那一段有真进度（服务端那段同步跑在一个请求里，
+   轮询不到中间值），所以这里只有一个确定宽度的条，没有"假装在动"的动画——
+   条停住的时候用户看到的那句话是「正在解析并入库…」，那是实话。 */
+.import-progress-track {
+  height: 0.4rem; border-radius: 0.2rem; overflow: hidden;
+  background: var(--border, #dfe3e8); margin: 0.25rem 0 0.35rem;
+}
+.import-progress-fill {
+  height: 100%; width: 0; border-radius: 0.2rem;
+  background: var(--accent, #206bc4); transition: width 0.15s linear;
+}
+
+.import-paste > summary { cursor: pointer; font-size: 0.88rem; }
+.import-batch { margin-top: 0.6rem; }
+.import-batch + .import-batch { border-top: 1px solid var(--border, #dfe3e8); padding-top: 0.6rem; }
+/* 来源名可能很长（`zotero-export.zip › My Collection/refs.bib`）。不截断：
+   截断之后用户分不清是哪个文件出的问题，而这正是分段列的全部意义。 */
+.import-batch-label { font-weight: 600; font-size: 0.9rem; overflow-wrap: anywhere; }
+.import-counts { font-size: 0.86rem; line-height: 1.55; }
+.import-trouble > summary, .import-outcomes > summary { cursor: pointer; font-size: 0.86rem; }
+.import-reasons {
+  margin: 0.25rem 0 0; padding-left: 1.1rem;
+  font-size: 0.82rem; line-height: 1.5; overflow-wrap: anywhere;
+}
+/* ★ Tabler 的 .alert 是 display:flex;flex-direction:row（给「图标 ｜ 正文」
+   两栏用的）。这段说明往里放了 label/正文/清单几个平级子元素，于是排成了
+   几窄栏——26rem 的弹层里正文被压到一行八个字。2026-10-27 截图才看见：
+   pytest 和 node 夹具都只看 DOM，看不出这个。 */
+.import-note { display: block; margin-top: 0.6rem; font-size: 0.82rem; }
+.import-note p { font-size: 0.82rem; }
+
+/* 「按现在这条模板重整已有附件」那一组。和上面「＋ 加一个命名模板」中间要有
+   一道线：它们是两件事（加一条模板 vs 把已有的全改一遍），而且确认框得看得
+   出来是属于下面那个按钮的。2026-10-27 截图才看出来三行挤成一堆。 */
+.naming-rename-form {
+  margin-top: 0.75rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--border, #dfe3e8);
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+/* 导航栏右端那条「后台正在跑：…」。空的时候带 hidden，所以不占位。
+   `margin-left: auto` 把它推到右边，不给导航链接那一排加任何约束。 */
+.activity-banner {
+  margin-left: auto;
+  font-size: 0.8125rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 40%;
+}
+
+/* ── 待处理栈（工具栏那个图标 + 两级 popup，③.3）───────────────────────────
+   「有什么事在等我」。整块内容由 JS 从 `window.__attention` 渲染（数据来自
+   `/activity` 那一次轮询），所以服务端只吐一个空壳；一件都没有的时候整个
+   <details> 带 `hidden`，样式上不用再做"空态"。 */
+.attention-dropdown > summary { color: var(--tblr-warning, #f59f00); }
+.attention-badge {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 1.2rem; height: 1.2rem; padding: 0 0.3rem; margin-left: 0.2rem;
+  border-radius: 0.6rem; background: var(--tblr-warning, #f59f00); color: #fff;
+  font-size: 0.72rem; font-weight: 600; line-height: 1;
+}
+/* 比别的弹层宽一点：里面要放两篇文献的标题对照。 */
+.attention-dropdown .dropdown-panel { min-width: 24rem; max-width: 32rem; }
+.attention-panel { max-height: 60vh; overflow-y: auto; }
+/* 第二级：一个类别一个 <details>，默认收起（用户先看"有哪几类"）。 */
+.attention-category > summary { cursor: pointer; font-size: 0.85rem; padding: 0.25rem 0; }
+.attention-category + .attention-category { border-top: 1px solid var(--tblr-border-color); }
+.attention-list { list-style: none; margin: 0; padding: 0 0 0 0.5rem; }
+.attention-item {
+  display: flex; flex-direction: column; gap: 0.3rem;
+  padding: 0.4rem 0; font-size: 0.82rem;
+}
+.attention-item + .attention-item { border-top: 1px dashed var(--tblr-border-color); }
+.attention-pair { display: flex; flex-direction: column; gap: 0.15rem; line-height: 1.35; }
+.attention-actions { display: flex; gap: 0.35rem; flex-wrap: wrap; }
+.attention-byline { font-size: 0.76rem; padding-left: 1rem; }

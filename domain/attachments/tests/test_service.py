@@ -6,7 +6,9 @@ from domain.attachments.service import (
     create_attachment,
     delete_attachment,
     get_attachment,
+    list_attachments_for_library,
     list_attachments_for_work,
+    rename_attachment,
     set_main_attachment,
 )
 
@@ -158,3 +160,98 @@ def test_delete_attachment_removes_it_from_listing(db):
     a = _make_attachment(db)
     delete_attachment(db, a.id)
     assert list_attachments_for_work(db, WORK_A) == []
+
+
+# ── original_filename / rename_attachment / list_attachments_for_library ──
+#
+# 这一组回答的是「附件命名模板改了之后，已有附件怎么跟着改」（用户
+# 2026-10-27）。改名只动文字，字节按 digest 存、不参与寻址。
+
+
+def test_original_filename_defaults_to_the_name_it_was_created_with(db):
+    attachment = _make_attachment(db, filename="paper.pdf")
+    assert attachment.original_filename == "paper.pdf"
+
+
+def test_original_filename_can_differ_from_filename_from_the_very_first_write(db):
+    """上传时就按模板改过名的那条路：进来叫 `scan001.pdf`，存成
+    `Smith_2020_标题.pdf`，而原名必须留着——不然第一次上传之后就再也重整不回去。"""
+    attachment = _make_attachment(
+        db, filename="Smith_2020_标题.pdf", original_filename="scan001.pdf"
+    )
+    assert attachment.filename == "Smith_2020_标题.pdf"
+    assert attachment.original_filename == "scan001.pdf"
+
+
+def test_renaming_changes_the_display_name_and_leaves_the_original_alone(db):
+    attachment = _make_attachment(db, filename="scan001.pdf")
+    renamed = rename_attachment(db, attachment.id, filename="Wu_2024_好标题.pdf")
+    assert renamed.filename == "Wu_2024_好标题.pdf"
+    assert renamed.original_filename == "scan001.pdf"
+    assert get_attachment(db, attachment.id).filename == "Wu_2024_好标题.pdf"
+
+
+def test_renaming_twice_still_remembers_the_name_it_arrived_with(db):
+    """★ 重整是可以反复做的（用户换一条模板就再点一次）。每一次都必须从**原名**
+    重算，所以原名在第二次之后也不能变成「上一次渲染的结果」。"""
+    attachment = _make_attachment(db, filename="scan001.pdf")
+    rename_attachment(db, attachment.id, filename="第一套模板.pdf")
+    second = rename_attachment(db, attachment.id, filename="第二套模板.pdf")
+    assert second.filename == "第二套模板.pdf"
+    assert second.original_filename == "scan001.pdf"
+
+
+def test_renaming_does_not_touch_the_bytes_pointer(db):
+    attachment = _make_attachment(db, filename="scan001.pdf")
+    renamed = rename_attachment(db, attachment.id, filename="别的名字.pdf")
+    assert renamed.digest == attachment.digest
+    assert renamed.size == attachment.size
+    assert count_references(db, attachment.digest) == 1
+
+
+def test_renaming_to_an_empty_name_is_refused(db):
+    """空名字在列表里是一行空白、下载下来认不出是什么，**而且没有任何一步会
+    报错**——所以在这里拒。"""
+    attachment = _make_attachment(db, filename="scan001.pdf")
+    with pytest.raises(ValueError):
+        rename_attachment(db, attachment.id, filename="   ")
+    assert get_attachment(db, attachment.id).filename == "scan001.pdf"
+
+
+def test_renaming_an_attachment_that_does_not_exist_raises(db):
+    with pytest.raises(AttachmentNotFound):
+        rename_attachment(db, 999999, filename="x.pdf")
+
+
+def test_listing_a_library_returns_every_attachment_grouped_by_work(db):
+    a1 = _make_attachment(db, work_id=WORK_A, filename="a1.pdf", digest=DIGEST_PDF)
+    b1 = _make_attachment(db, work_id=WORK_B, filename="b1.pdf", digest=DIGEST_SUPPLEMENT)
+    a2 = _make_attachment(db, work_id=WORK_A, filename="a2.pdf", digest=DIGEST_SUPPLEMENT)
+
+    listed = list_attachments_for_library(db, library_id=LIBRARY)
+
+    assert [row.id for row in listed] == [a1.id, a2.id, b1.id]
+
+
+def test_listing_a_library_puts_main_first_within_each_work(db):
+    other = _make_attachment(db, work_id=WORK_A, filename="supp.pdf")
+    main = _make_attachment(db, work_id=WORK_A, filename="full.pdf",
+                            digest=DIGEST_SUPPLEMENT, role="main")
+
+    listed = list_attachments_for_library(db, library_id=LIBRARY)
+
+    assert [row.id for row in listed] == [main.id, other.id]
+
+
+def test_listing_a_library_does_not_leak_another_librarys_attachments(db):
+    mine = _make_attachment(db, filename="mine.pdf")
+    create_attachment(db, library_id=LIBRARY + 1, work_id=WORK_A,
+                      filename="theirs.pdf", digest=DIGEST_SUPPLEMENT, size=1)
+
+    listed = list_attachments_for_library(db, library_id=LIBRARY)
+
+    assert [row.id for row in listed] == [mine.id]
+
+
+def test_listing_an_empty_library_is_an_empty_list_not_an_error(db):
+    assert list_attachments_for_library(db, library_id=12345) == []

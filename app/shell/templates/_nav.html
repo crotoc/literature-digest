@@ -8,5 +8,10 @@
         </div>
       {% endfor %}
     </div>
+    {#- 后台任务横幅。**在导航栏上，不在文献库页里**：原来那条「后台正在 AI
+        点评」长在列表区顶上（`library/_list_region.html`），于是离开文献库页
+        就看不见自己排的任务了，而按模板改名那条任务压根不属于任何一个库。
+        这里渲染成空的，由 base.html 里那个探针填——见那边的注释。 -#}
+    <span class="activity-banner muted" id="activity-banner" hidden></span>
   </div>
 </header>

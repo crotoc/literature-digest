@@ -233,3 +233,49 @@ class TestLatexCite:
         # 端到端：citekey 生成器的输出永远能喂给 latex_cite，不需要再校验一遍
         key = generate_bibtex_key(SAMPLE)
         assert latex_cite(key) == f"\\cite{{{key}}}"
+
+
+# ── 期刊短名 / 全称 + 访问日期 ──────────────────────────────────────────
+
+
+def test_apa_spells_the_journal_name_out_and_vancouver_abbreviates_it():
+    """同一条记录，APA 要全称、Vancouver 要缩写——这就是拆两个字段的理由。"""
+    record = Record(
+        title="A Paper", authors=(Person(family="Smith", given="J"),), year=2020,
+        container_title="Nat Neurosci", container_title_full="Nature Neuroscience",
+    )
+
+    assert "Nature Neuroscience" in render_citation(record, style="apa")
+    assert "Nat Neurosci" in render_citation(record, style="vancouver")
+    assert "Nature Neuroscience" not in render_citation(record, style="vancouver")
+
+
+def test_only_one_journal_name_is_used_by_both_styles():
+    """只知道一个名字时两边都用它，**不去猜缩写怎么展开**（猜错比不展开更糟）。"""
+    record = Record(title="A Paper", year=2020, container_title="Nature Neuroscience")
+
+    for style in ("apa", "vancouver"):
+        assert "Nature Neuroscience" in render_citation(record, style=style)
+
+
+def test_apa_writes_the_retrieval_date_for_a_url_without_a_doi():
+    record = Record(
+        title="A Web Page", year=None, url="https://example.org/x", accessed_date="2026-10-19"
+    )
+
+    text = render_citation(record, style="apa")
+
+    assert "Retrieved 2026-10-19, from https://example.org/x" in text
+
+
+def test_apa_omits_the_retrieval_date_when_there_is_a_doi():
+    """DOI 是持久标识符，APA 明确说这时候不写检索日期。"""
+    record = Record(title="A Paper", year=2020, doi="10.1/x", accessed_date="2026-10-19")
+
+    assert "Retrieved" not in render_citation(record, style="apa")
+
+
+def test_vancouver_appends_the_access_date_in_brackets():
+    record = Record(title="A Web Page", year=2026, accessed_date="2026-10-19")
+
+    assert render_citation(record, style="vancouver").endswith("[accessed 2026-10-19]")

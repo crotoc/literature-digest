@@ -37,6 +37,8 @@ jinja_variables(template)                  # 列出模板引用的顶层变量
 异常：`MissingValue` / `UnknownPlaceholder` / `TemplateSyntaxInvalid` / `OutputTooLarge`，
 共同基类 `TemplateError`。
 
+`tidy_separators("Chen__2026_-_Title")` → `"Chen_2026-Title"`（首尾的也去掉）。
+
 ### 方括号的大小写规则：占位的写法决定输出的大小写
 
 | 写法 | 规则 | 示例 |
@@ -54,8 +56,7 @@ jinja_variables(template)                  # 列出模板引用的顶层变量
 ### 缺值的三种模式
 
 - `"raise"`（默认）：抛 `MissingValue`，让 bug 露出来
-- `"empty"`：渲染成空串，留下的 `__` 交给 `caps/slug.slugify` 折叠——
-  **不在这里处理分隔符**，否则两处都要懂同一套规则
+- `"empty"`：渲染成空串，留下的 `__` 用本模块的 `tidy_separators()` 收拾
 - `"keep"`：原样留下 `[key]`，给设置页预览用
 
 空字符串、空列表、`None` 都算"缺值"，不是"给了个空值"。
@@ -80,7 +81,18 @@ Jinja 沙箱的 `safe_range()`（挡 `{% for i in range(10**9) %}`）抛的是�
 ### 和 `caps/slug` 的分工
 
 本模块**不保证输出是合法文件名**。管道是：
-`render_bracket()` 产出原始文本 → `caps/slug.slugify()` 规范化。
+`render_bracket()` 产出原始文本 → `tidy_separators()` 收掉缺值留下的空段
+→ 需要 slug 的场景再走 `caps/slug.slugify()`。
+
+★ **缺值留下的 `__` 不能交给 `slugify` 去折叠**（2026-10-23 改过来的，原来
+这份 README 写的就是那个说法）：`slugify` 会 `casefold()`，那会把本模块自己
+的大小写功能（`[FIRSTAUTHOR]` 全大写 / `[Title]` 词首大写）整个废掉——同一个
+管道里前一步刻意做出来的区分，后一步给抹平。所以"折叠分隔符"这一小步留在
+本模块（它回答的是"我自己渲染出来的空段怎么收"），`slugify` 只在真的需要
+ASCII 安全 slug 的场景才上。
+
+两个消费方（`features/uploading` 的上传改名、`features/exporting` 的 ZIP 内
+文件名）之间禁止互相 import，所以这条规则只能住在 cap 里。
 
 ## 依赖方向
 

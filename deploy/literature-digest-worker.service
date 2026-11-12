@@ -1,0 +1,62 @@
+# literature-digest-v2 的后台 worker（计划 §56）。
+#
+# 为什么是 systemd unit 而不是第二个 nohup（用户 2026-10-24 的选择）：
+# 一个不会自己回来的 worker 表现成「排队的任务一直不动」，而页面上看不出任何
+# 原因——没有报错、没有横幅，只有一条永远 queued 的 job。所以要的是
+#   ① 开机自启；② 崩了自己回来；③ 日志有一个固定的住处（journalctl）。
+#
+# 装：
+#   cp <这个文件> /etc/systemd/system/literature-digest-worker.service
+#   systemctl daemon-reload && systemctl enable --now literature-digest-worker
+# 看：
+#   systemctl status literature-digest-worker
+#   journalctl -u literature-digest-worker -f
+#   journalctl -u literature-digest-worker --since "10 min ago" | tail -50
+
+[Unit]
+Description=literature-digest-v2 后台 worker（批量 AI 点评 / 定时发现）
+# 它要联网（LLM、Crossref/PubMed），所以等网真的起来，不只是 network.target。
+After=network-online.target
+Wants=network-online.target
+
+# ★ 这两个只在 [Unit] 里有效。写在 [Service] 下 systemd 会打一句
+#   `Unknown key name 'StartLimitIntervalSec' in section 'Service', ignoring.`
+#   然后**照常把服务起起来**——于是限制静默失效，而一切看着都正常。
+#   （2026-10-24 我就是这么写错的，journalctl 那一行救了它。）
+# 10 分钟内重启超过 5 次就停下来：那种情况不是「偶发故障」，是配置/代码坏了，
+# 一直重启只会把 journal 刷满、把真正的报错淹掉。
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+
+# ★ WorkingDirectory 省不得，两处都是相对路径：
+#   - infra/config.py 的 SettingsConfigDict(env_file=".env")
+#   - DATABASE_URL=sqlite:///./data/dev.sqlite3
+# 换个工作目录启动的话，它会拿一个空库 + 缺密钥的配置起来（或者直接起不来）。
+WorkingDirectory=/root/myscript/config/vpsconfig/literature-digest-v2
+
+# 不带任何命令行参数——参数（租约、每轮上限、空转间隔）只有一个住处，
+# 在 app/worker/loop.py 里，不在这个文件里。见 app/worker/README.md。
+ExecStart=/root/myscript/config/vpsconfig/literature-digest-v2/.venv/bin/python -m app.worker
+
+# 崩了就回来，但别打转：一条毒 job 让它反复退出时，2 秒一次仍然留得下日志。
+Restart=always
+RestartSec=2
+
+# ★ 停的时候**不等**正在跑的 handler 跑完（一次批量点评上限 3600 秒）。
+#   停下来要快（部署、重启），而「跑了一半被打断」有现成的恢复路径：
+#   job 还握着租约，expire_lost_jobs 在租约过期后把它标成 failed/worker_lost，
+#   用户在卡片上看得见、可以重跑。等 3600 秒换来的只是省掉这一次重跑。
+#   代价：被打断那一刻正在写的那一篇会丢（每篇都单独 commit，所以只丢一篇）。
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+# 日志全进 journal（README 里那几条 journalctl 就是为此）。
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ld-worker
+
+[Install]
+WantedBy=multi-user.target

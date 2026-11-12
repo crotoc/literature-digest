@@ -1,0 +1,29 @@
+{#- 设置页左边那份菜单。
+
+    数据来自 `page.py` 的 `SETTINGS_TAB_GROUPS`——**模板不自己列卡片名字**：
+    列两份的话，加一张卡片只会改到一处，于是那张卡片在菜单上不存在（没有 JS
+    时还能滚到它，有 JS 时就彻底点不开了）。有一条测试钉住"菜单项和页面上的
+    卡片一一对得上"。
+
+    每一项是 `href="#<id>"` 的**普通链接**，不是按钮：
+      · 有 JS 时 `hashchange` 换 tab，瞬时、不重新请求；
+      · 没有 JS 时所有卡片都露着，浏览器照旧滚到那张卡片（= 改之前的页面）。
+    所以这里不需要 `onclick`，也不需要 `role="tab"` 那一套——它本来就是一组
+    指向同一页里各个区块的链接。 -#}
+<nav class="settings-menu" aria-label="设置分区">
+  {% for group_name, tabs in settings_tab_groups %}
+  <div class="settings-menu-group">
+    <div class="settings-menu-group-title">{{ group_name }}</div>
+    {% for tab_id, label in tabs %}
+    <a class="settings-menu-item" href="#{{ tab_id }}" data-menu-tab="{{ tab_id }}">{{ label }}</a>
+    {% endfor %}
+  </div>
+  {% endfor %}
+  {#- 「全部」= 一次摊开所有分区。它不是凑数的：这一页所有卡片的 HTML 本来就
+      都在文档里（tab 只是显隐），所以想用 Ctrl-F 在整份设置里找一个字的时候，
+      得有个地方把它们都放出来。没有 JS 的时候这就是默认的样子。 -#}
+  <div class="settings-menu-group">
+    <a class="settings-menu-item" href="#all" data-menu-tab="all"
+       title="一次摊开所有分区（想用 Ctrl-F 在整份设置里找东西的时候用）">全部</a>
+  </div>
+</nav>

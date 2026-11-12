@@ -89,8 +89,11 @@ def render_apa(record: Record) -> str:
 
     result = f"{authors} ({year}). {title}." if authors else f"({year}). {title}."
 
-    if record.container_title:
-        result += f" {record.container_title}"
+    # APA 把期刊名**拼全**（Nature Neuroscience），所以全称优先；只有短名时
+    # 就用短名——不去猜缩写怎么展开，猜错了比不展开更糟。
+    journal = record.container_title_full or record.container_title
+    if journal:
+        result += f" {journal}"
         if record.volume:
             result += f", {record.volume}"
             if record.issue:
@@ -102,7 +105,12 @@ def render_apa(record: Record) -> str:
     if record.doi:
         result += f" https://doi.org/{record.doi}"
     elif record.url:
-        result += f" {record.url}"
+        # APA 对没有出版日期的网络资源要求写检索日期（Retrieved …, from …）。
+        # 有 DOI 的不写——DOI 是持久标识符，APA 明确说这时候不需要检索日期。
+        if record.accessed_date:
+            result += f" Retrieved {record.accessed_date}, from {record.url}"
+        else:
+            result += f" {record.url}"
 
     return result
 
@@ -113,8 +121,11 @@ def render_vancouver(record: Record) -> str:
 
     result = f"{authors}. {title}." if authors else f"{title}."
 
-    if record.container_title:
-        result += f" {record.container_title}."
+    # Vancouver 用的是缩写刊名（Nat Neurosci），所以短名优先；没有短名才退回
+    # 全称。
+    journal = record.container_title or record.container_title_full
+    if journal:
+        result += f" {journal}."
 
     if record.year is not None:
         result += f" {record.year}"
@@ -125,6 +136,10 @@ def render_vancouver(record: Record) -> str:
         if record.pages:
             result += f":{record.pages}"
         result += "."
+
+    # Vancouver 的网络资源写成 `[accessed 2026-10-19]`，紧跟在日期之后。
+    if record.accessed_date:
+        result += f" [accessed {record.accessed_date}]"
 
     return result
 
