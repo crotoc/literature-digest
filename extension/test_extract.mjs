@@ -635,6 +635,16 @@ test("★ ②：另外三个条件各自都能挡住（一个一个量，别只�
   assert.equal(SOLVE({ solveCount: 2 }), true, "没到顶就还能试（对照）");
 });
 
+test("★★ ②：mode unknown（Cloudflare \"managed\"）即使认得出 type 也不开后台标签页", () => {
+  // 修复前的真实事故（Neuron，2026-11-16）：`type: "Cloudflare"` 让它滑过了
+  // `canSolveChallenge` 那道闸（认得出这家，有清关 cookie），于是不管 mode 是
+  // 不是 unknown 都去开后台标签页，白等满 25 秒——Cloudflare 自己都说不准要不要
+  // 人，后台隐藏标签页没人能点那个方框，等了也是白等。
+  assert.equal(SOLVE({ mode: "unknown" }), false,
+               "不确定要不要人时别赌 25 秒，交回给更快的路径（代理重试/人工解决）");
+  assert.equal(SOLVE({ mode: "unknown", type: null }), false, "对照：type 未知那条老路径依然挡得住");
+});
+
 test("★ ②：background.js 真的在用这道闸（结构断言，弱判据但接得住整块被删）", async () => {
   // 为什么要这条：background.js 是 service worker 模块，没有测试载体，
   // 上面那些用例只能量到**判断本身**。②.f 的变异探针把闸从调用处摘掉时
@@ -901,7 +911,7 @@ test("★ ⑨.b：background.js 真的在用这道闸，不是用回了 canSolve
             "清关 cookie 已经有效这条路没有换成按 §96 事实收紧的闸，ElsevierCra 会白等 7.5 秒");
 });
 
-test("别家非交互式的关照旧后台解——这道闸只按住要人点的那种", () => {
+test("别家确认非交互式的关照旧后台解——这道闸按住的是要人点的和说不准的那两种", () => {
   assert.equal(
     shouldSolveInBackground({
       attempt: 0,

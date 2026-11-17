@@ -330,7 +330,7 @@ function looksLikeTransientInterstitial(observation = {}) {
 /**
  * 这一跳要不要**自己开后台标签页**去解这道关。纯函数，好测。
  *
- * ★ 为什么把这四个条件搬出 background.js：它们原来是 background.js 里的一个
+ * ★ 为什么把这几个条件搬出 background.js：它们原来是 background.js 里的一个
  *   `if`，而**那个文件没有测试载体**（service worker 模块，import 就要 chrome
  *   stub）。于是「认不出是哪一家就不要开标签页」这条完成标准只能在
  *   `canSolveChallenge` 那一层量到，闸在调用处被摘掉也没人会失败——②.f 的变异
@@ -343,6 +343,13 @@ function shouldSolveInBackground({ attempt, mode, type, solveCount, maxSolves })
   if (attempt !== 0) return false;              // 只在第一跳试，别每跳都开一个
   if (!mode) return false;                      // 压根没认出是一道关
   if (mode === CHALLENGE_MODES.INTERACTIVE) return false;  // 要人点那个方框，别抢
+  // `UNKNOWN`（比如 Cloudflare 的 `cType: "managed"`）是 Cloudflare **自己也
+  // 说不准**要不要人动手——如果它这次确实要人，一个 `active:false` 的后台
+  // 标签页原理上永远等不到清关 cookie，`CHALLENGE_SOLVE_TIMEOUT_MS`（25 秒）
+  // 就白等满。实测这条真会撞上（Neuron/Cloudflare "managed"，2026-11-16）：
+  // 25.58 秒烧在这儿，紧接着代理路径 190 毫秒就诊断出真正原因（SSO 过期）。
+  // 不确定时交回给更快的路径（服务端自动代理重试，或人工「去解决」），别赌。
+  if (mode === CHALLENGE_MODES.UNKNOWN) return false;
   if (!canSolveChallenge(type)) return false;   // 不知道等哪条清关 cookie → 白等
   return solveCount < maxSolves;                // 封顶，别无限开
 }
