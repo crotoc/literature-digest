@@ -1,9 +1,17 @@
 """features/discovery：按 `features/query_planner` 编译好的检索式，去
-Crossref/PubMed 跑一轮搜索，把"没见过的"结果落成 `domain.intents.
-Candidate`，供设置页/首页展示给用户。
+这个意图挂的每种"搜索类型"（`domain.intents.SEARCH_KINDS`：`literature`
+→ Crossref+PubMed，`grant` → NIH RePORTER）各跑一轮搜索，把"没见过的"
+结果落成 `domain.intents.Candidate`，供设置页展示、或交给
+`app/worker/intent_pipeline` 接着判相关性/入库/推送。
 
-组合 `adapters/sources/{crossref,pubmed}` + `domain/{intents,works,
-libraries,connections,jobs,schedules}`。本模块不开表。
+组合 `adapters/sources/{crossref,pubmed,nih_reporter}` + `domain/{intents,
+works,libraries,connections,jobs}`。本模块不开表。
+
+★ **不再认识 `domain.schedules`**：定时触发"跑哪些到期的 intent"这件事
+2026-11-27 搬到了 `app/worker/intent_pipeline.enqueue_due_intents`——原因
+是它现在要排队而不是同步跑完（排队要调 `app/` 层的 `enqueue_run_intent`，
+而 `features/discovery` 不能 import `app/`，依赖方向反了）。本模块只管
+"跑一次发现"这一件事，"谁来定期调它"不再是这里的知识。
 
 **两层去重**，缺一不可：
 
@@ -16,18 +24,24 @@ libraries,connections,jobs,schedules}`。本模块不开表。
    这一层是`domain/intents`自己不会做的（它不认识 `domain.works`），
    道理很直接：用户已经手动收进库里的文献，不该被研究雷达当"新发现"
    再播报一遍。两层共用同一张 `intent_seen` 标记表，命中任一层都会写
-   标记，这样下一轮两层都不用再查一次。
+   标记，这样下一轮两层都不用再查一次。**没有 doi/pmid 概念的来源**
+   （目前只有 `nih_reporter`，项目不是出版物）不参与这一层，这类候选
+   只靠第一层跨轮去重。
 
-**`run_discovery` 失败不抛异常，落一条 `status="failed"` 的
-`DiscoveryRun`**——和 `features/query_planner.compile_intent_query` 同一个
-理由：这是一次可能被 cron 触发的后台动作，失败本身是需要留痕展示给用户
-看的正常结果，不该让异常把调用方打断。
+**`run_discovery` 失败不抛异常，落一条 `status="failed"`（或"部分类型
+失败但整体 succeeded"）的 `DiscoveryRun`**——和
+`features/query_planner.compile_intent_query` 同一个理由：这是一次可能
+被 cron 触发的后台动作，失败本身是需要留痕展示给用户看的正常结果，不该
+让异常把调用方打断。
 
-**不做"按来源的部分失败"处理**：Crossref/PubMed 任一个报错，整次运行
-直接记为失败，不尝试"保留另一个来源已经查到的那部分结果"——`discovery_
-runs` 的状态本来就只有粗粒度的 `running`/`succeeded`/`failed`（见
-`domain/intents/README.md`），没有"部分成功"这个状态，强行在这里做部分
-成功只会让"这次到底算成功还是失败"变得含糊。
+**按搜索类型独立成败**（2026-11-29 起，取代了"任一来源报错就整次运行
+失败"那条旧纪律）：`literature`/`grant` 各自的检索请求分开
+try/except，互不拖累——只有这个意图挂的**全部**类型都报错才判整次运行
+`status="failed"`；有任意一种成功就是 `"succeeded"`，失败的那种留一条
+`error` 备注，不会因为整体状态是"成功"就把它悄悄吞掉。`discovery_runs`
+的 `status` 仍然只有粗粒度的 `running`/`succeeded`/`failed`（没有新增
+"部分成功"这个状态值）——"是不是所有类型都成功"这件事体现在 `error`
+字段有没有内容，不是靠多一个状态值表达。
 """
 
 from __future__ import annotations
@@ -36,6 +50,8 @@ from datetime import UTC, date, datetime, timedelta
 
 from adapters.sources.crossref import CrossrefError
 from adapters.sources.crossref import search as _crossref_search
+from adapters.sources.nih_reporter import NihReporterError
+from adapters.sources.nih_reporter import search as _nih_reporter_search
 from adapters.sources.pubmed import PubMedError
 from adapters.sources.pubmed import search as _pubmed_search
 from caps.bibformats import Record
@@ -54,11 +70,20 @@ from domain.intents import (
 )
 from domain.jobs import create_job, transition
 from domain.libraries import list_libraries_for_account
-from domain.schedules import ScheduleDTO, list_due_schedules, mark_run
 from domain.works import find_by_identifier
 from infra.config import settings
 
-SOURCES = ("crossref", "pubmed")
+SOURCES = ("crossref", "pubmed", "nih_reporter")
+#: 一种"搜索类型"（`domain.intents.SEARCH_KINDS`）展开成具体跑哪几个数据源
+#: 适配器——`domain/intents` 自己不知道这个映射（刻意无知，见该模块
+#: docstring），这张表才是"literature 具体是哪几个来源"这件事唯一的住处。
+_SEARCH_KIND_SOURCES = {
+    "literature": ("crossref", "pubmed"),
+    "grant": ("nih_reporter",),
+}
+#: 没有 doi/pmid 概念的来源（目前只有 nih_reporter）不参与"已经在库里了吗"
+#: 这层去重——那层去重问的是"用户是不是已经手动按 DOI/PMID 导入过这篇
+#: 文献"，对一个没有 DOI/PMID 的资助项目这个问题没有意义。
 _SOURCE_IDENTIFIER_SCHEME = {"crossref": "doi", "pubmed": "pmid"}
 _SOURCE_CONFIG_KEY = "source"
 _CONNECTIONS_SECRET_PURPOSE = "connections"
@@ -66,12 +91,14 @@ _CONNECTIONS_SECRET_PURPOSE = "connections"
 JOB_KIND = "discovery_run"
 _JOB_TRANSITIONS = {"queued": {"running"}, "running": {"succeeded", "failed"}}
 
-_SCHEDULE_TARGET_KIND = "intent"
-
-# 两个数据源各自的发布限速，数值和 `features/metadata_lookup` 一致——
-# 两个 feature 之间禁止互相 import（规则 4），这组常量只能各留一份。
+# 三个数据源各自的请求限速，数值和 `features/metadata_lookup` 一致（前两个）
+# ——两个 feature 之间禁止互相 import（规则 4），这组常量只能各留一份。
+# NIH RePORTER 没有公开的限速文档，借用和 crossref 同一档（1 次/秒）保守起步。
 _CROSSREF_RATE_LIMITER = RateLimiter(min_interval_seconds=1.0)
 _PUBMED_RATE_LIMITER = RateLimiter(min_interval_seconds=0.34)
+_NIH_REPORTER_RATE_LIMITER = RateLimiter(min_interval_seconds=1.0)
+
+
 
 
 class IntentDisabled(ValueError):
@@ -135,7 +162,9 @@ def _date_window(lookback_days: int, *, today: date) -> tuple[str, str, str]:
 
 
 def _already_in_library(db, *, account_id: int, source: str, source_id: str) -> bool:
-    scheme = _SOURCE_IDENTIFIER_SCHEME[source]
+    scheme = _SOURCE_IDENTIFIER_SCHEME.get(source)
+    if scheme is None:
+        return False
     libraries = list_libraries_for_account(db, account_id)
     return any(
         find_by_identifier(db, library_id=library.id, scheme=scheme, value=source_id) is not None
@@ -155,6 +184,16 @@ def _search_source(
         return _crossref_search(
             query, mailto=mailto, from_pub_date=from_pub_date, rows=limit,
             rate_limiter=_CROSSREF_RATE_LIMITER, transport=transport, resolve=resolve,
+        )
+
+    if source == "nih_reporter":
+        # RePORTER 不需要凭据（公开政府数据），`connection`/`_connections_
+        # secret_key` 这套身份信息完全不适用，直接传 `since`（`_date_window`
+        # 算出来的 crossref 格式 "YYYY-MM-DD" 恰好和 RePORTER 要的一样）。
+        since = date.fromisoformat(from_pub_date)
+        return _nih_reporter_search(
+            query, since=since, limit=limit,
+            rate_limiter=_NIH_REPORTER_RATE_LIMITER, transport=transport, resolve=resolve,
         )
 
     api_key = (
@@ -177,19 +216,29 @@ def run_discovery(
     transport=None,
     resolve=default_resolve,
 ) -> DiscoveryRunDTO:
-    """跑一轮发现：编译好的检索式分别喂给两个来源，按两层去重落新候选。
+    """跑一轮发现：编译好的检索式分别喂给这个意图挂的每种搜索类型
+    （`intent.search_kinds`，比如 `literature` 展开成 crossref+pubmed，
+    `grant` 展开成 nih_reporter），按两层去重落新候选。
 
-    `intent.candidate_limit` 是这一轮最多新建多少条候选——按来源顺序
-    （先 crossref 再 pubmed）遍历结果，一旦新候选数够了就不再看剩下的
-    结果（不会"看了但因为去重跳过"的也继续数到总数里，省下来的 HTTP
-    调用没有意义，但已经发出去的两次 `search()` 调用本身不按候选数提前
-    截断——那是 `rows`/`retmax` 参数的事，不是这里的事）。
+    **按搜索类型独立成败**（2026-11-29 用户决定，取代了"任一来源报错就
+    整次运行失败"那条旧纪律）：`literature` 和 `grant` 各自的检索请求
+    分开 try/except，一种类型报错不影响另一种类型照常产出候选——两者是
+    概念上不同的事（发现新论文 / 发现新资助项目），没理由互相拖累。只有
+    **挂的全部类型都报错**才判这次运行整体失败；只要有一种成功，
+    `status` 就是 `"succeeded"`，失败的那一种留一条 `error` 备注（设置页
+    即使在成功的结果里也会把它显示出来，不会因为状态是"成功"就悄悄吞掉
+    一种类型报错这件事）。
+
+    `intent.candidate_limit` 是这一轮最多新建多少条候选——按"类型→来源"
+    展开后的顺序遍历结果，一旦新候选数够了就不再看剩下的结果（不会"看了
+    但因为去重跳过"的也继续数到总数里，省下来的 HTTP 调用没有意义，但
+    已经发出去的 `search()` 调用本身不按候选数提前截断——那是
+    `rows`/`retmax`/`limit` 参数的事，不是这里的事）。
 
     `IntentDisabled`/`NoReadyQuery` 是前置校验，直接抛，不建 job/run——
     还没发生任何检索动作，不是"这次运行失败了"，是"根本没法开始这次运行"，
-    不值得留一条 `DiscoveryRun` 记录。真正发出检索请求之后的失败（见下面
-    `except (CrossrefError, PubMedError)`）才会落一条 `status="failed"`
-    的 `DiscoveryRun`。
+    不值得留一条 `DiscoveryRun` 记录。真正发出检索请求之后的失败才会落一条
+    `DiscoveryRun`（`status` 看上面"按搜索类型独立成败"）。
     """
     intent = get_intent(db, intent_id)
     if not intent.enabled:
@@ -208,19 +257,25 @@ def run_discovery(
     run = create_discovery_run(db, intent_id=intent_id, intent_version_id=version.id, job_id=job.id)
 
     today = today or datetime.now(UTC).date()
-    try:
-        results: list[tuple[str, str, Record]] = []
-        for source in SOURCES:
-            hits = _search_source(
-                db, account_id=account_id, source=source, query=query,
-                lookback_days=intent.lookback_days, limit=intent.candidate_limit, today=today,
-                transport=transport, resolve=resolve,
-            )
-            results.extend((source, source_id, record) for source_id, record in hits)
-    except (CrossrefError, PubMedError) as exc:
-        transition(db, job.id, "failed", reason=str(exc), allowed=_JOB_TRANSITIONS)
+    results: list[tuple[str, str, Record]] = []
+    kind_errors: dict[str, str] = {}
+    for kind in intent.search_kinds:
+        try:
+            for source in _SEARCH_KIND_SOURCES[kind]:
+                hits = _search_source(
+                    db, account_id=account_id, source=source, query=query,
+                    lookback_days=intent.lookback_days, limit=intent.candidate_limit, today=today,
+                    transport=transport, resolve=resolve,
+                )
+                results.extend((source, source_id, record) for source_id, record in hits)
+        except (CrossrefError, PubMedError, NihReporterError) as exc:
+            kind_errors[kind] = str(exc)
+
+    if len(kind_errors) == len(intent.search_kinds):
+        error = "；".join(f"{kind}：{msg}" for kind, msg in kind_errors.items())
+        transition(db, job.id, "failed", reason=error, allowed=_JOB_TRANSITIONS)
         return finish_discovery_run(
-            db, run.id, status="failed", candidate_count=0, new_candidate_count=0, error=str(exc)
+            db, run.id, status="failed", candidate_count=0, new_candidate_count=0, error=error
         )
 
     candidate_count = 0
@@ -242,50 +297,10 @@ def run_discovery(
         new_candidate_count += 1
 
     transition(db, job.id, "succeeded", allowed=_JOB_TRANSITIONS)
+    error = "；".join(f"{kind}：{msg}" for kind, msg in kind_errors.items()) if kind_errors else None
     return finish_discovery_run(
         db, run.id, status="succeeded", candidate_count=candidate_count,
-        new_candidate_count=new_candidate_count,
+        new_candidate_count=new_candidate_count, error=error,
     )
 
 
-def run_due_intents(
-    db, *, as_of: datetime | None = None, transport=None, resolve=default_resolve
-) -> list[DiscoveryRunDTO]:
-    """按 `domain.schedules` 挑出此刻该跑的、`target_kind="intent"` 的调度，
-    逐个跑一遍 `run_discovery` 再标记 `last_run_at`。
-
-    `domain.schedules.list_due_schedules()` 是跨全部账号、不分 target_kind
-    的通用查询（它自己的 README 写明"谁来认领哪个 target_kind 是调用方的
-    事"）——本模块就是"认领 `target_kind="intent"`"的那个调用方，E4 的
-    `reports`/`delivery` 如果也要用调度，会是另一个独立的调用方筛另一个
-    `target_kind`，彼此不需要知道对方的存在。
-
-    谁来定期调这个函数（真正的"轮询循环"）是部署/`app/` 层的事——和
-    `caps/schedule`、`domain/schedules` 自己刻意不做轮询循环是同一个
-    理由，这里只负责"被调一次就把该跑的都跑了"。
-
-    单个意图的前置校验失败（`IntentDisabled`/`NoReadyQuery`，比如调度
-    还留着但意图后来被停用了）不会打断整批——跳过这一个，照样标记
-    `last_run_at`（不标记的话每次轮询都会重新认领同一个坏掉的调度，没有
-    意义），继续跑其余到期的意图。
-    """
-    moment = as_of or datetime.now(UTC).replace(tzinfo=None)
-    due: list[ScheduleDTO] = [
-        schedule
-        for schedule in list_due_schedules(db, as_of=moment)
-        if schedule.target_kind == _SCHEDULE_TARGET_KIND
-    ]
-
-    runs = []
-    for schedule in due:
-        try:
-            run = run_discovery(
-                db, account_id=schedule.account_id, intent_id=schedule.target_id,
-                transport=transport, resolve=resolve,
-            )
-        except (IntentDisabled, NoReadyQuery):
-            pass
-        else:
-            runs.append(run)
-        mark_run(db, target_kind=_SCHEDULE_TARGET_KIND, target_id=schedule.target_id, when=moment)
-    return runs

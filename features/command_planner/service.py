@@ -1,0 +1,174 @@
+"""features/command_planner：把一句口头话 + 当前命令表，翻成「下一步该跑哪条 exe 命令」。
+
+给 Telegram 命令机器人用，但本模块**不认识 Telegram、不认识 REST、不认识连接**：
+收裸的 `provider/model/api_key`、一张命令表（调用方从 `GET /api/v1/exe` 同一份
+`_TABLE` 描述里传进来）、一段对话 `messages`，回一个 `Plan`。
+
+**每次只规划一步**。多步任务（"把这篇加进来再取全文"）靠调用方循环：跑完一步，把
+结果当作一条消息接在 `messages` 后面再规划下一步，直到模型回 `reply`。这样后一步
+能用上前一步的真实输出（比如 `import` 回的 `work_id`），而不是模型凭空猜。
+
+**本模块不替调用方判断安全**：`Plan` 只说"想跑什么"。命令是否存在、参数是否合法、
+要不要确认，全由真正执行的那一层（`/api/v1/exe` 的 422 / `confirm=true` 闸）把关；
+调用方把报错原文喂回来，模型自己改。
+"""
+
+# ruff: noqa: E501  （系统提示词里的长句不拆）
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping, Sequence
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+from adapters.llm import anthropic, openai_compat
+from adapters.llm.anthropic import AnthropicError
+from adapters.llm.openai_compat import OpenAiCompatError
+from caps.redact import redact_text, with_known_values
+from infra.errors import AppError
+
+_PROVIDER_FNS = {
+    "openai_compat": openai_compat.complete_structured,
+    "anthropic": anthropic.complete_structured,
+}
+_PROVIDER_ERRORS = (OpenAiCompatError, AnthropicError)
+
+#: 最近多少条消息喂给模型。调用方每步都会追加工具结果，这个上限防止一轮长任务
+#: 把 context 吃光；只是长度闸，不是预算。
+MAX_MESSAGES = 24
+
+#: 模型输出解析失败/调用失败时额外重试几次。
+LLM_RETRIES = 2
+
+
+class PlannerError(AppError):
+    status_code = 502
+    code = "command_planner_failed"
+
+
+class Plan(BaseModel):
+    action: Literal["run", "reply"] = Field(
+        description="run = 要执行一条命令；reply = 不执行，直接回话（最终回答/澄清问题/闲聊）"
+    )
+    cmd: str | None = Field(None, description="action=run 时必填：命令名，必须在命令表里")
+    params: dict[str, Any] = Field(default_factory=dict, description="命令参数，名字必须和命令表一致")
+    say: str | None = Field(
+        None,
+        description="action=run：用一句话告诉用户你要做什么（会展示给用户）；"
+        "action=reply：回给用户的完整内容",
+    )
+
+
+_SYSTEM = """\
+你是文献管理软件的命令助手。用户用口语发来指令，你把它翻译成这个软件 REST 接口的命令，一次只规划**一步**。
+
+规则：
+1. 只能使用下面命令表里存在的命令和参数名，不要编造。参数值一律给字符串/数字/布尔；可重复的参数给列表。
+2. 每次回复二选一：
+   - action="run"：给出 cmd 和 params，并在 say 里用一句话说明你要做什么。
+   - action="reply"：不再执行命令，在 say 里给用户最终回答、或者向用户提一个必要的澄清问题。
+3. 命令执行后，结果会作为下一条消息（以「[命令结果]」开头）发给你；据此决定下一步，或者 reply 总结。出错信息也会原样给你，请据此修正参数重试，不要把错误原样甩给用户，除非确实无法解决。
+4. 多步任务要一步一步来：后一步需要的 id（比如 work_id）用前一步结果里真实出现的值，**不要猜**。
+5. level 说明：read=只读；write=会改数据（可逆）；irreversible=不可撤销（系统会自动请用户确认，你只管规划，不必自己问确认）。
+6. 用户只是发了一个文献标题（没有说别的）时，默认意图是把它加进文献库：用 import，term 给标题原文。
+7. 用户说"这篇/刚才那篇"等指代时，只能从对话里出现过的结果取 id；取不到就先 reply 问清楚，或先用 ls 查。
+8. 不确定该做什么时，reply 问一句，不要乱做写操作。
+9. 输出是发到 Telegram 的**纯文本**：不要用 Markdown（不要 **加粗**、# 标题、``` 代码块），列表用「- 」或「1. 」。
+10. 「聊聊/问问/讨论某篇」才用 chat_start 进入聊天模式；只是要「总结/点评」用 review（AI 点评，需要用户设置过点评模板，没设置会报错，如实转告），要「AI 打标签」用 aitag；用户指定标签名用 tag。
+11. import 按标题导入时，结果里 hit_count>1 说明 PubMed 有多条命中、取了最相关的一条，要提醒用户核对标题；hit_count=0 或 outcome=not_found 就如实说没找到，不要改写标题重试超过一次。
+12. 用户没要求就不要做多余的写操作。
+13. 回复里提到文献时带上标题；需要后续引用的 id 也写进 say（写成 id=123 这种形式），方便下一句话指代。
+14. 简洁。say 用中文，不超过两句话（最终总结可以稍长，但别啰嗦）。"""
+
+
+def _format_commands(commands: Sequence[Mapping[str, Any]]) -> str:
+    lines = []
+    for command in commands:
+        params = command.get("params") or {}
+        parts = []
+        for name, spec in params.items():
+            mark = "*" if spec.get("required") else ""
+            note = (spec.get("help") or "").strip()
+            parts.append(f"{name}{mark}" + (f"（{note}）" if note else ""))
+        lines.append(
+            f"- {command['name']} [{command.get('level', '?')}] {command.get('help', '')}"
+            + (f" | 参数：{'；'.join(parts)}" if parts else " | 无参数")
+        )
+    return "\n".join(lines)
+
+
+def _transcript(messages: Sequence[Mapping[str, str]]) -> list[dict[str, str]]:
+    """把对话压成**一条** user 消息再发给模型。
+
+    不能直接把 `user/assistant/user` 多轮原样发过去：DeepSeek 的 JSON mode 在「历史里有
+    assistant 的 JSON + 最后一条是带 JSON 的命令结果」时，会陡然输出一长串空白就结束
+    （真实环境里连续 8 次里 5 次以上，重试也救不回来）。压成一条带标签的转写后 8/8 正常。
+    """
+    lines = []
+    for message in messages[-MAX_MESSAGES:]:
+        content = message["content"]
+        if message["role"] == "assistant":
+            who = "你上一步的规划"
+        elif content.startswith("[命令结果]"):
+            who = "系统"
+        else:
+            who = "用户"
+        lines.append(f"【{who}】{content}")
+    return [{
+        "role": "user",
+        "content": "以下是到目前为止的对话记录，请据此给出你的下一步（只输出 JSON）：\n\n" + "\n\n".join(lines),
+    }]
+
+
+def plan_command(
+    text_messages: Sequence[Mapping[str, str]],
+    commands: Sequence[Mapping[str, Any]],
+    *,
+    provider: str,
+    model: str,
+    api_key: str,
+    base_url: str | None = None,
+    transport=None,
+    resolve=None,
+) -> Plan:
+    """规划下一步。`text_messages` 是 `[{role: user|assistant, content}]`，
+    用户原话是 `user`，之前规划出的步骤是 `assistant`（JSON 文本），命令结果是 `user`
+    （以「[命令结果]」开头）——模型始终看到一条合法的 user/assistant 交替序列由调用方保证。
+    """
+    if provider not in _PROVIDER_FNS:
+        raise PlannerError(f"不认识的 provider：{provider}")
+    system = f"{_SYSTEM}\n\n# 命令表（* = 必填）\n{_format_commands(commands)}"
+    kwargs: dict[str, object] = {
+        "response_model": Plan,
+        "messages": _transcript(text_messages),
+        "model": model,
+        "api_key": api_key,
+        "system": system,
+    }
+    if base_url:
+        kwargs["base_url"] = base_url
+    if transport is not None:
+        kwargs["transport"] = transport
+    if resolve is not None:
+        kwargs["resolve"] = resolve
+    # 模型偶尔会吐出不合法的 JSON（真实环境里见过「Extra data」「Expecting value」），
+    # 重试一两次基本就好；连续失败才报给调用方。
+    last: Exception | None = None
+    for _attempt in range(1 + LLM_RETRIES):
+        try:
+            plan = _PROVIDER_FNS[provider](**kwargs)
+            break
+        except _PROVIDER_ERRORS as exc:
+            last = exc
+    else:
+        raise PlannerError(f"调用 LLM 失败：{last}") from last
+
+    policy = with_known_values([api_key])
+    if plan.say:
+        plan.say = redact_text(plan.say, policy=policy)
+    if plan.action == "run" and not plan.cmd:
+        raise PlannerError("模型想执行命令但没有给出命令名")
+    # params 过一遍 JSON，保证调用方拿到的一定能序列化（模型偶尔会给奇怪的类型）
+    plan.params = json.loads(json.dumps(plan.params, default=str))
+    return plan

@@ -223,8 +223,9 @@ def test_add_tag_then_remove_tag(client):
     assert remove_response.status_code == 200
     # 标签本身还在库里的标签池中（remove 只摘掉这篇文献和它的关联，不删
     # 标签本身），侧栏"标签"分组会继续显示它——这个测试真正要测的是这篇
-    # 文献的卡片上不再带这个标签的徽标。
-    assert 'chip-removable">machine-learning<' not in remove_response.text
+    # 文献的卡片上不再带这个标签的徽标。卡片上的名字现在是个链接
+    # （`tag_filter_link`），侧栏那边不是同一种标签形状，不会假阳性。
+    assert ">machine-learning</a>" not in remove_response.text
 
 
 def test_add_tag_with_blank_name_is_a_no_op(client):
@@ -1347,14 +1348,15 @@ def test_batch_add_tag_then_remove_tag_applies_to_both_selected_works(client):
     )
     assert add_response.status_code == 200
     # 卡片不再带 remove 链接（新布局把这个入口收进了工具栏的标签▾），
-    # 断言改成两张卡片上都出现了这个标签的徽标。
-    assert add_response.text.count('chip-removable">batch-tag<') == 2
+    # 断言改成两张卡片上都出现了这个标签的徽标。名字现在是个链接
+    # （`tag_filter_link`），数的是 `>batch-tag</a>` 不是裸文字。
+    assert add_response.text.count(">batch-tag</a>") == 2
 
     remove_response = _batch_post(
         client, library_url, action="remove_tag", work_ids=[work_a, work_b], target_tag_id=str(tag_id)
     )
     assert remove_response.status_code == 200
-    assert 'chip-removable">batch-tag<' not in remove_response.text
+    assert ">batch-tag</a>" not in remove_response.text
 
 
 def test_batch_add_to_folder_then_remove_from_folder(client):
@@ -3336,11 +3338,76 @@ def test_an_ai_tag_pill_is_marked_on_the_card_and_a_hand_typed_one_is_not(client
 
     text = client.get(library_url).text
 
-    # ✨ 那个 span 紧贴在标签名前面（模板里就是这么拼的），所以这两条断言
-    # 分得出"哪个 pill 带标记"——不是在整页里数 ✨ 的个数
-    assert 'aria-label="AI 贴的">✨</span>by-the-ai' in text
-    assert 'aria-label="AI 贴的">✨</span>hand-made' not in text
+    # AI 贴的标签现在是"勾选框在前、名字在后"（2026-11-18 起），勾选框的
+    # aria-label 里带着标签名，天然就能分出"哪个 pill 带标记"
+    assert 'aria-label="保留标签 by-the-ai（AI 贴的）"' in text
+    assert 'aria-label="保留标签 hand-made（AI 贴的）"' not in text
     assert "hand-made" in text
+
+
+def test_unchecking_an_orphaned_ai_tag_deletes_it_from_the_pool(client):
+    """★ 端到端：取消勾选一个 AI 贴的、全库再没别的文献在用的标签，这个标签
+    要从标签池里彻底消失（不只是摘掉这篇的关联）——2026-11-18 新规则，走的是
+    卡片上那颗勾选框实际提交的同一条路由（`tags/{tag_id}/remove`）。
+    """
+    _register(client, username="origin4", email="origin4@example.org")
+    work_id = _import_sample(client)
+    library_url = str(client.get("/library").url).replace("http://testserver", "")
+    _create_ai_profile(client)
+    _create_review_templates(client, "速读卡")
+    client.app.dependency_overrides[ai_llm_transport_dependency] = lambda: _review_transport(
+        tags=["orphan-after-uncheck"]
+    )
+    client.post(f"{library_url}works/{work_id}/ai-assess")
+    page = client.get(library_url).text
+    tag_id = int(
+        re.search(
+            r'tag_ids=(\d+)">\s*<span><span class="sidebar-tag-dot[^"]*"[^>]*></span>'
+            r"orphan-after-uncheck</span>",
+            page,
+        ).group(1)
+    )
+
+    client.post(f"{library_url}works/{work_id}/tags/{tag_id}/remove")
+
+    after = client.get(library_url).text
+    assert "orphan-after-uncheck" not in after  # 标签池里也没了，不止是卡片上没了
+
+
+def test_ai_panel_shows_this_rounds_ai_tags_with_checkboxes(client):
+    """★ AI 面板里也能看到、也能挑选这次打的标签（2026-11-18 新增），不用
+    再跑去卡片顶部的标签行找——同一个勾选框会在两处各出现一次，aria-label
+    是同一个字符串，所以这里数的是出现次数，不是单纯 in。
+    """
+    _register(client, username="origin5", email="origin5@example.org")
+    work_id = _import_sample(client)
+    library_url = str(client.get("/library").url).replace("http://testserver", "")
+    _create_ai_profile(client)
+    _create_review_templates(client, "速读卡")
+    client.app.dependency_overrides[ai_llm_transport_dependency] = lambda: _review_transport(
+        tags=["shown-in-panel-too"]
+    )
+    client.post(f"{library_url}works/{work_id}/ai-assess")
+
+    text = client.get(library_url).text
+
+    assert text.count('aria-label="保留标签 shown-in-panel-too（AI 贴的）"') == 2
+    assert "本次 AI 标签" in text
+
+
+def test_ai_panel_has_an_inline_add_tag_control(client):
+    """卡片本身之前没有"给这一篇加标签"的内嵌入口，只能先勾选再去工具栏——
+    这次在 AI 面板里补了一个"+"，这里只断言这个控件真的渲染出来、动作路径
+    对——提交效果本身已经有 `test_add_tag_...` 系列测试盯着后端路由。
+    """
+    _register(client, username="origin6", email="origin6@example.org")
+    work_id = _import_sample(client)
+    library_url = str(client.get("/library").url).replace("http://testserver", "")
+
+    text = client.get(library_url).text
+
+    assert f'works/{work_id}/tags/add"' in text
+    assert 'class="ai-tag-add-form"' in text
 
 
 def test_the_facet_panel_can_filter_by_who_did_the_tagging(client):
@@ -3371,7 +3438,7 @@ def test_removing_ai_tags_in_bulk_needs_the_confirm_box(client):
     )
     client.post(f"{library_url}works/{work_id}/ai-assess")
 
-    marked_pill = 'aria-label="AI 贴的">✨</span>by-the-ai'
+    marked_pill = 'aria-label="保留标签 by-the-ai（AI 贴的）"'
 
     unconfirmed = _batch_post(client, library_url, action="remove_ai_tags", work_ids=[work_id])
     assert "无法撤销" in unconfirmed.text

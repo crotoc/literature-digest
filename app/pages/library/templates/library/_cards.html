@@ -12,10 +12,11 @@
 
     它依赖的东西（调用方必须都给上）：
       - `library_page.items`、`slug_and_id`、`only_work_id`
-      - `_macros.html` 的 `author_name` / `filter_qs`、`_state_fields.html` 的
-        `hidden_state`（下面自己 import，所以这个文件单独渲染也成立）
+      - `_macros.html` 的 `author_name` / `filter_qs` / `tag_filter_link`、
+        `_state_fields.html` 的 `hidden_state`（下面自己 import，所以这个
+        文件单独渲染也成立）
 -#}
-{% from "library/_macros.html" import facet_link, item_type_link, author_name, filter_qs with context %}
+{% from "library/_macros.html" import facet_link, item_type_link, author_name, filter_qs, tag_filter_link with context %}
 {% from "library/_state_fields.html" import hidden_state, hidden_filters with context %}
 {% for card in library_page.items %}
         {% set website_id = card.identifiers | selectattr('scheme', 'equalto', 'url') | map(attribute='value') | first %}
@@ -53,10 +54,28 @@
                      所以这里问的是 card.ai_tag_ids 而不是 tag 上的字段。
                      旧数据（加这一列之前的关联）是 unknown，渲染得和手打的
                      一样：分不出来的事不要假装分得出来。 #}
-                  <span class="badge {{ tag_colors.get(tag.id, 'bg-blue-lt') }} chip-removable"{% if tag.id in card.ai_tag_ids %} title="这个标签是 AI 点评贴上的——你自己再贴一次它就算你打的了"{% endif %}>{% if tag.id in card.ai_tag_ids %}<span class="tag-ai-mark" role="img" aria-label="AI 贴的">✨</span>{% endif %}{{ tag.name }}<button type="submit"
+                  {#- AI 贴的标签用"勾选框在前、名字在后"——2026-11-18 用户推翻
+                     2026-11-10 的旧决定（旧决定见下面"AI 标签"触发表单附近的
+                     注释，没有删，留着当历史）。重新要的形状：AI 一次贴好几条，
+                     用户要能一眼看全、挨个取消勾不要的，不是分别找到每条再点一次
+                     ×。取消勾选和点 × 提交的是**同一个表单**（`chip-rm-...`），
+                     后端行为完全没变，只是前端触发方式从「点按钮」换成「取消
+                     勾选」。手打的标签不是"AI 提议"，没有这个勾选语义，保留
+                     原来"名字在前、× 在后"的样子。
+
+                     ★ 2026-11-24 加的：名字本身换成 `tag_filter_link(tag)`
+                     （点一下＝在当前筛选上再加这一个标签，语义和侧栏点标签
+                     不一样——侧栏是整个重置，这里是追加，见 `_macros.html`
+                     那条宏的注释）。链接和后面的勾选框/× 是平级的兄弟节点，
+                     不是互相嵌套，点哪个触发哪个。 -#}
+                  <span class="badge {{ tag_colors.get(tag.id, 'bg-blue-lt') }} chip-removable"{% if tag.id in card.ai_tag_ids %} title="这个标签是 AI 点评贴上的——取消勾选就是不要这一条"{% endif %}>{% if tag.id in card.ai_tag_ids %}<span class="tag-ai-mark" role="img" aria-label="AI 贴的">✨</span><input type="checkbox" class="tag-ai-keep" checked
+                        form="chip-rm-{{ card.work.id }}-t{{ tag.id }}"
+                        onchange="this.form.requestSubmit()"
+                        title="取消勾选＝不要这一条"
+                        aria-label="保留标签 {{ tag.name }}（AI 贴的）">{{ tag_filter_link(tag) }}{% else %}{{ tag_filter_link(tag) }}<button type="submit"
                         class="chip-remove" form="chip-rm-{{ card.work.id }}-t{{ tag.id }}"
                         title="把这篇从标签「{{ tag.name }}」移除"
-                        aria-label="把这篇从标签 {{ tag.name }} 移除">×</button></span>{% endfor %}
+                        aria-label="把这篇从标签 {{ tag.name }} 移除">×</button>{% endif %}</span>{% endfor %}
                 </h3>
                 {# 卡片右上角 ⋯ ——Paperpile 核对下来是「图标 + 文字 + 右侧
                    灰色快捷键」三段式的浮层菜单，分组之间有分隔线。快捷键
@@ -146,6 +165,12 @@
                           title="AI 点评{% if ai_count %}（{{ ai_count }} 节）{% else %}（还没有）{% endif %}"
                           aria-label="AI 点评{% if ai_count %}（{{ ai_count }} 节）{% else %}（还没有）{% endif %}"
                           onclick="__toggleWorkPanel(this)">🤖{% if ai_count %}<span class="work-icon-dot" aria-hidden="true"></span>{% endif %}</button>
+                  {# 聊这篇：真链接（没有 JS 时整页跳到独立聊天页），`data-chat-trigger`
+                     让 index.html 的 JS 把点击拦下来，改成从右边滑出一个抽屉——
+                     聊天需要的历史会话列表+长对话+输入框，卡片内嵌面板（`work-panel`）
+                     那套挤在卡片网格固定宽度里的空间不够，所以不走 `__toggleWorkPanel`。 #}
+                  <a class="work-icon-btn" href="/l/{{ slug_and_id }}/works/{{ card.work.id }}/chat"
+                     data-chat-trigger title="聊这篇" aria-label="聊这篇">💬</a>
                 {% endif %}
                 {% if card.folders %}
                   <span class="work-folder-chips muted">· 📁
@@ -462,10 +487,7 @@
                     </form>
 
                     {#- AI 标签：和上面"AI 点评"**平级**的独立按钮（用户
-                        2026-11-10 点名要的形状——不是把 🤖 图标改成下拉菜单）。
-                        没有"小节"要展示：打完的标签走通常的标签 chip 那一行
-                        （带 ✨ 标记），这里只是触发器 + 结果提示，结果提示由
-                        整页/片段刷新后那条通知横幅负责，不在这个面板里单独画。 -#}
+                        2026-11-10 点名要的形状——不是把 🤖 图标改成下拉菜单）。 -#}
                     <form method="post" class="ai-tag-form" action="/l/{{ slug_and_id }}/works/{{ card.work.id }}/ai-tag">
                       {{ hidden_state() }}
                       <button type="submit" class="btn btn-sm">AI 标签</button>
@@ -473,6 +495,50 @@
                       {% if not ai_tag_template_count %}
                         <span class="muted">还没有启用的标签模板，先去<a href="/settings#ai-tag-templates">设置页</a>建一个</span>
                       {% endif %}
+                    </form>
+
+                    {#- 本次 AI 标签（2026-11-18 新增）：之前这个面板只有触发器，
+                        AI 到底打了啥标签完全看不出来，得去卡片顶部的标签行里找。
+                        现在把这篇当前全部 AI 来源的标签摆进这里，复用顶部那一排
+                        已经存在的 `chip-rm-{work_id}-t{tag_id}` 隐藏表单——勾选框
+                        取消=摘掉，和顶部那颗 ✨ 是同一个控件、同一条底层逻辑，
+                        不是另起一套。取消勾选之后如果这个标签全库再没有别的
+                        文献在用，连标签本身也会被删掉（`domain.tags.
+                        remove_tag_from_work` 的新规则），不进标签池、以后也不会
+                        在下拉/建议里出现——审 AI 的建议，不要就是真的不要。
+                        手动加的标签不在这个挑选范围里：那是自己选的，不是在审
+                        一条被拒绝的 AI 提案，见下面"+"那个独立的手动加标签入口。 -#}
+                    <div class="ai-tags-block">
+                      <strong class="ai-tags-label">本次 AI 标签</strong>
+                      {% set ai_tags = card.tags | selectattr('id', 'in', card.ai_tag_ids) | list %}
+                      {% if ai_tags %}
+                        <div class="ai-tags-list">
+                          {% for tag in ai_tags %}
+                            <label class="ai-tags-item">
+                              <input type="checkbox" class="tag-ai-keep" checked
+                                     form="chip-rm-{{ card.work.id }}-t{{ tag.id }}"
+                                     onchange="this.form.requestSubmit()"
+                                     title="取消勾选＝不要这一条"
+                                     aria-label="保留标签 {{ tag.name }}（AI 贴的）">{{ tag.name }}
+                            </label>
+                          {% endfor %}
+                        </div>
+                      {% else %}
+                        <span class="muted">还没有 AI 标签。</span>
+                      {% endif %}
+                    </div>
+
+                    {#- 手动加标签：卡片本身之前没有这个入口（只能先勾选复选框
+                        再去工具栏"标签▾"下拉操作，对单篇来说很绕）——复用现成的
+                        按名字创建/复用那条路（`features/organizing.
+                        create_tag_and_apply`），放进这个面板和上面 AI 标签挑选
+                        在同一处，"标签管理都在这一块"。 -#}
+                    <form method="post" class="ai-tag-add-form"
+                          action="/l/{{ slug_and_id }}/works/{{ card.work.id }}/tags/add">
+                      {{ hidden_state() }}
+                      <input type="text" name="name" placeholder="＋ 加标签（已有的名字就是选它，新名字就是建它）"
+                             class="form-control form-control-sm" aria-label="加标签">
+                      <button type="submit" class="btn btn-sm btn-ghost-secondary">加</button>
                     </form>
                   </div>
                 {% endif %}

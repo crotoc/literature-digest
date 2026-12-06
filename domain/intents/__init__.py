@@ -2,6 +2,7 @@
 跨轮去重标记。详见 README.md。"""
 
 from domain.intents.contract import (
+    SEARCH_KINDS,
     CandidateDTO,
     DiscoveryRunDTO,
     DiscoveryRunNotFound,
@@ -13,21 +14,29 @@ from domain.intents.contract import (
     create_discovery_run,
     create_intent,
     create_intent_version,
+    delete_candidate,
     delete_intent,
     finish_discovery_run,
+    forget_destination,
     get_discovery_run,
     get_intent,
     get_latest_ready_version,
     is_seen,
     list_candidates,
     list_discovery_runs,
+    list_intent_destination_ids,
     list_intent_versions,
     list_intents,
     mark_seen,
+    set_intent_destinations,
+    set_seen_outcome,
     update_intent,
 )
 
 __all__ = [
+    "forget_destination",
+    "list_intent_destination_ids",
+    "set_intent_destinations",
     "CandidateDTO",
     "DiscoveryRunDTO",
     "DiscoveryRunNotFound",
@@ -35,10 +44,12 @@ __all__ = [
     "IntentNotFound",
     "IntentVersionDTO",
     "IntentVersionNotFound",
+    "SEARCH_KINDS",
     "create_candidate",
     "create_discovery_run",
     "create_intent",
     "create_intent_version",
+    "delete_candidate",
     "delete_intent",
     "finish_discovery_run",
     "get_discovery_run",
@@ -50,5 +61,6 @@ __all__ = [
     "list_intent_versions",
     "list_intents",
     "mark_seen",
+    "set_seen_outcome",
     "update_intent",
 ]

@@ -4,9 +4,8 @@ dispatch() 返回 Dispatched，后续由 features/fulltext 的状态机推进。
 命令原语和流程定义见本模块下方的 Command 类型。
 """
 
-from dataclasses import dataclass
-from typing import Union
 import uuid
+from dataclasses import dataclass
 
 
 @dataclass
@@ -67,7 +66,7 @@ class Dispatched:
     handle: str  # 关联 ID
 
 
-FetchResult = Union[Done, Failed, Dispatched]
+FetchResult = Done | Failed | Dispatched
 
 
 def dispatch(candidate: Candidate, ctx: dict = None) -> FetchResult:
@@ -97,27 +96,3 @@ def dispatch(candidate: Candidate, ctx: dict = None) -> FetchResult:
     # 返回 Dispatched，信号"任务已开始，等待外部推进"
     # features/fulltext 会用这个 handle 关联后续的 observe/upload 回调
     return Dispatched(handle=handle)
-
-
-def next_command(
-    job_context: dict,
-    last_observation: Observation = None,
-) -> Command | None:
-    """
-    根据当前 job 上下文和最后观察，计算下一个命令。
-    
-    本函数是 features/fulltext 状态机与 extension 之间的接口——
-    由状态机决定逻辑，这里只翻译成命令原语。
-    
-    job_context 应包含：
-    - candidates: list[Candidate]
-    - current_candidate_idx: int
-    - observation_count: int
-    - user_action_pending: bool
-    
-    返回 Command 或 None（流程完成或失败）。
-    """
-    # 这个函数的实现逻辑实际上在 features/fulltext 里——
-    # adapter 这层只负责 dispatch() 和命令结构定义。
-    # 由 fulltext 调用时传入已计算好的 command 对象。
-    pass

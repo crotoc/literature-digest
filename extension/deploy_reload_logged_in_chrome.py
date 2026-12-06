@@ -13,7 +13,11 @@
 判据：SW 自己报的 `getManifest().version` 要等于磁盘上那份 manifest 的 version。
 不达到就非零退出——宁可让部署响一声，也不要留一个"文件新了、代码还是旧的"的实例。
 """
-import json, re, sys, time, urllib.request
+import json
+import re
+import sys
+import time
+import urllib.request
 
 CDP = "http://127.0.0.1:9222"
 EXT_NAME = "literature-digest 取件助手"

@@ -1,0 +1,25 @@
+{# 消息气泡列表——整页渲染时传全部消息，`?partial=1` 的 fetch 响应只传
+   这一轮新增的那一两条。两边用同一份模板，不是两个住处。
+
+   助手消息带一个"下载为 .md"按钮：纯前端把这条消息的文本存成 Blob 触发
+   下载（`base.html` 的 `data-chat-download` 委托），不需要模型本身有任何
+   文件生成能力——用户想要的是"能拿到一个文件"，不是"模型会自己生成文件"
+   （2026-11-17，用户提到 DeepSeek 没有 ChatGPT 那个生成文件的功能；其实
+   不需要模型配合，答案文本本身就能存成文件）。 #}
+{% for m in messages %}
+  <div class="chat-message chat-message-{{ m.role }}">
+    <div class="chat-message-role">
+      {% if m.role == "user" %}你{% elif m.role == "assistant" %}助手{% else %}系统{% endif %}
+    </div>
+    <div class="chat-message-content">{{ m.content }}</div>
+    {% if m.citations %}
+      <div class="chat-message-citations muted">
+        来源：{% for c in m.citations %}第{{ c.page }}页{% if not loop.last %}、{% endif %}{% endfor %}
+      </div>
+    {% endif %}
+    {% if m.role == "assistant" %}
+      <button type="button" class="chat-message-download" data-chat-download
+              title="下载这条回答为 .md 文件" aria-label="下载这条回答为 .md 文件">⬇ .md</button>
+    {% endif %}
+  </div>
+{% endfor %}

@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+
+{% block title %}聊「{{ work.title }}」· literature-digest{% endblock %}
+
+{# 独立页面用全高、无 Tabler 默认 `.container` 边距的外壳——这是直接访问
+   `/chat` URL（没有 JS，或分享出去的链接）落地的样子；库内卡片的 💬 入口
+   平时会被 JS 拦下来，改成从右边滑出一个抽屉（见 `library/index.html`），
+   两边渲染的是同一份 `_chat_panel.html`，样子完全一致。 #}
+{% block container_class %}chat-page-shell{% endblock %}
+
+{% block content %}
+  <div class="chat-page-topbar">
+    <a href="/l/{{ slug_and_id }}/">← 返回文库</a>
+  </div>
+  <div data-chat-shell>
+    {% include "library/_chat_panel.html" %}
+  </div>
+{% endblock %}

@@ -12,7 +12,6 @@ Create Date: 2026-11-10 00:00:00.000000
 import sqlalchemy as sa
 from alembic import op
 
-
 revision = 'c4ae0cef9489'
 down_revision = 'a7d4e1b93c08'
 branch_labels = None

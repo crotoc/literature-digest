@@ -15,7 +15,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from domain.tags.models import Tag, TagGroup, TagGroupMember, WorkTag
@@ -55,6 +55,31 @@ def canonical_tag_key(name: str) -> str:
     「`单细胞` 和 `single-cell` 算成了两个」治的就是这一层。
     """
     return re.sub(r"[\s_-]+", "", name.casefold())
+
+
+def canonical_tag_key_aliases(name: str) -> tuple[str, ...]:
+    """`canonical_tag_key` 之上再认一下单复数——AI 打标签 / Zotero 关键词都
+    会出现同一个词的单复数两种写法（`biomarker` / `biomarkers`），而
+    `canonical_tag_key` 刻意只管大小写/空格/连字符，不处理这个。
+
+    只处理结尾加/去掉一个 `s` 或 `es` 这两种最朴素的规则变化，不做词形还原——
+    那需要 NLP，这里宁可漏判（比如 `analysis`/`analyses` 这种不规则变化）
+    也不乱并（比如把两个结尾恰好都是 s 的不同词凑到一起）。
+
+    ★ 用法和 `canonical_tag_key` 不一样：那个函数回答"这两个名字是不是同一个
+    写法"，这个函数回答"**索引**一个已有标签的时候，还应该多认哪几个变体"——
+    调用方拿一个标签的名字算出它的全部 alias，分别当 key 存进索引表，查表时
+    仍然只用候选名字自己的 `canonical_tag_key`（不用再展开候选词的 alias），
+    就能两个方向都对齐上。
+    """
+    key = canonical_tag_key(name)
+    aliases = {key}
+    if key.endswith("es"):
+        aliases.add(key[:-2])
+    if key.endswith("s"):
+        aliases.add(key[:-1])
+    aliases.add(key + "s")
+    return tuple(aliases)
 
 
 # ── 异常 ─────────────────────────────────────────────────────────────────
@@ -727,11 +752,28 @@ def add_tag_to_work(
 
 
 def remove_tag_from_work(db: Session, *, work_id: int, tag_id: int) -> None:
+    """摘掉一条 work↔tag 关联。
+
+    ★ **AI 贴的标签被拒绝时，顺手判断要不要把标签本身也丢掉**：这条关联
+    是 `origin="ai"`、而且摘掉之后这个标签在全库再没有别的文献在用，就把
+    标签本身一起删掉——不进标签库，以后也不会在下拉/建议里出现。这是"审
+    AI 的建议、不要就是真的不要"该有的样子，和手动标签摘关联、标签本身
+    保留是两条不同的规则（手动标签是自己选的，不是在审一条被拒绝的提案）。
+    `origin="ai"` 全仓只有两处会写（`features.ai_enrichment` 的
+    `review_work`/`tag_work`），所以这条判断不会误伤手动标签，也不影响
+    批量"撤销 AI 标签"那个按钮（它走的是另一个函数
+    `remove_ai_tags_from_work`，故意保留标签本身当安全网，没有改）。
+    """
     row = db.scalar(select(WorkTag).where(WorkTag.work_id == work_id, WorkTag.tag_id == tag_id))
     if row is None:
         raise WorkTagNotFound(f"文献 {work_id} 没有打标签 {tag_id}")
+    origin = row.origin
     db.delete(row)
     db.flush()
+    if origin == "ai":
+        still_used = db.scalar(select(WorkTag.id).where(WorkTag.tag_id == tag_id).limit(1))
+        if still_used is None:
+            delete_tag(db, tag_id)
 
 
 def list_tags_for_work(db: Session, work_id: int, *, include_disabled: bool = False) -> list[TagDTO]:
@@ -771,6 +813,24 @@ def list_work_ids_for_tag(db: Session, tag_id: int) -> list[int]:
     """
     rows = db.scalars(select(WorkTag.work_id).where(WorkTag.tag_id == tag_id).order_by(WorkTag.created_at))
     return list(rows)
+
+
+def count_works_by_tag(db: Session, *, library_id: int) -> dict[int, int]:
+    """整个库的「标签 → 挂了多少篇文献」，**一条查询**。
+
+    和 `list_tag_group_ids`/`list_group_member_ids` 同一个理由：标签池是整页
+    渲染的一部分，一个标签一次 `len(list_work_ids_for_tag(...))` 就是 N+1——
+    标签多的库（几百条）这样跑一次设置页/文献库页就是几百条往返，是实测
+    撞到的真实卡顿来源，不是假设。
+
+    一篇文献没挂的标签**不在返回的字典里**（调用方用 `.get(tag.id, 0)`）。
+    """
+    rows = db.execute(
+        select(WorkTag.tag_id, func.count(WorkTag.id))
+        .where(WorkTag.library_id == library_id)
+        .group_by(WorkTag.tag_id)
+    )
+    return {tag_id: count for tag_id, count in rows}
 
 
 def list_work_ids_for_group(db: Session, group_id: int) -> list[int]:

@@ -20,11 +20,10 @@ Create Date: 2026-10-20 10:08:48.288101
 """
 import json
 
-from alembic import op
 import sqlalchemy as sa
+from alembic import op
 
 from caps.bibformats import Person, authors_search_text
-
 
 revision = '3ef0a265d66a'
 down_revision = '91da07542e96'

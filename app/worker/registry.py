@@ -22,12 +22,14 @@ from dataclasses import dataclass, field
 from sqlalchemy.orm import Session
 
 from app.shell.deps import blob_store
+from app.worker.intent_pipeline import JOB_KIND_RUN_INTENT, RUN_INTENT_TRANSITIONS, run_intent_pipeline_job
 from domain.jobs import JobDTO
 from features.ai_enrichment import (
     BULK_ASSESS_TRANSITIONS,
     BULK_TAG_TRANSITIONS,
     JOB_KIND_BULK_ASSESS,
     JOB_KIND_BULK_TAG,
+    resolve_ai_profile,
     run_bulk_review_job,
     run_bulk_tag_job,
 )
@@ -40,6 +42,16 @@ from features.metadata_lookup import (
     BULK_REFRESH_TRANSITIONS,
     JOB_KIND_BULK_REFRESH_METADATA,
     run_bulk_refresh_job,
+)
+from features.pdf_index import (
+    BULK_INDEX_TRANSITIONS,
+    JOB_KIND_BULK_INDEX,
+    run_bulk_index_job,
+)
+from features.tag_grouping import (
+    JOB_KIND_PROPOSE,
+    PROPOSE_TRANSITIONS,
+    run_propose_job,
 )
 from features.uploading import (
     JOB_KIND_RENAME,
@@ -104,6 +116,31 @@ def _run_bulk_fulltext(db: Session, job: JobDTO) -> None:
     for outcome in result.outcomes:
         rename_attachment_to_template(db, outcome.attachment_id, account_id=job.account_id)
     db.commit()
+
+
+def _run_bulk_pdf_index(db: Session, job: JobDTO) -> None:
+    """★ `blob_store` 只有在这一层才拿得到——理由和 `_run_bulk_fulltext` 顶部
+    说明的第 1 条完全一样（worker 不是路由，没法 `Depends`；`features/pdf_index`
+    不许 import `app/`）。用的是同一个单例，不是第二个装配点。
+
+    和 `_run_bulk_fulltext` 不同的是：这里**没有**第 2 条理由（跨 feature 组合）
+    ——`run_bulk_index_job` 本身就是最终结果，不需要再调别的 feature 接着处理，
+    所以这段胶水比那边短。
+    """
+    run_bulk_index_job(db, job, blob_store=blob_store())
+
+
+def _run_tag_grouping_propose(db: Session, job: JobDTO) -> None:
+    """★ `resolve_ai_profile` 只有在这一层才拿得到——它是 `features.ai_enrichment`
+    的函数，`features/tag_grouping` 不能 import 它（lint 规则 4：features 之间
+    零互依赖）。`enqueue_propose` 只把 `connection_id` 存进 payload，真正解析
+    成 provider/model/api_key/base_url 这一步，只能放在这层能同时认识两个
+    feature 的胶水里——和 `_run_bulk_fulltext` 顶部说明的第 2 条（跨 feature
+    组合只有 app 层能做）同一个道理。
+    """
+    payload = job.payload or {}
+    provider, model, base_url, api_key = resolve_ai_profile(db, int(payload["connection_id"]))
+    run_propose_job(db, job, provider=provider, model=model, api_key=api_key, base_url=base_url)
 
 
 def _build(handlers: tuple[Handler, ...]) -> dict[str, Handler]:
@@ -179,6 +216,30 @@ _TABLE: tuple[Handler, ...] = (
         timeout_seconds=3600,
     ),
     Handler(
+        kind=JOB_KIND_BULK_INDEX,
+        run=_run_bulk_pdf_index,
+        transitions=BULK_INDEX_TRANSITIONS,
+        # 一篇是本地 CPU 活（pypdf 抽文本 + 写 SQLite），没有网络、没有 LLM
+        # 调用，比这张表里其它几个 handler 快一个数量级。30 分钟是"再长就肯定
+        # 是卡住了"那条线（比如一份几千页的畸形 PDF 把 pypdf 拖死），不是预算。
+        # ★ 必须 < `loop.LEASE_SECONDS`（3900），否则一条正常但很慢的 job 会被
+        #   这个进程自己的扫租约标成 `worker_lost`（test_every_handler_fits_
+        #   inside_the_lease 钉着）。
+        timeout_seconds=1800,
+    ),
+    Handler(
+        kind=JOB_KIND_RUN_INTENT,
+        run=run_intent_pipeline_job,
+        transitions=RUN_INTENT_TRANSITIONS,
+        # discovery 两次 HTTP 调用（几秒）+ 最多 candidate_limit（默认 40）条
+        # 候选各一次判相关性的 LLM 调用（几秒到几十秒）——和
+        # JOB_KIND_BULK_ASSESS 同一个数量级，照抄它的上限。
+        # ★ 必须 < `loop.LEASE_SECONDS`（3900），否则一条正常但很慢的 job 会被
+        #   这个进程自己的扫租约标成 `worker_lost`（test_every_handler_fits_
+        #   inside_the_lease 钉着）。
+        timeout_seconds=3600,
+    ),
+    Handler(
         kind=JOB_KIND_RENAME,
         run=run_rename_job,
         transitions=RENAME_TRANSITIONS,
@@ -186,6 +247,18 @@ _TABLE: tuple[Handler, ...] = (
         # （字节按 digest 存，改名不碰字节）。一个账号上万个附件也是分钟级。
         # 10 分钟是"再长就肯定是卡住了"那条线，不是预算。
         timeout_seconds=600,
+    ),
+    Handler(
+        kind=JOB_KIND_PROPOSE,
+        run=_run_tag_grouping_propose,
+        transitions=PROPOSE_TRANSITIONS,
+        # 一次提案是一次 LLM 调用，但提示词是整个标签池（可以到几百条），
+        # 实测几十秒到接近两分钟；比单篇点评/打标签慢一个量级，但量级上限
+        # 仍然摸得到，照抄 JOB_KIND_BULK_ASSESS 的上限。
+        # ★ 必须 < `loop.LEASE_SECONDS`（3900），否则一条正常但很慢的 job
+        #   会被这个进程自己的扫租约标成 `worker_lost`
+        #   （test_every_handler_fits_inside_the_lease 钉着）。
+        timeout_seconds=3600,
     ),
 )
 

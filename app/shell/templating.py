@@ -51,8 +51,30 @@ def local_time(moment: datetime | None, fmt: str = "%m-%d %H:%M") -> str:
     return moment.replace(tzinfo=UTC).astimezone(zone).strftime(fmt)
 
 
+_STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
+
+
+def static_version(filename: str) -> str:
+    """给静态文件 URL 加的 `?v=`——按内容改没改来定，不是按部署时间。
+
+    没有这个的话浏览器自己决定要不要信任缓存的那份 `app.css`：这里的
+    `/static/app.css` 响应没给 `Cache-Control`，大部分浏览器正常刷新
+    （不是强制刷新）会直接用缓存、连条件请求都不发，结果是"服务端早就
+    改好了，页面上愣是看不出来"——2026-12-04 调大 AI 提案面板尺寸时真的
+    撞上了这个。用文件 mtime 当版本号：文件没变，这串数字不变，正常刷新
+    照常用缓存（没坏），文件一变，URL 跟着变成一个新地址，浏览器没见过
+    这个 URL，只能去问服务端要新的。
+    """
+    try:
+        mtime = (_STATIC_DIR / filename).stat().st_mtime
+    except OSError:
+        return "0"
+    return str(int(mtime))
+
+
 templates = Jinja2Templates(directory=_search_paths())
 #: 模板里写 `{{ 某个时间 | local_time }}`。和上面那个函数是同一份实现——
 #: 服务端拼句子（比如设置页那条「上次成功 …」要同时给整页和轮询接口用）时
 #: 直接调函数，模板里就用这个过滤器。
 templates.env.filters["local_time"] = local_time
+templates.env.globals["static_version"] = static_version

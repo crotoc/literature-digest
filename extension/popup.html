@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>literature-digest</title>
+    <style>
+      /* 弹窗这扇"窗口"本身有 Chrome 定的高度上限——内容比它还高的时候，
+         要靠页面自己能滚才摸得到下面的标签区（用户反馈"点评小节撑高之后
+         标签不见了"，根因是这里原来没显式打开滚动，不是撑高本身的问题，
+         所以小节框可以放心往高了调）。 */
+      html, body { overflow-y: auto; }
+      body {
+        font: 13px/1.5 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+        margin: 0;
+        padding: 10px 12px;
+        width: 280px;
+        color: #1f2d3d;
+        background: #ffffff;
+        transition: width 0.1s ease;
+      }
+      /* AI 点评/标签面板东西比主菜单多（小节编辑框+标签清单+加标签行），
+         280px 挤在一起——打开这个面板时加宽，回主菜单再变回去。 */
+      body.ld-wide { width: 420px; }
+      h1 {
+        font-size: 0.95rem;
+        margin: 0 0 0.5rem;
+        display: flex;
+        align-items: center;
+        gap: 0.4rem;
+      }
+      .ld-row {
+        display: block;
+        width: 100%;
+        text-align: left;
+        margin-top: 6px;
+        padding: 5px 8px;
+        border: 1px solid #d7dde3;
+        border-radius: 5px;
+        cursor: pointer;
+        font: inherit;
+        color: #1f2d3d;
+        background: #eef4ff;
+        box-sizing: border-box;
+      }
+      .ld-row.ld-muted {
+        background: #f6f8fa;
+      }
+      .ld-row:hover {
+        filter: brightness(0.96);
+      }
+      #status {
+        margin-top: 8px;
+        color: #667382;
+        white-space: pre-wrap;
+        min-height: 1.2em;
+      }
+      .hint {
+        margin-top: 10px;
+        font-size: 0.78rem;
+        color: #8795a1;
+      }
+      .ld-settings-link {
+        display: block;
+        margin-top: 10px;
+        font-size: 0.78rem;
+        color: #2563eb;
+        cursor: pointer;
+        text-decoration: underline;
+      }
+      .ld-tag-list {
+        max-height: 160px;
+        overflow-y: auto;
+        border: 1px solid #d7dde3;
+        border-radius: 5px;
+        padding: 4px 6px;
+        margin-top: 4px;
+        background: #f6f8fa;
+      }
+      .ld-tag-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 3px 0;
+      }
+      .ld-tag-row .ld-tag-ai {
+        font-size: 0.85em;
+      }
+      .ld-tag-row .ld-tag-name {
+        flex: 1;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+    </style>
+  </head>
+  <body>
+    <h1 id="title">literature-digest</h1>
+    <div id="buttons"></div>
+    <div id="status"></div>
+    <a class="ld-settings-link" id="openOptions">⚙ 设置（服务器地址 / 令牌 / Telegram）</a>
+    <script src="popup.js"></script>
+  </body>
+</html>

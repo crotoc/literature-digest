@@ -682,6 +682,20 @@ def test_a_plain_word_searches_more_than_the_title(db):
     assert _titles(db, "mitochondri") == ["Alpha", "Beta"]
 
 
+def test_a_bare_pmid_or_doi_matches_the_identifier_table(db):
+    """PMID/DOI 存在 `work_identifiers` 这张附属表上，不是 `Work` 的列——
+    用户直接把 PMID 粘进搜索框（不打 `pmid:` 字段限定）必须能搜到，不能因为
+    这串数字不在 title/author/journal/abstract 等列上就 0 条结果。"""
+    has_pmid = _rich(db, title="Has a pmid")
+    add_identifier(db, library_id=LIBRARY, work_id=has_pmid.id, scheme="pmid", value="37453419")
+    has_doi = _rich(db, title="Has a doi")
+    add_identifier(db, library_id=LIBRARY, work_id=has_doi.id, scheme="doi", value="10.1038/s41586-023-0001")
+    _rich(db, title="No identifier")
+
+    assert _titles(db, "37453419") == ["Has a pmid"]
+    assert _titles(db, "10.1038/s41586-023-0001") == ["Has a doi"]
+
+
 def test_author_can_be_searched_by_name(db):
     from caps.bibformats import Person
 

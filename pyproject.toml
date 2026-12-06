@@ -1,6 +1,6 @@
 [project]
 name = "literature-digest-v2"
-version = "0.1.0"
+version = "0.2.0b1"
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.115",
@@ -19,6 +19,7 @@ dependencies = [
     "pypdf>=5.1",
     "httpx>=0.28",
     "apscheduler>=3.11",
+    "apprise>=1.9",
 ]
 
 [project.optional-dependencies]
@@ -32,7 +33,7 @@ testpaths = ["caps", "domain", "adapters", "features", "app", "tests"]
 python_files = ["test_*.py"]
 
 [tool.ruff]
-line-length = 110
+line-length = 120
 target-version = "py312"
 
 [tool.ruff.lint]
@@ -41,4 +42,14 @@ select = ["E", "F", "I", "UP", "B"]
 # 重新解析，不是会被意外共享的可变默认值），B008 不认识这个例外，这里显式
 # 放行，不是关掉整条规则。
 [tool.ruff.lint.flake8-bugbear]
-extend-immutable-calls = ["fastapi.Depends", "fastapi.Query", "fastapi.Form"]
+extend-immutable-calls = ["fastapi.Depends", "fastapi.Query", "fastapi.Form", "fastapi.File"]
+
+# 行长度只管业务代码。测试里的长断言/长中文字符串、历史迁移（已发布，不改）、
+# 一次性脚本拆行只会让 diff 变吵，不提高可读性。
+[tool.ruff.lint.per-file-ignores]
+"**/tests/**" = ["E501", "F841", "UP031"]
+"migrations/versions/*" = ["E501", "UP031"]
+"extension/*.py" = ["E501", "B007", "UP031"]
+"scripts/*.py" = ["E702", "E501"]
+# FastAPI 的 `list[UploadFile] = []` 由框架按请求新建，不是共享的可变默认值。
+"app/pages/library/routes_attachments.py" = ["B006"]

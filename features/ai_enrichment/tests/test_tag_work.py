@@ -10,6 +10,7 @@ from domain.tags import create_tag, list_tags_for_work, set_tag_enabled
 from domain.usage import get_usage
 from domain.works import create_work, list_provenance, update_work
 from features.ai_enrichment import (
+    MAX_NEW_TAGS_PER_CALL,
     NO_SELECTED_TAG_TEMPLATE_ERROR,
     NO_TAG_TEMPLATE_ERROR,
     AiEnrichmentError,
@@ -197,4 +198,77 @@ def test_an_empty_tag_pool_adds_no_dangling_instruction(db, library_id):
 
     prompt = "\n".join(m["content"] for m in seen["sent"]["messages"])
     assert "库里已经在用的标签" not in prompt
-    assert "优先从下面" not in prompt
+
+
+# ── 新标签上限（2026-11-30）───────────────────────────────────────────────
+#
+# 库里已有标签的提示词只是请求，不是强制——真实账号撞到过 74% 的标签只挂过
+# 1 篇文献，就是软提示没拦住的结果。这里补一道硬闸：复用已有标签不限数量，
+# 但真正新造的最多 `MAX_NEW_TAGS_PER_CALL` 个，超额按模型给的顺序丢弃。
+
+
+def test_new_tags_beyond_the_cap_are_dropped_but_reused_ones_are_not(db, library_id):
+    work = create_work(db, library_id=library_id, title="T")
+    create_tag(db, library_id=library_id, name="reused")
+    _tag_template(db, "主题")
+    profile = _profile(db)
+    new_names = [f"brand-new-{i}" for i in range(MAX_NEW_TAGS_PER_CALL + 2)]
+
+    result = _tag(
+        db, library_id, work.id, profile,
+        _openai_transport({"tags": ["reused", *new_names]}),
+    )
+
+    assert "reused" in result.tags
+    kept_new = [name for name in result.tags if name != "reused"]
+    assert kept_new == new_names[:MAX_NEW_TAGS_PER_CALL]
+    for dropped in new_names[MAX_NEW_TAGS_PER_CALL:]:
+        assert dropped not in result.tags
+
+
+def test_the_prompt_states_the_new_tag_cap(db, library_id):
+    work = create_work(db, library_id=library_id, title="T")
+    _tag_template(db, "主题")
+    profile = _profile(db)
+    seen: dict = {}
+
+    _tag(db, library_id, work.id, profile, _capture_transport({"tags": ["x"]}, seen))
+
+    prompt = "\n".join(m["content"] for m in seen["sent"]["messages"])
+    assert f"最多 {MAX_NEW_TAGS_PER_CALL} 个" in prompt
+
+
+def test_only_the_most_used_existing_tags_reach_the_prompt(db, library_id):
+    """提示词里的「库里已有的标签」只列最常用的前 30 个——标签多的库全列的话
+    这段提示词随标签数线性变长，而且让模型自己从几百个里挑，效果反而更差。
+
+    ★ 名字刻意反着排字母序（最常用的那个叫 `zzz-popular`，冷门的都叫
+    `aaa-rare-*`）：这样"它进了前 30"只能是因为挂文献数排序生效，不会被
+    "恰好字母序也靠前"这个巧合掩盖住。
+    """
+    from domain.tags import add_tag_to_work
+
+    popular = create_tag(db, library_id=library_id, name="zzz-popular")
+    for i in range(5):
+        host = create_work(db, library_id=library_id, title=f"popular host {i}")
+        add_tag_to_work(db, library_id=library_id, work_id=host.id, tag_id=popular.id)
+    for i in range(32):
+        rare = create_tag(db, library_id=library_id, name=f"aaa-rare-{i:02d}")
+        rare_work = create_work(db, library_id=library_id, title=f"rare host {i}")
+        add_tag_to_work(db, library_id=library_id, work_id=rare_work.id, tag_id=rare.id)
+
+    work = create_work(db, library_id=library_id, title="T")
+    _tag_template(db, "主题")
+    profile = _profile(db)
+    seen: dict = {}
+
+    _tag(db, library_id, work.id, profile, _capture_transport({"tags": ["x"]}, seen))
+
+    prompt = "\n".join(m["content"] for m in seen["sent"]["messages"])
+    assert "zzz-popular" in prompt
+    # 挂文献数一样（都是 1）的 32 个冷门标签里，按名字排序垫底的那几个挤不进
+    # 剩下的 29 个名额（1 个名额给了 zzz-popular）。
+    assert "aaa-rare-29" not in prompt
+    assert "aaa-rare-30" not in prompt
+    assert "aaa-rare-31" not in prompt
+    assert "aaa-rare-00" in prompt

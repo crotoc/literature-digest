@@ -396,3 +396,16 @@ class TestDecodeEntryName:
 
     def test_an_ascii_name_is_unaffected_either_way(self):
         assert decode_entry_name(zipfile.ZipInfo("files/1/x.pdf")) == "files/1/x.pdf"
+
+
+def test_compresslevel_is_actually_applied():
+    """`compresslevel` 以前被接收后直接丢掉（传 ZipInfo 给 open 时 ZipFile 的等级不生效）。"""
+    import io
+
+    payload = (b"literature digest " * 4000)
+    sizes = {}
+    for level in (1, 9):
+        buffer = io.BytesIO()
+        write_zip_to(buffer, [entry("a.txt", payload)], compresslevel=level)
+        sizes[level] = len(buffer.getvalue())
+    assert sizes[9] < sizes[1]

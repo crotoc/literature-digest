@@ -5,7 +5,6 @@
 """
 
 from dataclasses import dataclass
-from typing import Union
 
 from caps.fileprobe import FileProbeError, UnsupportedMediaType, check_upload
 from caps.httpfetch import HttpFetchError, fetch
@@ -21,7 +20,7 @@ class Failed:
     reason: str
 
 
-FetchResult = Union[Done, Failed]
+FetchResult = Done | Failed
 
 
 def fetch_pdf(

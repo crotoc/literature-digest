@@ -175,7 +175,9 @@ else
           #   app/api/extension 这个"第二个客户端"没被一起挪开，它自己 import
           #   不动、连带拖垒全部页面测试，表现成一串看不懂的 FAIL。
           #   app/worker/ 是**第三个客户端**（后台进程），同一个坑。
-          #   注意它和 app/pages/<x> 形状不同：worker 只有一个目录、不按子目录
+          #   app/bot/（命令机器人，独立进程）是**第四个客户端**，同一个坑（2026-12-04 加）：
+#   它直接 import features.chat_delivery 等，不一起挪开就收集失败。
+#   注意它和 app/pages/<x> 形状不同：worker 只有一个目录、不按子目录
           #   分，所以 sed 那边单独一条规则把它整段收成 `app/worker`。
           # 了无关模块"。所以这里再搜一层：对每个刚找到的 features/<x>
           # 依赖方，再找直接 import 它的 app/pages/<y>，一并加入要挪开的
@@ -185,8 +187,8 @@ else
             dep_modpath=$(printf '%s' "$dep" | tr '/' '.')
             dep_modpath_re=$(printf '%s' "$dep_modpath" | sed 's/\./\\./g')
             page_dependents=$(grep -rlE "(from|import)[[:space:]]+${dep_modpath_re}\\b" --include='*.py' \
-                                 app/pages/ app/api/ app/worker/ 2>/dev/null \
-                               | sed -E 's#^(app/pages|app/api)/([^/]+)/.*#\1/\2#; s#^app/worker/.*#app/worker#' | sort -u)
+                                 app/pages/ app/api/ app/worker/ app/bot/ 2>/dev/null \
+                               | sed -E 's#^(app/pages|app/api)/([^/]+)/.*#\1/\2#; s#^app/(worker|bot)/.*#app/\1#' | sort -u)
             dependents="$dependents $page_dependents"
           done
           dependents=$(printf '%s\n' $dependents | sort -u)
@@ -202,17 +204,60 @@ else
           modpath=$(printf '%s' "${t%/}" | tr '/' '.')
           modpath_re=$(printf '%s' "$modpath" | sed 's/\./\\./g')
           dependents=$(grep -rlE "(from|import)[[:space:]]+${modpath_re}\\b" --include='*.py' \
-                         app/pages/ app/api/ app/worker/ 2>/dev/null \
-                       | sed -E 's#^(app/pages|app/api)/([^/]+)/.*#\1/\2#; s#^app/worker/.*#app/worker#' | sort -u)
+                         app/pages/ app/api/ app/worker/ app/bot/ 2>/dev/null \
+                       | sed -E 's#^(app/pages|app/api)/([^/]+)/.*#\1/\2#; s#^app/(worker|bot)/.*#app/\1#' | sort -u)
           ;;
       esac
+      # app/shell/ 里有两个「跨入口共享的业务装配」单文件模块（不是公共管线）：
+      # push_routing.py（推送路由，worker 和 REST 共用）、work_chat.py（聊文献）。它们直接
+      # import features/adapters，而 app/worker、app/pages、app/api、app/bot 又 import 它们——
+      # 只按「谁直接 import 被删对象」找依赖方会漏掉这一层（2026-12-04：把推送逻辑从 worker
+      # 抽到 shell 之后，删 chat_delivery 时 worker 不再被识别为依赖方，收集失败）。
+      # 所以：这两个文件若 import 了被删对象（或它的 features/domain 依赖方），连同 import
+      # 了它们的客户端目录一起挪开。deps.py/testing.py 等公共管线不在此列。
+      probe_re="(from|import)[[:space:]]+(${modpath_re}"
+      for dep in $dependents; do
+        case "$dep" in
+          features/*|domain/*) probe_re="${probe_re}|$(printf '%s' "$dep" | tr '/' '.' | sed 's/\./\\./g')" ;;
+        esac
+      done
+      probe_re="${probe_re})\\b"
+      for sf in app/shell/push_routing.py app/shell/work_chat.py; do
+        [ -f "$sf" ] || continue
+        if grep -qE "$probe_re" "$sf"; then
+          sf_re=$(printf '%s' "${sf%.py}" | tr '/' '.' | sed 's/\./\\./g')
+          more=$(grep -rlE "(from|import)[[:space:]]+${sf_re}\\b" --include='*.py' \
+                   app/pages/ app/api/ app/worker/ app/bot/ 2>/dev/null \
+                 | sed -E 's#^(app/pages|app/api)/([^/]+)/.*#\1/\2#; s#^app/(worker|bot)/.*#app/\1#' | sort -u)
+          dependents="$dependents $sf $more"
+        fi
+      done
+      dependents=$(printf '%s\n' $dependents | sort -u)
+      # 客户端之间也会互相 import（app/pages/activity、app/api/v1/exe.py 用 app.worker 的东西，
+      # app/pages/settings 用 app.bot.config）。某个客户端因为依赖被删对象而被挪开之后，
+      # import 了它的别的客户端也得一起挪开，否则它们的顶层 import 会炸，被误判成「删这个
+      # 对象波及了无关模块」。递归几轮到不再增加为止（2026-12-04）。
+      for _round in 1 2 3; do
+        for dep in $dependents; do
+          case "$dep" in
+            app/worker|app/bot|app/pages/*|app/api/*) ;;
+            *) continue ;;
+          esac
+          dep_re=$(printf '%s' "$dep" | tr '/' '.' | sed 's/\./\\./g')
+          more=$(grep -rlE "(from|import)[[:space:]]+${dep_re}\\b" --include='*.py' \
+                   app/pages/ app/api/ app/worker/ app/bot/ 2>/dev/null \
+                 | sed -E 's#^(app/pages|app/api)/([^/]+)/.*#\1/\2#; s#^app/(worker|bot)/.*#app/\1#' | sort -u)
+          dependents="$dependents $more"
+        done
+        dependents=$(printf '%s\n' $dependents | sort -u)
+      done
       mv "$t" "$stash/" 2>/dev/null || continue
       if [ -n "$test_counterpart" ]; then
         mv "$test_counterpart" "$stash/$(basename "$test_counterpart")"
       fi
       moved_dependents=""
       for dep in $dependents; do
-        [ -d "$dep" ] || continue
+        [ -e "$dep" ] || continue
         dep_stash="$stash/$(printf '%s' "$dep" | tr '/' '_')"
         mv "$dep" "$dep_stash"
         moved_dependents="$moved_dependents $dep:$dep_stash"

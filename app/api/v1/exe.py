@@ -56,11 +56,23 @@ from app.api.v1.errors import as_http
 from app.api.v1.libraries import resolve_library
 from app.api.v1.works import ItemIn, ItemType, add_works_from_items, item_type_of
 from app.shell.deps import (
+    ai_llm_resolve,
+    ai_llm_transport,
     blob_store,
     db,
     metadata_lookup_transport,
+    telegram_transport,
 )
+from app.shell.push_routing import resolve_destinations
+from app.shell.work_chat import chat_turn
+from app.worker.intent_pipeline import enqueue_run_intent
 from caps.bibformats import SUPPORTED_FORMATS
+from domain.chat_threads import (
+    ChatThreadNotFound,
+    create_thread,
+    get_thread,
+    rename_thread,
+)
 from domain.folders import (
     delete_folder,
     ensure_folder_path,
@@ -69,24 +81,54 @@ from domain.folders import (
     move_folder,
     resolve_folder_path,
 )
-from domain.intents import list_intents
+from domain.intents import (
+    SEARCH_KINDS,
+    create_intent,
+    list_intent_destination_ids,
+    list_intents,
+    set_intent_destinations,
+)
 from domain.jobs import JobDTO, get_job
 from domain.libraries import list_libraries_for_account, list_members
+from domain.rooms import (
+    KIND_CHAT,
+    KIND_INTENT,
+    forget_room,
+    get_room,
+    list_rooms,
+    set_room,
+)
+from domain.schedules import get_schedule, upsert_schedule
 from domain.tags import list_tags
 from domain.works import find_by_identifier, get_work, metadata_field_count
+from features.ai_chat import AiChatError, summarize_thread
 from features.ai_enrichment import (
     NO_AI_PROFILE_ERROR,
     AiEnrichmentError,
     default_ai_profile_id,
     enqueue_bulk_review,
+    enqueue_bulk_tag,
+    resolve_ai_profile,
 )
 from features.annotating import get_work_note, set_work_note
+from features.chat_delivery import (
+    APPRISE_CONNECTION_KIND,
+    TELEGRAM_CONNECTION_KIND,
+    TelegramError,
+    TelegramNotConfigured,
+    create_topic_for_destination,
+    default_push_destinations,
+    delete_topic_for_destination,
+    destination_purposes,
+    list_destinations,
+    list_push_targets,
+)
 from features.dedupe_review import (
     bulk_dismiss_candidates,
     list_pending_candidates,
     merge_works,
 )
-from features.discovery import IntentDisabled, NoReadyQuery, run_discovery
+from features.discovery import IntentDisabled, NoReadyQuery
 from features.exporting import (
     FORMAT_CONTENT_TYPES,
     FORMAT_EXTENSIONS,
@@ -117,6 +159,8 @@ from features.organizing import (
     create_tag_and_apply,
     purge_works,
 )
+from features.pdf_index import enqueue_bulk_index
+from features.query_planner import compile_intent_query
 from features.uploading import enqueue_rename_to_template
 
 router = APIRouter()
@@ -157,12 +201,25 @@ class Ctx:
     ★ `lookup_resolve` 2026-10-29 **删掉了**：`refresh` 排队之后那段 I/O 发生在
     worker 里，这一层再没有人读它。一个没人读的依赖比没有依赖糟——路由仍然声明
     它、它仍然被构造，而读它的人已经不存在了，于是下一个人会以为这里还管着它。
+
+    `ai_transport`/`ai_resolve`：`mkintent` 编译检索式要同步打一次 LLM
+    （和 `_run_discover` 不同——`enqueue_run_intent` 本身不联网，判相关性
+    那部分留给 worker），用的是 `app/shell/deps.ai_llm_transport`，不是
+    `lookup_transport`（那个是 Crossref/PubMed 的边界）。两条边界各自在
+    测试里都默认是"确定性失败"，混用的话查起来会以为是另一条边界的问题。
+
+    `telegram_transport`：`mktopic` 建 intent 专属话题要同步打一次
+    Telegram Bot API（`createForumTopic`），第三条独立边界，同样默认
+    "确定性失败"。
     """
 
     session: Session
     account_id: int
     blob_store: Any
     lookup_transport: Any
+    ai_transport: Any
+    ai_resolve: Any
+    telegram_transport: Any
 
 
 @dataclass(frozen=True)
@@ -892,6 +949,62 @@ def _run_review(ctx: Ctx, p: ReviewParams) -> Any:
     return _batch_out(job, total=len(work_ids))
 
 
+# ── cmd: aitag（AI 自动打标签，排队跑）──────────────────────────────────────
+
+
+class AiTagParams(SelectorParams):
+    pass
+
+
+def _run_aitag(ctx: Ctx, p: AiTagParams) -> Any:
+    """让 AI 给选中的文献打标签——**排进队列，立刻返回**（`review` 的标签版，同一个
+    理由：一篇几秒到几十秒的 LLM 调用）。和 `tag`（你自己指定标签名）是两个问题。
+
+    用哪个 AI 连接、用哪些标签模板由账号设置回答，不收参数；配置错（没连接、没勾
+    标签模板）当场 409，不排队——和 `review` 同一条规矩。
+    """
+    resolved = resolve_library(ctx.session, ctx.account_id, p.library)
+    work_ids = _select_works(ctx.session, library_id=resolved.id, p=p)
+    if not work_ids:
+        raise HTTPException(status_code=400, detail="这个条件没选中任何文献——先用 cmd=ls 看看选中了谁")
+    connection_id = default_ai_profile_id(ctx.session, account_id=ctx.account_id)
+    if connection_id is None:
+        raise HTTPException(status_code=409, detail=NO_AI_PROFILE_ERROR)
+    try:
+        with as_http():
+            job = enqueue_bulk_tag(
+                ctx.session, account_id=ctx.account_id, library_id=resolved.id,
+                work_ids=work_ids, connection_id=connection_id,
+            )
+    except AiEnrichmentError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    return _batch_out(job, total=len(work_ids))
+
+
+# ── cmd: index（PDF 正文建索引；排队跑，这期没有界面入口，只有这条）──────────
+
+
+class IndexParams(SelectorParams):
+    pass
+
+
+def _run_index(ctx: Ctx, p: IndexParams) -> Any:
+    """把一批文献的 PDF 正文**排进队列**建索引——`features/pdf_index`（E6
+    第一期）目前唯一的触发入口，这期不做网页界面（④.1，见分支 PLAN）。
+
+    和 `review`/`refresh` 不一样，这里没有"配置错当场拒"那一步：索引不依赖
+    任何外部连接，没有东西可以提前校验失败。没有主 PDF 的那几篇逐条
+    `skipped`，不是整条请求的错——用 `cmd=job` 轮询看 `counts`。
+    """
+    resolved = resolve_library(ctx.session, ctx.account_id, p.library)
+    work_ids = _select_works(ctx.session, library_id=resolved.id, p=p)
+    with as_http():
+        job = enqueue_bulk_index(
+            ctx.session, account_id=ctx.account_id, library_id=resolved.id, work_ids=work_ids,
+        )
+    return _batch_out(job, total=len(work_ids))
+
+
 # ── cmd: dups / dismiss（去重候选）──────────────────────────────────────────
 
 
@@ -1210,6 +1323,232 @@ def _run_note_set(ctx: Ctx, p: NoteSetParams) -> Any:
             "note": note.content if note else None}
 
 
+# ── cmd: chat / chatend ─────────────────────────────────────────────────────
+# Telegram 命令机器人（refs/telegram-bot-design.md）的聊天通道要的两条。聊天**不是**
+# 新能力：网页聊天页早就有——这两条和网页共用 `app/shell/work_chat.chat_turn` 和同一张
+# `ChatThread` 表，所以机器人里聊的会话在电脑网页的聊天页里原样可见。
+
+
+class ChatParams(Params):
+    term: str | None = Field(None, description="聊哪一篇：PMID 或标题（和 note 同一套指法，必须恰好指到一篇）；"
+                                               "给了 thread_id 就不用")
+    type: ItemType | None = Field(None, description="显式说 term 是 pmid 还是 title")
+    thread_id: int | None = Field(None, description="接着哪个会话聊；不给 = 新开一个会话")
+    text: str = Field(description="这一轮要问的话")
+    library: str | None = Field(None, description="文库 id 或名字；不给就是默认库")
+
+
+def _thread_in_library(ctx: Ctx, *, library_id: int, thread_id: int):
+    """会话 + 它的那篇文献。会话按账号私有；文献必须在这个库里。不存在/不是我的/
+    不在这个库回同一个 404（不泄露存在性）。"""
+    try:
+        thread = get_thread(ctx.session, thread_id, account_id=ctx.account_id)
+    except ChatThreadNotFound:
+        raise HTTPException(status_code=404, detail="会话不存在") from None
+    with as_http():
+        work = get_work(ctx.session, thread.work_id)
+    if work is None or work.library_id != library_id:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    return thread, work
+
+
+def _run_chat(ctx: Ctx, p: ChatParams) -> Any:
+    resolved = resolve_library(ctx.session, ctx.account_id, p.library)
+    if not p.text.strip():
+        raise HTTPException(status_code=400, detail="text 不能是空的")
+    if p.thread_id is not None:
+        thread, work = _thread_in_library(ctx, library_id=resolved.id, thread_id=p.thread_id)
+    else:
+        if not p.term:
+            raise HTTPException(
+                status_code=400, detail="新开会话要给 term（PMID 或标题），或者给 thread_id 接着聊")
+        work = _select_one_work(ctx, library_id=resolved.id, term=p.term, type_=p.type)
+        thread = create_thread(ctx.session, work_id=work.id, account_id=ctx.account_id)
+
+    new_messages = chat_turn(
+        ctx.session, ctx.account_id, work, thread, p.text,
+        store=ctx.blob_store, transport=ctx.ai_transport, resolve=ctx.ai_resolve,
+    )
+    reply = new_messages[-1] if new_messages else None
+    return {
+        "thread_id": thread.id,
+        "title": work.title,
+        # system = 配置/LLM 错误或「没检索到」的诚实兜底，不是模型的回答
+        "role": reply.role if reply else None,
+        "answer": reply.content if reply else None,
+        "citations": reply.citations if reply else [],
+    }
+
+
+class ChatEndParams(Params):
+    thread_id: int = Field(description="要收尾的会话（chat 的响应里回出来的那个）")
+    write_note: bool = Field(True, description="把摘要追加写进这篇文献的备注；默认开")
+    library: str | None = Field(None, description="文库 id 或名字；不给就是默认库")
+
+
+class ChatRoomParams(Params):
+    thread_id: int = Field(description="会话 id（chat 的响应里回出来的那个）")
+    room: int = Field(description="这场聊天开的话题 id（Telegram 的 message_thread_id）")
+    destination: int = Field(description="话题开在哪个推送目的地（cmd=dests 里的 id）")
+
+
+def _run_chatroom(ctx: Ctx, p: ChatRoomParams) -> Any:
+    """命令机器人给一场聊天开了话题之后，把「哪个目的地的哪个话题」记下来，
+    以后才能用 `rooms` 删掉。平时是机器人自己调，不用手动跑。"""
+    try:
+        get_thread(ctx.session, p.thread_id, account_id=ctx.account_id)
+    except ChatThreadNotFound:
+        raise HTTPException(status_code=404, detail=f"会话不存在：{p.thread_id}") from None
+    set_room(ctx.session, ctx.account_id, KIND_CHAT, p.thread_id, p.destination, p.room)
+    return {"thread_id": p.thread_id, "room": p.room, "destination": p.destination}
+
+
+class RoomsParams(Params):
+    kind: str | None = Field(None, description="只看这一类：chat（AI 聊天话题）或 intent（意图专属推送话题）")
+
+
+def _room_rows(ctx: Ctx, kind: str | None) -> list[dict]:
+    if kind not in (None, KIND_CHAT, KIND_INTENT):
+        raise HTTPException(status_code=400, detail="kind 只能是 chat 或 intent")
+    intents = {i.id: i.name for i in list_intents(ctx.session, account_id=ctx.account_id)}
+    dests = {d.id: d.name for d in list_destinations(ctx.session, ctx.account_id)}
+    rows = []
+    for r in list_rooms(ctx.session, ctx.account_id, owner_kind=kind):
+        if r.owner_kind == KIND_INTENT:
+            title = intents.get(r.owner_id)
+        else:
+            try:
+                thread = get_thread(ctx.session, r.owner_id, account_id=ctx.account_id)
+                title = thread.title or f"会话 #{r.owner_id}"
+            except ChatThreadNotFound:
+                title = None
+        rows.append({"id": r.id, "kind": r.owner_kind, "owner_id": r.owner_id,
+                     "title": title or "（已删除）", "destination": dests.get(r.destination_id, r.destination_id),
+                     "destination_id": r.destination_id, "room": r.room_id})
+    return rows
+
+
+def _run_rooms(ctx: Ctx, p: RoomsParams) -> Any:
+    """列出系统在 Telegram 群里替**聊天**和**意图**开的话题（`rooms` 表）。删用 `rooms-rm`。
+    `title` 是它属于哪场聊天/哪个意图，主人已经删了会写「（已删除）」——话题还在群里，照样能删。"""
+    return {"rooms": _room_rows(ctx, p.kind)}
+
+
+class RoomsRmParams(Params):
+    thread_id: int | None = Field(None, description="删这一场聊天的话题")
+    intent: str | None = Field(None, description="删这个意图的专属话题（意图名字）")
+    all: bool = Field(False, description="删掉（符合 kind 的）**所有**话题")
+    kind: str | None = Field(None, description="配合 all：只删这一类，chat 或 intent")
+    confirm: bool = Field(False, description="必须 true——话题和里面的消息删了没法恢复")
+
+
+def _run_rooms_rm(ctx: Ctx, p: RoomsRmParams) -> Any:
+    """删 Telegram 里替聊天/意图开的话题（连里面的消息，**不可恢复**）。聊天记录、意图本身、
+    文献备注都不动。三选一：`thread_id=N` 一场聊天、`intent=名字` 一个意图、`all=true` 全部
+    （可加 `kind=` 限定一类）。意图话题删了下次推送会**自动重建**；聊天话题删了就是没了。
+
+    只能删**记录过的**话题；Telegram 没有「列出所有话题」的接口，更早开的要在群里手动删。
+    bot 要有「管理话题」权限；某条失败（没权限等）不影响其它，原话在 `failed[].error`，
+    失败的记录保留，可以重试。
+    """
+    rows = _room_rows(ctx, p.kind)
+    if p.thread_id is not None:
+        chosen = [r for r in rows if r["kind"] == KIND_CHAT and r["owner_id"] == p.thread_id]
+    elif p.intent is not None:
+        intent = _find_intent_by_name(ctx, p.intent)
+        chosen = [r for r in rows if r["kind"] == KIND_INTENT and r["owner_id"] == intent.id]
+    elif p.all:
+        chosen = rows
+    else:
+        raise HTTPException(status_code=400, detail="要删哪个：给 thread_id、intent 或 all=true")
+    if not chosen:
+        raise HTTPException(status_code=404, detail="没有符合的话题记录（cmd=rooms 看现有的）")
+    deleted, failed = [], []
+    for r in chosen:
+        try:
+            delete_topic_for_destination(
+                ctx.session, account_id=ctx.account_id, destination_id=r["destination_id"],
+                thread_id=r["room"], transport=ctx.telegram_transport)
+        except Exception as exc:  # noqa: BLE001 — 目的地被删/没权限等都只算这一条失败
+            failed.append({**r, "error": str(exc)})
+        else:
+            forget_room(ctx.session, r["id"], account_id=ctx.account_id)
+            deleted.append(r)
+    return {"deleted": deleted, "failed": failed}
+
+
+class ChatTagParams(Params):
+    thread_id: int = Field(description="会话（定位是哪一篇文献）")
+    name: Repeatable = Field(description="要给这篇文献打的标签名；可重复")
+    library: str | None = Field(None, description="文库 id 或名字；不给就是默认库")
+
+
+def _note_marker(thread_id: int) -> str:
+    return f"【AI 聊文献 · 会话 #{thread_id}】"
+
+
+def _run_chatend(ctx: Ctx, p: ChatEndParams) -> Any:
+    """聊完了：AI 把会话整理成摘要，**追加**进文献备注（不覆盖用户原有的笔记），
+    顺手给出建议标签（**只建议，不打**——要不要打由用户说了算）。
+
+    幂等：同一个会话重复收尾，备注里那段（以 `_note_marker` 开头）原地换成最新摘要，
+    不会越追加越多。会话还没有标题就用摘要开头给它起一个，电脑上的聊天页才认得出是哪场。
+    """
+    resolved = resolve_library(ctx.session, ctx.account_id, p.library)
+    thread, work = _thread_in_library(ctx, library_id=resolved.id, thread_id=p.thread_id)
+
+    connection_id = default_ai_profile_id(ctx.session, account_id=ctx.account_id)
+    if connection_id is None:
+        raise HTTPException(status_code=400, detail=NO_AI_PROFILE_ERROR)
+    provider, model, base_url, api_key = resolve_ai_profile(ctx.session, connection_id)
+    try:
+        out = summarize_thread(
+            ctx.session, thread, provider=provider, model=model, api_key=api_key,
+            base_url=base_url, transport=ctx.ai_transport, resolve=ctx.ai_resolve,
+        )
+    except AiChatError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from None
+
+    result: dict[str, Any] = {
+        "thread_id": thread.id, "title": work.title,
+        "summary": out.summary, "suggested_tags": out.tags, "note_written": False,
+    }
+    if thread.title is None and out.summary and out.summary != "没有实质讨论":
+        rename_thread(ctx.session, thread.id, account_id=ctx.account_id, title=out.summary[:30])
+    if p.write_note and out.summary != "没有实质讨论":
+        marker = _note_marker(thread.id)
+        block = f"{marker}\n{out.summary}"
+        existing = get_work_note(ctx.session, work.id)
+        old = existing.content if existing and existing.content else ""
+        if marker in old:
+            # 同一场会话再次收尾：换掉那一段（到下一个 marker 或结尾）
+            head, _, tail = old.partition(marker)
+            _, sep, rest = tail.partition("\n\n【AI 聊文献 · 会话 #")
+            new = head + block + (("\n\n【AI 聊文献 · 会话 #" + rest) if sep else "")
+        else:
+            new = (old.rstrip() + "\n\n" if old.strip() else "") + block
+        with as_http():
+            set_work_note(ctx.session, library_id=resolved.id, work_id=work.id, content=new)
+        result["note_written"] = True
+    return result
+
+
+def _run_chattag(ctx: Ctx, p: ChatTagParams) -> Any:
+    """聊完后给那一篇打标签（用户在 Telegram 里点了建议标签的按钮）。按会话定位文献，
+    不走 `q=` 选择器——标题子串可能同时命中别的文献，而会话已经精确知道是哪一篇。"""
+    resolved = resolve_library(ctx.session, ctx.account_id, p.library)
+    _thread, work = _thread_in_library(ctx, library_id=resolved.id, thread_id=p.thread_id)
+    applied = []
+    for name in p.name:
+        with as_http():
+            tag, _result = create_tag_and_apply(
+                ctx.session, account_id=ctx.account_id, library_id=resolved.id,
+                work_ids=[work.id], name=name,
+            )
+        applied.append(tag.name)
+    return {"title": work.title, "tags": applied}
+
+
 # ── cmd: rename-files ───────────────────────────────────────────────────────
 
 
@@ -1282,7 +1621,17 @@ def _run_mail_test(ctx: Ctx, p: MailTestParams) -> Any:
     return {"name": chosen.name, "ok": result.ok, "message": result.message}
 
 
-# ── cmd: intents / discover ─────────────────────────────────────────────────
+# ── cmd: intents / mkintent / discover ───────────────────────────────────────
+
+
+def _route_echo(ctx: Ctx, intent_id: int) -> dict:
+    """这个意图的推送去向：`destinations` 是点名选过的目的地名字；空 = 跟随默认（`follows_default`）。"""
+    by_id = {row.id: row for row in list_destinations(ctx.session, ctx.account_id)}
+    ids = list_intent_destination_ids(ctx.session, intent_id)
+    return {
+        "destinations": [by_id[i].name for i in ids if i in by_id],
+        "follows_default": not [i for i in ids if i in by_id],
+    }
 
 
 def _run_intents(ctx: Ctx, _p: NoParams) -> Any:
@@ -1292,11 +1641,115 @@ def _run_intents(ctx: Ctx, _p: NoParams) -> Any:
     `discover` 就得收一个 `intent_id`，而内部自增 id 记不住也抄不对
     （用户：「work_id 没有意义」）。
     """
-    return [
-        {"name": intent.name, "enabled": intent.enabled,
-         "question": intent.question_text, "candidate_limit": intent.candidate_limit}
-        for intent in list_intents(ctx.session, account_id=ctx.account_id)
-    ]
+    out = []
+    for intent in list_intents(ctx.session, account_id=ctx.account_id):
+        schedule = get_schedule(ctx.session, target_kind=_INTENT_SCHEDULE_TARGET_KIND, target_id=intent.id)
+        out.append({
+            "name": intent.name, "enabled": intent.enabled,
+            "question": intent.question_text, "candidate_limit": intent.candidate_limit,
+            "search_kinds": list(intent.search_kinds),
+            **_route_echo(ctx, intent.id),
+            "schedule_cron": schedule.cron if schedule else None,
+            "schedule_enabled": schedule.enabled if schedule else None,
+        })
+    return out
+
+
+def _find_intent_by_name(ctx: Ctx, name: str):
+    matches = [x for x in list_intents(ctx.session, account_id=ctx.account_id) if x.name == name]
+    if len(matches) != 1:
+        names = "、".join(repr(x.name) for x in
+                          list_intents(ctx.session, account_id=ctx.account_id))
+        raise HTTPException(
+            status_code=404,
+            detail=f"没有叫 {name!r} 的意图。你有：{names or '（一个都没有）'}",
+        )
+    return matches[0]
+
+
+#: `domain/schedules` 的 `target_kind` 没有枚举类型，字符串约定由认领它的
+#: 调用方自己独立声明（和 `app/pages/settings/page.py` 的
+#: `INTENT_SCHEDULE_TARGET_KIND` 同一个字符串，不跨模块共享一份——那条
+#: 规矩的理由见那边的注释）。
+_INTENT_SCHEDULE_TARGET_KIND = "intent"
+#: `mkintent` 顺手建的默认调度——每天一次。用户 2026-11-29 要求"REST API
+#: 添加的时候自动给个更新时间"；具体几点是刻意选的：01:00 UTC = 北京时间
+#: 09:00，不是随手写的占位值。想要别的频率（比如一周一次）用设置页改，
+#: 这里不做"按问题文本猜频率"那种聪明——那是这次人工给 4 个老意图配
+#: 调度时才做的判断，不该变成每次建意图都要猜一次的隐藏逻辑。
+_DEFAULT_SCHEDULE_CRON = "0 1 * * *"
+
+
+class MkintentParams(Params):
+    name: str = Field(description="意图名字，库内唯一；可以原样填进 discover 的 intent")
+    question: str = Field(description="用一句人话描述想关注什么，AI 会把它编译成检索式")
+    candidate_limit: int = Field(40, description="每轮发现最多留几条新候选")
+    lookback_days: int = Field(7, description="只看最近这么多天内发表的文献")
+    search_kinds: Repeatable = Field(
+        default_factory=lambda: ["literature"],
+        description=f"要跑哪些搜索类型，可重复；取值：{' / '.join(sorted(SEARCH_KINDS))}"
+        "（literature=Crossref+PubMed 查文献，grant=NIH RePORTER 查资助项目）",
+    )
+    to: Repeatable = Field(
+        default_factory=list,
+        description="推送发到哪些目的地（名字，可重复；`dests` 列得出来）；不给 = 跟随默认",
+    )
+
+
+def _run_mkintent(ctx: Ctx, p: MkintentParams) -> Any:
+    """建一个研究意图，**顺手编译一次检索式 + 顺手配一个默认每天一次的调度**；
+    推送去向可用 `to` 点名（不给 = 跟随默认目的地），专属 Telegram 话题在**第一次真推送时**才建
+    （懒创建，换目的地不用动 Telegram）——不然建完还要再跑两三条命令才能用，
+    而"建了但还不能跑/不会自动更新"不是一个有用的中间态。编译用哪个 AI
+    连接走 `default_ai_profile_id`，和 `review`/网页设置页同一个住处，不
+    另收一个 `connection_id`（道理同 `_run_review` 的 docstring）。
+
+    各步都**不回滚这条意图**、互不影响彼此：编译失败（没配 AI 连接）只是
+    检索式还不能用；调度这步本身不会失败（`_DEFAULT_SCHEDULE_CRON`
+    是写死的合法表达式）——意图本身都已经建好了，回声里的
+    `compile_status` 说明原因，用户去设置页补就行，不需要重新建一遍。默认频率不合适（比如这个课题
+    一周才更新一次）就去设置页改，这里不猜。
+    """
+    targets = _resolve_destination_names(ctx, p.to)
+    try:
+        intent = create_intent(
+            ctx.session, account_id=ctx.account_id, name=p.name, question_text=p.question,
+            candidate_limit=p.candidate_limit, lookback_days=p.lookback_days,
+            search_kinds=p.search_kinds,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    upsert_schedule(
+        ctx.session, account_id=ctx.account_id, target_kind=_INTENT_SCHEDULE_TARGET_KIND,
+        target_id=intent.id, cron=_DEFAULT_SCHEDULE_CRON, enabled=True,
+    )
+    result: dict[str, Any] = {
+        "name": intent.name, "search_kinds": list(intent.search_kinds),
+        "schedule_cron": _DEFAULT_SCHEDULE_CRON,
+    }
+
+    if targets:
+        set_intent_destinations(ctx.session, intent.id, [row.id for row in targets])
+    result.update(_route_echo(ctx, intent.id))
+
+    connection_id = default_ai_profile_id(ctx.session, account_id=ctx.account_id)
+    if connection_id is None:
+        result["compile_status"] = "skipped"
+        result["compile_error"] = NO_AI_PROFILE_ERROR
+        return result
+
+    provider, model, base_url, api_key = resolve_ai_profile(ctx.session, connection_id)
+    with as_http():
+        version = compile_intent_query(
+            ctx.session, intent_id=intent.id, provider=provider, model=model,
+            api_key=api_key, base_url=base_url,
+            transport=ctx.ai_transport, resolve=ctx.ai_resolve,
+        )
+    result["compile_status"] = version.status
+    result["compile_error"] = version.error
+    result["query"] = version.query_json.get("query")
+    return result
 
 
 class DiscoverParams(Params):
@@ -1304,40 +1757,125 @@ class DiscoverParams(Params):
 
 
 def _run_discover(ctx: Ctx, p: DiscoverParams) -> Any:
-    """跑一轮"发现"：按这个意图编译好的检索式去 Crossref + PubMed 找新候选。
+    """排一轮"发现"：按这个意图编译好的检索式去 Crossref + PubMed 找新候选，
+    判相关性，入库，归档，推送——整条链路在 worker 里跑，用 `cmd=job` 轮询。
 
-    **同步跑**（`app/worker/registry` 目前只登记了两种 kind，发现不在里面），
-    所以一次只跑**一个**意图——`run_due_intents` 那条批量路是给定时任务的，
-    不该从这个端点触发：一个人手打一条命令，期望的是一件事发生。
+    ★ 2026-11-27 起**不再同步跑**：每条候选要过一次 AI 判相关性，耗时不再
+    是"几秒"，所以这里只排队，立刻返回 `job_id`（`intent-pipeline-rebuild`
+    决策⑥）。用哪个 AI 连接走 `default_ai_profile_id`，和 `_run_review`
+    同一个住处，不另收参数。
     """
-    matches = [x for x in list_intents(ctx.session, account_id=ctx.account_id)
-               if x.name == p.intent]
-    if len(matches) != 1:
-        names = "、".join(repr(x.name) for x in
-                          list_intents(ctx.session, account_id=ctx.account_id))
-        raise HTTPException(
-            status_code=404,
-            detail=f"没有叫 {p.intent!r} 的意图。你有：{names or '（一个都没有）'}",
-        )
+    matched = _find_intent_by_name(ctx, p.intent)
+    connection_id = default_ai_profile_id(ctx.session, account_id=ctx.account_id)
+    if connection_id is None:
+        raise HTTPException(status_code=409, detail=NO_AI_PROFILE_ERROR)
     with as_http():
-        #: ★ 这两个 except **必须在 `as_http` 里面**：`IntentDisabled` 和
-        #: `NoReadyQuery` 都继承 `ValueError`，而 `as_http` 把 `ValueError` 一律
-        #: 翻成 400。放在外面的话 400 先生成，这里的 409 永远走不到——第一版就是
-        #: 这么写的，测试当场抓到（`as_http` 不拦 `HTTPException`，所以从里面
-        #: 抛出去的 409 能原样上浮）。
+        #: ★ 这个 except **必须在 `as_http` 里面**：`IntentDisabled`/`NoReadyQuery`
+        #: 都继承 `ValueError`，而 `as_http` 把 `ValueError` 一律翻成 400。放在
+        #: 外面的话 400 先生成，这里的 409 永远走不到——和旧版同步 `discover`
+        #: 当年踩的是同一个坑，测试当场抓到。
         #:
         #: 为什么是 409 不是 400：请求本身没写错，是这条意图**当前的状态**和它
         #: 冲突——停用了、或者检索式还没编译出来。和 `TagDisabled` 同一档。
         try:
-            run = run_discovery(
-                ctx.session, account_id=ctx.account_id, intent_id=matches[0].id,
-                transport=ctx.lookup_transport,
+            job = enqueue_run_intent(
+                ctx.session, account_id=ctx.account_id, intent_id=matched.id,
+                connection_id=connection_id,
             )
         except (IntentDisabled, NoReadyQuery) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from None
-    return {"intent": matches[0].name, "status": run.status,
-            "candidates": run.candidate_count, "new": run.new_candidate_count,
-            "error": run.error, "job_id": run.job_id}
+    return {"intent": matched.name, "job_id": job.id}
+
+
+class MktopicParams(Params):
+    intent: str = Field(description="意图名字（cmd=intents 列得出来）")
+
+
+def _run_mktopic(ctx: Ctx, p: MktopicParams) -> Any:
+    """给这个意图在它推送去向里的每个 **Telegram** 目的地建专属话题（`createForumTopic`），之后
+    推送只发到这个话题。平时不用手动跑——第一次推送时会自动建；这条用来**提前建**或**重试**
+    （之前被 Telegram 拒绝过的会再试一次）。
+
+    已经建过就原样回现成的 `thread_id`，不重新建。前提：目的地必须是开了话题功能的群，
+    而且 bot 在群里要有「管理话题」权限，否则 Telegram 拒绝，原话带在 `error` 里。
+    """
+    matched = _find_intent_by_name(ctx, p.intent)
+    destinations, _note = resolve_destinations(ctx.session, account_id=ctx.account_id, intent_id=matched.id)
+    topics = []
+    for destination in destinations:
+        if destination.kind != TELEGRAM_CONNECTION_KIND:
+            continue
+        existing = get_room(ctx.session, ctx.account_id, KIND_INTENT, matched.id, destination.id)
+        if existing:
+            topics.append({"destination": destination.name, "thread_id": existing, "created": False})
+            continue
+        try:
+            thread_id = create_topic_for_destination(
+                ctx.session, account_id=ctx.account_id, destination_id=destination.id,
+                name=matched.name, transport=ctx.telegram_transport)
+        except (TelegramNotConfigured, TelegramError) as exc:
+            topics.append({"destination": destination.name, "thread_id": None, "created": False,
+                           "error": str(exc)})
+        else:
+            set_room(ctx.session, ctx.account_id, KIND_INTENT, matched.id, destination.id, thread_id)
+            topics.append({"destination": destination.name, "thread_id": thread_id, "created": True})
+    if not topics:
+        raise HTTPException(status_code=409, detail="这个意图的推送去向里没有 Telegram 目的地")
+    if all(t.get("error") for t in topics):
+        raise HTTPException(status_code=409, detail="；".join(t["error"] for t in topics))
+    return {"intent": matched.name, "topics": topics}
+
+
+# ── cmd: dests / route（推送去向）────────────────────────────────────────────
+
+
+def _resolve_destination_names(ctx: Ctx, names: list[str]) -> list:
+    """名字 → 能推送的目的地；`default`/空 = 跟随默认（返回空列表）。认不出的 400，并列出可选的。"""
+    wanted = [n.strip() for n in names if n and n.strip() and n.strip().lower() != "default"]
+    if not wanted:
+        return []
+    targets = {row.name: row for row in list_push_targets(ctx.session, ctx.account_id)}
+    unknown = [n for n in wanted if n not in targets]
+    if unknown:
+        have = "、".join(repr(n) for n in targets) or "（还没有可用的目的地）"
+        bad = "、".join(map(repr, unknown))
+        raise HTTPException(status_code=400, detail=f"没有叫 {bad} 的推送目的地；可选：{have}")
+    return [targets[n] for n in dict.fromkeys(wanted)]
+
+
+def _run_dests(ctx: Ctx, _p: NoParams) -> Any:
+    """我配了哪些推送/命令目的地——名字可原样填进 `route`/`mkintent` 的 `to`。"""
+    defaults = {row.id for row in default_push_destinations(ctx.session, ctx.account_id)}
+    pushable = {row.id for row in list_push_targets(ctx.session, ctx.account_id)}
+    return [
+        {
+            "id": row.id,
+            "name": row.name,
+            "service": (f"apprise:{row.config.get('service') or ''}"
+                        if row.kind == APPRISE_CONNECTION_KIND else "telegram"),
+            "purposes": list(destination_purposes(row)),
+            "enabled": row.enabled,
+            "default_push": row.id in defaults,
+            "can_push": row.id in pushable,
+        }
+        for row in list_destinations(ctx.session, ctx.account_id)
+    ]
+
+
+class RouteParams(Params):
+    intent: str = Field(description="意图名字（cmd=intents 列得出来）")
+    to: Repeatable = Field(
+        default_factory=list,
+        description="推送发到哪些目的地（名字，可重复；`dests` 列得出来）；填 default 或不给 = 回到跟随默认",
+    )
+
+
+def _run_route(ctx: Ctx, p: RouteParams) -> Any:
+    """设定一个意图的推送去向（整组替换）。`to=default`（或不给）= 跟随默认目的地。"""
+    matched = _find_intent_by_name(ctx, p.intent)
+    targets = _resolve_destination_names(ctx, p.to)
+    set_intent_destinations(ctx.session, matched.id, [row.id for row in targets])
+    return {"intent": matched.name, **_route_echo(ctx, matched.id)}
 
 
 # ── 表 ───────────────────────────────────────────────────────────────────────
@@ -1387,6 +1925,11 @@ _TABLE: dict[str, Cmd] = {
                  "回声里 job_ids 是全部批次"),
         Cmd("review", ReviewParams, _run_review,
             help="把 AI 点评排进后台队列（唯一真异步的一条；用 cmd=job 轮询）"),
+        Cmd("aitag", AiTagParams, _run_aitag,
+            help="让 AI 给选中的文献打标签（用你设置里勾选的标签模板）；排队跑，用 cmd=job 轮询"),
+        Cmd("index", IndexParams, _run_index,
+            help="给选中的文献建 PDF 正文索引（排队跑；用 cmd=job 轮询）；"
+                 "没有主 PDF 的那几篇记 skipped，不算失败"),
         Cmd("cite", CiteParams, _run_cite, writes=False,
             help=f"生成引用串（style 不给就用你的默认）；output: {' / '.join(CITE_OUTPUTS)}"),
         Cmd("export", ExportParams, _run_export, writes=False, returns="file",
@@ -1395,6 +1938,20 @@ _TABLE: dict[str, Cmd] = {
             help="读一篇的笔记（term 用 PMID 或标题指到恰好一篇）"),
         Cmd("note-set", NoteSetParams, _run_note_set,
             help="写一篇的笔记（text 空串 = 删掉）"),
+        Cmd("chat", ChatParams, _run_chat,
+            help="对一篇文献发一轮聊天（同步，等 AI 答完）；thread_id 不给就新开会话；"
+                 "会话和网页聊天页是同一份"),
+        Cmd("chatend", ChatEndParams, _run_chatend,
+            help="聊完了：AI 把会话整理成摘要追加进这篇文献的备注，并给出建议标签（只建议，不打）"),
+        Cmd("chatroom", ChatRoomParams, _run_chatroom,
+            help="（机器人用）记下一场聊天开的 Telegram 话题在哪，之后 chatrm 才删得掉"),
+        Cmd("rooms", RoomsParams, _run_rooms, writes=False,
+            help="列出 Telegram 里替聊天和意图开的话题（kind=chat|intent 可限定一类）"),
+        Cmd("rooms-rm", RoomsRmParams, _run_rooms_rm, confirm=True,
+            help="删这些话题（thread_id=N 一场聊天；intent=名字 一个意图；all=true 全部，kind= 限定一类）；"
+                 "连消息一起删，要 confirm=true。聊天记录/意图本身不动"),
+        Cmd("chattag", ChatTagParams, _run_chattag,
+            help="聊完后给那场会话对应的文献打标签（name 可重复）"),
         Cmd("rename-files", ConfirmOnlyParams, _run_rename_files, confirm=True,
             help="按命名模板重整整个账号的附件名；排队跑，要 confirm=true"),
         Cmd("proxy-test", NoParams, _run_proxy_test,
@@ -1403,8 +1960,17 @@ _TABLE: dict[str, Cmd] = {
             help="测发信配置（连+登+校验发件人，**不发信**）"),
         Cmd("intents", NoParams, _run_intents, writes=False,
             help="列发现意图的名字，可原样填进 discover 的 intent"),
+        Cmd("mkintent", MkintentParams, _run_mkintent,
+            help="建一个研究意图并顺手编译检索式"),
         Cmd("discover", DiscoverParams, _run_discover,
-            help="按一个意图跑一轮发现（同步，一次一个）"),
+            help="排一轮发现：找候选→判相关性→入库→归档→推送；排队跑，用 cmd=job 轮询"),
+        Cmd("mktopic", MktopicParams, _run_mktopic,
+            help="提前给这个意图建（或重试）专属 Telegram 话题；平时第一次推送会自动建，"
+                 "已经建过就直接回现成的 thread_id"),
+        Cmd("dests", NoParams, _run_dests, writes=False,
+            help="列推送/命令目的地（名字可填进 route/mkintent 的 to）"),
+        Cmd("route", RouteParams, _run_route,
+            help="设一个意图的推送去向：to=目的地名（可重复），to=default 回到跟随默认"),
         Cmd("dups", LibraryOnlyParams, _run_dups, writes=False,
             help="列系统觉得像重复的那些对（pair 可填进 dismiss）"),
         Cmd("dismiss", DismissParams, _run_dismiss,
@@ -1442,13 +2008,32 @@ def _available() -> str:
     return "、".join(sorted(_TABLE))
 
 
+def _level(cmd: Cmd) -> str:
+    """命令的危险等级，给 Telegram 命令机器人（和任何想自动调用的客户端）决定
+    「直接跑 / 先确认」用：`read` 只读；`write` 会改数据但可逆或影响有限；
+    `irreversible` 不可撤销（要 `confirm=true` 的那几条）。
+
+    **从 `writes`/`confirm` 两个已有标记推出来，不另设一个字段**：再加一个独立的
+    "level" 就是同一件事的第二个住处，两处对不上时没人知道信哪个。新命令只要照常
+    声明 `writes`/`confirm`，等级就自动有了，不会漏标。
+    """
+    if cmd.confirm:
+        return "irreversible"
+    return "write" if cmd.writes else "read"
+
+
 def _describe(cmd: Cmd) -> dict:
     """这个 cmd 的参数长什么样——**从 `params` 模型里读出来的**，不手抄一份。"""
     fields = {}
     for name, field in cmd.params.model_fields.items():
         fields[name] = {
             "required": field.is_required(),
-            "default": None if field.is_required() else field.default,
+            # ★ `field.default` 是 `PydanticUndefined`（一个不可 JSON 序列化
+            # 的哨兵）的情况不止"必填"一种——用 `default_factory` 声明默认值
+            # 的字段（比如 `search_kinds`）同样没有 `.default`，真正的默认值
+            # 要调它的 factory 才拿得到。`get_default(call_default_factory=True)`
+            # 两种情况都处理了，不是只测 `is_required()`。
+            "default": None if field.is_required() else field.get_default(call_default_factory=True),
             "help": field.description,
         }
     if not cmd.writes:
@@ -1461,6 +2046,7 @@ def _describe(cmd: Cmd) -> dict:
         "name": cmd.name,
         "method": method,
         "writes": cmd.writes,
+        "level": _level(cmd),
         "needs_confirm": cmd.confirm,
         "has_preview": cmd.preview is not None,
         "returns": cmd.returns,
@@ -1533,13 +2119,19 @@ def exe(
     session: Session = Depends(db),
     store=Depends(blob_store),
     lookup_transport=Depends(metadata_lookup_transport),
+    ai_transport=Depends(ai_llm_transport),
+    ai_resolve=Depends(ai_llm_resolve),
+    telegram_transport_dep=Depends(telegram_transport),
 ) -> Any:
     """跑一个 cmd。写的 cmd 只能从这儿走。
 
     返回类型是 `Any` 而不是 `ExeOut`，因为 `returns="file"` 的那条回的是一个
     `Response`（FastAPI 看到 Response 就原样交出去，跳过 `response_model`）。
     """
-    ctx = Ctx(session, auth["account_id"], store, lookup_transport)
+    ctx = Ctx(
+        session, auth["account_id"], store, lookup_transport, ai_transport, ai_resolve,
+        telegram_transport_dep,
+    )
     return _execute(request, ctx, _resolve_cmd(cmd))
 
 
@@ -1551,6 +2143,9 @@ def exe_help_or_read(
     session: Session = Depends(db),
     store=Depends(blob_store),
     lookup_transport=Depends(metadata_lookup_transport),
+    ai_transport=Depends(ai_llm_transport),
+    ai_resolve=Depends(ai_llm_resolve),
+    telegram_transport_dep=Depends(telegram_transport),
 ) -> Any:
     """不给 `cmd` 就是**帮助**：把整张表打出来（这是"有哪些 cmd"的唯一出口）。
 
@@ -1566,7 +2161,10 @@ def exe_help_or_read(
             detail=f"cmd={command.name} 会写库，必须用 POST（GET 会被预取/重试/"
             f"img 标签触发）",
         )
-    ctx = Ctx(session, auth["account_id"], store, lookup_transport)
+    ctx = Ctx(
+        session, auth["account_id"], store, lookup_transport, ai_transport, ai_resolve,
+        telegram_transport_dep,
+    )
     #: 会写的 cmd 走到这儿只能是因为它有预演（上面那道闸），所以 `writes` 正好
     #: 就是"这次是预演"——不需要第二个标记。
     return _execute(request, ctx, command, preview=command.writes)

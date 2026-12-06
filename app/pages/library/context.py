@@ -23,11 +23,11 @@ from domain.shares import list_shares
 from domain.tags import (
     TagGroupNotFound,
     TagNotFound,
+    count_works_by_tag,
     list_group_member_ids,
     list_tag_groups,
     list_tags,
     list_work_ids_for_group,
-    list_work_ids_for_tag,
 )
 from domain.works import INCOMPLETE_REASON, count_works, list_work_ids_starred
 from features.fulltext import history_for_work, latest_states_for_works
@@ -210,7 +210,7 @@ def _build_library_context(
     for folder in folders:
         subtree = _subtree_ids(folder.id)
         folder_meta[folder.id] = {"blocked": subtree, "descendants": len(subtree) - 1}
-    tag_counts = {tag.id: len(list_work_ids_for_tag(session, tag.id)) for tag in all_tags}
+    tag_counts = count_works_by_tag(session, library_id=library_id)
     # 侧栏那个组标题后面的计数 = **点它会得到几篇**（组内取并集，所以不等于
     # 组里各标签计数之和——一篇文献被同组的两个标签标过只算一次）。
     # 分组数量比标签还少，和 folder_counts/tag_counts 同一个 N+1 权衡。

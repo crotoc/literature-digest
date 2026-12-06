@@ -22,9 +22,11 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_api_account
+from app.api.extension._guards import require_work_in_account_library
 from app.shell.deps import blob_store, db
 from features.fulltext import (
     cancel_fulltext_job,
+    initiate_fulltext_download,
     list_pending_for_extension,
     next_command_for_job,
     record_observation,
@@ -205,6 +207,36 @@ async def upload(
         session, attachment_id, account_id=auth["account_id"]
     )
     return {"status": "success"}
+
+
+class StartResponse(BaseModel):
+    status: str
+    reason: str | None = None
+    attachment_id: int | None = None
+
+
+@router.post("/start")
+async def start(
+    work_id: int,
+    auth: dict = Depends(get_api_account),
+    session: Session = Depends(db),
+    store=Depends(blob_store),
+) -> StartResponse:
+    """面板里"下载全文"按钮——和卡片上「在线查找 PDF」**同一条调用**
+    （`initiate_fulltext_download`），只是入口从网页按钮换成扩展面板按钮。
+    这个请求同步跑完直取那一段；撞墙转给扩展接手时，接手的是同一个扩展
+    的 `/pending` 轮询，不是这个请求本身继续等。
+    """
+    work = require_work_in_account_library(session, auth["account_id"], work_id)
+    outcome = initiate_fulltext_download(
+        session,
+        account_id=auth["account_id"],
+        library_id=work.library_id,
+        work_id=work_id,
+        blob_store=store,
+    )
+    rename_attachment_to_template(session, outcome.attachment_id, account_id=auth["account_id"])
+    return StartResponse(status=outcome.status, reason=outcome.reason, attachment_id=outcome.attachment_id)
 
 
 @router.post("/cancel")

@@ -23,9 +23,12 @@
 ```
 
 只有一条 `query`，不是"每个来源各自编译一条"——`adapters.sources.
-crossref.search`/`adapters.sources.pubmed.search` 的 `query`/`term`
-都是自由文本关键词参数，没必要为两个来源分别编译两条几乎一样的检索式。
-`features/discovery` 拿到这条 `query` 原样喂给两个 `search()`。
+crossref.search`/`pubmed.search`/`nih_reporter.search` 的
+`query`/`term`/`search_text` 都是自由文本关键词参数，没必要为这几个
+来源分别编译几条几乎一样的检索式。`features/discovery` 拿到这条
+`query` 原样喂给这个 intent 挂的每种搜索类型展开出来的全部
+`search()`（见 `features/discovery/README.md`"`intent.search_kinds` →
+具体跑哪几个数据源"一节）。
 
 ## `query_override` 短路，不调 LLM
 

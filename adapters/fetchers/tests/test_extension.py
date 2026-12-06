@@ -1,9 +1,6 @@
 """adapters/fetchers/extension 单测：分发、命令、异步句柄。"""
 
-import pytest
-from adapters.fetchers.extension import (
-    Candidate, dispatch, Dispatched, Command, Observation
-)
+from adapters.fetchers.extension import Candidate, Command, Dispatched, Observation, dispatch
 
 
 def test_dispatch_returns_dispatched():

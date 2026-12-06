@@ -16,6 +16,7 @@ chunk.text                                      # 块内文本，两端已 strip
 chunk.page                                      # 1 起页码；块不跨页，所以页码精确
 chunk.char_start, chunk.char_end                # 在**该页**抽出文本里的偏移
 chunk.hash                                      # sha256(页|起|止|文本)，稳定且按位置唯一
+chunk.section                                   # 'methods'/'results'/… 或 None（识别不出，见下）
 
 extract_chunks(pdf, chunk_size=1000, overlap=200)   # 切块策略由调用方给
 ```
@@ -33,6 +34,22 @@ extract_chunks(pdf, chunk_size=1000, overlap=200)   # 切块策略由调用方�
    单测里也用 pypdf 抽一遍当真值盯着这条，不靠猜 pypdf 的输出。
 3. **hash 可复现**。对 `页|起|止|文本` 做 sha256，不含时间戳 / 随机：同一 PDF 抽两次块完全一致，
    且正文里重复出现的同一段文字因位置不同而 hash 不撞（下游拿 hash 当键不会误合并）。
+
+### 章节标签（2026-11-17 补；v1 没有，见下方「刻意裁剪」历史记录）
+
+`chunk.section` 是**启发式**识别的——按**整行**匹配常见 IMRaD 标题词（Abstract /
+Introduction / Methods / Results / Discussion / Conclusion / References /
+Acknowledgements / Supplementary，也认"Results and Discussion"合并写法和
+"2."/"3)"/"(III)"这类编号前缀），不是子串匹配（"This section discusses the
+Methods" 不会被误判成标题）。认不出就是 `None`——**`None` 不是"这篇没有章节
+结构"，是"这个启发式没把握"**，三种情况（没认出标题/排版太怪认错了/这块
+之前压根没出现过标题行）在这里分不开。章节跨页存续：一节常跨好几页，中间
+没有标题行的页仍然沿用上一个认出来的标题。
+
+**没有拿字号/字体数据来判断是不是标题**——`pypdf.extract_text()` 本来就不给
+这些信息，真要用就要换提取方式或加新依赖，和"不为它引新库"这条互相冲突；
+纯文本行匹配的代价是**排版奇怪的论文可能整篇都识别不出任何标题**（这时
+`section` 全是 `None`，检索退回"不区分章节"的老行为，不会报错）。
 
 ### 几个刻意的取舍
 
@@ -54,7 +71,7 @@ extract_chunks(pdf, chunk_size=1000, overlap=200)   # 切块策略由调用方�
 | 存块 / 建索引 / FTS5 检索 | `domain/pdf_chunks`（表和 SQL 的唯一住处在 domain） |
 | 取某篇的主 PDF 字节、批量编排 | `features/pdf_index`（跨 cap/domain/attachments 的组合逻辑） |
 | OCR / 扫描件文字识别 | 不做。无文本层的页返回空块 + 标记，不假装有内容 |
-| section / 书签语义切分 | 不做。v1 按页 + 字符窗口切；真要语义切分时再议，不为它引新库 |
-| embedding / 向量 | 不做。检索用 FTS5 关键词（见上一层决策） |
+| 书签/大纲语义切分（PDF 的 `/Outlines`） | 不做。章节标签走的是纯文本标题行匹配（上面那条），不读 PDF 的书签结构——多数论文 PDF 没有这个元数据，读了也白搭 |
+| embedding / 向量 | 不做。检索用 FTS5 关键词（见上一层决策）——这条还成立，章节标签解决的是"漏章节"，不是"漏同义词" |
 | 算 sha256 内容寻址 | `caps/blobstore`（寻址是它的本职）。这里的 hash 只标识「块」，不是文件寻址 |
 | 识别这是不是 PDF | `caps/fileprobe.sniff`（先 sniff 再来抽）。本模块只做最轻的头部 `%PDF-` 兜底 |

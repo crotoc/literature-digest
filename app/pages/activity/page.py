@@ -38,11 +38,14 @@ from fastapi.responses import JSONResponse
 
 from app.pages.activity.attention import attention_sections
 from app.shell.deps import current_account, db
+from app.worker.intent_pipeline import JOB_KIND_RUN_INTENT
 from domain.accounts import AccountDTO
 from domain.jobs import JobDTO, list_active_jobs
 from features.ai_enrichment import JOB_KIND_BULK_ASSESS, JOB_KIND_BULK_TAG
 from features.fulltext import JOB_KIND_BULK_FULLTEXT, JOB_KIND_FULLTEXT, JOB_KIND_PROXY_TEST
 from features.metadata_lookup import JOB_KIND_BULK_REFRESH_METADATA
+from features.pdf_index import JOB_KIND_BULK_INDEX
+from features.tag_grouping import JOB_KIND_PROPOSE
 from features.uploading import JOB_KIND_RENAME
 
 router = APIRouter()
@@ -61,8 +64,11 @@ JOB_KIND_LABELS = {
     JOB_KIND_BULK_REFRESH_METADATA: "补元数据",
     JOB_KIND_BULK_FULLTEXT: "取全文",
     JOB_KIND_FULLTEXT: "取全文",
+    JOB_KIND_BULK_INDEX: "PDF 索引",
     JOB_KIND_PROXY_TEST: "代理测试",
     JOB_KIND_RENAME: "按模板改名",
+    JOB_KIND_PROPOSE: "AI 标签提案",
+    JOB_KIND_RUN_INTENT: "去发现",
 }
 
 
@@ -82,8 +88,22 @@ def _done_of(counts: dict) -> int:
     所以规则是「除了分母以外全算已处理」——`total` 是分母，其余每一个键都是
     一件已经有结论的事。这条规则对今天四个 kind 全部成立，而且加一个 kind
     不用改这里。
+
+    ★ `JOB_KIND_PROPOSE`（AI 标签提案）打破了"剩下的键都是数字"这条假设——
+    它在 `counts_json` 里存的是 `result`/`error`，内容是一整份提案的 JSON
+    字符串，不是计数（见 `features.tag_grouping.run_propose_job` 的
+    docstring）。所以这里**跳过转不成数字的值**，而不是让它们炸穿这条通用
+    轮询接口——转不动就当它不是一个"已处理计数"，不是错误。
     """
-    return sum(int(value or 0) for key, value in counts.items() if key != "total")
+    total = 0
+    for key, value in counts.items():
+        if key == "total":
+            continue
+        try:
+            total += int(value or 0)
+        except (TypeError, ValueError):
+            continue
+    return total
 
 
 def progress_text(jobs: tuple[JobDTO, ...] | list[JobDTO]) -> str:

@@ -6,7 +6,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}literature-digest{% endblock %}</title>
   <link rel="stylesheet" href="/static/tabler.min.css">
-  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/static/app.css?v={{ static_version('app.css') }}">
   <script>
     (function () {
       /* 跟 app.css 里 --theme 变量切换约定一致：目前站内没有手动切换的开关，
@@ -288,6 +288,167 @@
 
     window.__poll.kick();
   })();
+  </script>
+  <script>
+  /* ── 「聊文献」面板的渐进增强：切会话/新建/删除/发消息都不整页刷新 ──────
+   *
+   * `[data-chat-shell]` 包着一份 `library/_chat_panel.html` 渲染出来的内容——
+   * 独立聊天页（`library/chat.html`）和文献库页的聊天抽屉
+   * （`library/index.html` 的 `#chat-drawer-body`）各有一个。两边共用这一套
+   * 委托逻辑，不是各自写一遍：住处只有这一个。
+   *
+   * 两类拦截，都遵守"JS 失败/没开就退回原生提交/跳转，这不是唯一路径"：
+   *   `[data-chat-nav]`（切换会话的链接、新建/删除会话的表单）→ 结果换成
+   *     带 `?panel=1` 的新内容，整个换掉 shell 里的面板；
+   *   `[data-chat-form]`（发消息表单）→ 带 `?partial=1` 只拿这一轮新增的
+   *     消息片段，追加到消息区，不换整个面板（这一条行为没变，只是从
+   *     `chat.html` 自己的 `body_end` 搬到这里——抽屉场景需要同一套逻辑，
+   *     写两遍迟早漂移）。
+   */
+  function __chatSwapPanel(shell, url) {
+    var sep = url.indexOf('?') === -1 ? '?' : '&';
+    return fetch(url + sep + 'panel=1', { credentials: 'same-origin' })
+      .then(function (response) {
+        if (response.redirected && response.url.indexOf('/login') !== -1) { return Promise.reject(); }
+        return response.ok ? response.text() : Promise.reject();
+      })
+      .then(function (html) {
+        shell.innerHTML = html;
+        // 抽屉里换会话不许叠历史——否则"后退"要一层一层把切换过的会话退完
+        // 才能退出抽屉（见 index.html 的抽屉开关逻辑）；独立页面上就是正常
+        // 的一次导航，history 该多一条，"后退"回上一个会话是预期行为。
+        if (shell.closest('#chat-drawer')) { history.replaceState(window.history.state, '', url); }
+        else { history.pushState(null, '', url); }
+      })
+      .catch(function () { window.location.href = url; });
+  }
+
+  /* 把一段文本存成文件触发下载——单条回答（`[data-chat-download]`）和整个
+   * 会话（`[data-chat-export]`）共用这一个，不是各写一遍。纯前端 Blob，
+   * 不需要服务端参与、也不需要模型本身有任何"生成文件"的能力。 */
+  function __chatDownloadText(filename, text) {
+    var blob = new Blob([text], { type: 'text/markdown;charset=utf-8' });
+    var blobUrl = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = blobUrl;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(blobUrl);
+  }
+
+  /* 文件名别带标点/斜杠——标题里常见的冒号、问号、斜杠在大多数文件系统里
+   * 不合法或者会被解释成目录分隔符。保留中英文/数字，其它都换成下划线，
+   * 连续下划线/首尾下划线再清一遍，太空就退回一个占位名。 */
+  function __chatSafeFilename(text) {
+    var cleaned = (text || '').trim()
+      .replace(/[^一-鿿\w\- ]+/g, '_')
+      .replace(/_+/g, '_')
+      .replace(/^_|_$/g, '');
+    return cleaned || 'chat';
+  }
+
+  document.addEventListener('click', function (event) {
+    var link = event.target.closest('[data-chat-nav][href]');
+    if (link) {
+      var shell = link.closest('[data-chat-shell]');
+      if (!shell) { return; }
+      event.preventDefault();
+      __chatSwapPanel(shell, link.href);
+      return;
+    }
+    /* 下载这条助手回答为 .md。 */
+    var downloadBtn = event.target.closest('[data-chat-download]');
+    if (downloadBtn) {
+      var message = downloadBtn.closest('.chat-message');
+      var content = message ? message.querySelector('.chat-message-content') : null;
+      if (!content) { return; }
+      __chatDownloadText('chat-answer.md', content.textContent);
+      return;
+    }
+    /* 导出整个会话为一份 .md：按顺序把面板里每条消息（用户/助手/系统）拼成
+     * 一段 Markdown，助手消息带的页码引用也带进去。纯读当前已经渲染在页面
+     * 上的 DOM，不是另发一个请求去服务端重新拼一份——消息已经在眼前了。 */
+    var exportBtn = event.target.closest('[data-chat-export]');
+    if (exportBtn) {
+      var panel = exportBtn.closest('.chat-panel');
+      var box = panel ? panel.querySelector('[data-chat-messages]') : null;
+      if (!panel || !box) { return; }
+      var titleEl = panel.querySelector('.chat-panel-title');
+      var workTitle = titleEl ? (titleEl.getAttribute('title') || titleEl.textContent.trim()) : '会话';
+      var activeLabelEl = panel.querySelector('.chat-thread-row.active .chat-thread-label');
+      var threadLabel = activeLabelEl ? activeLabelEl.textContent.trim() : '';
+      var lines = ['# ' + workTitle, ''];
+      if (threadLabel) { lines.push('_' + threadLabel + '_', ''); }
+      box.querySelectorAll('.chat-message').forEach(function (msg) {
+        if (msg.classList.contains('chat-message-pending')) { return; }
+        var roleEl = msg.querySelector('.chat-message-role');
+        var contentEl = msg.querySelector('.chat-message-content');
+        if (!contentEl) { return; }
+        var role = roleEl ? roleEl.textContent.trim() : '';
+        if (role) { lines.push('**' + role + '：**', ''); }
+        lines.push(contentEl.textContent, '');
+        var citeEl = msg.querySelector('.chat-message-citations');
+        if (citeEl) { lines.push('_' + citeEl.textContent.trim() + '_', ''); }
+      });
+      var filename = __chatSafeFilename(workTitle + (threadLabel ? '-' + threadLabel : '')) + '.md';
+      __chatDownloadText(filename, lines.join('\n'));
+    }
+  });
+
+  document.addEventListener('submit', function (event) {
+    var form = event.target;
+    if (form.matches && form.matches('[data-chat-nav]')) {
+      var shell = form.closest('[data-chat-shell]');
+      if (!shell) { return; }
+      event.preventDefault();
+      var navData = new FormData(form);
+      fetch(form.action, { method: 'POST', body: navData, credentials: 'same-origin' })
+        .then(function (response) { return response.ok ? response.url : Promise.reject(); })
+        .then(function (url) { return __chatSwapPanel(shell, url); })
+        .catch(function () { form.submit(); });
+      return;
+    }
+    if (form.matches && form.matches('[data-chat-form]')) {
+      var textarea = form.querySelector('textarea[name="question"]');
+      var question = textarea ? textarea.value.trim() : '';
+      if (!question) { return; }
+      var box = (form.closest('[data-chat-shell]') || document).querySelector('[data-chat-messages]');
+      if (!box) { return; }
+      event.preventDefault();
+      /* 乐观更新：点发送立刻把这句问题画上去，不等 LLM 答完——`ask()` 是同步
+       * 直调，答完才回这一轮的 HTML（用户消息+助手回答一起），LLM 答得慢时
+       * 这几秒里页面上什么都没变，用户会怀疑到底发出去了没有（真实反馈，
+       * 2026-11-17）。先插一个占位气泡，等服务端那份权威 HTML 回来就把占位
+       * 换掉——真实内容走过 `.strip()`，不能让占位长期留着冒充它。 */
+      var msgData = new FormData(form);
+      var url = form.action + (form.action.indexOf('?') === -1 ? '?' : '&') + 'partial=1';
+      var pending = document.createElement('div');
+      pending.className = 'chat-message chat-message-user chat-message-pending';
+      var pendingContent = document.createElement('div');
+      pendingContent.className = 'chat-message-content';
+      pendingContent.textContent = question;
+      pending.appendChild(pendingContent);
+      box.appendChild(pending);
+      box.scrollTop = box.scrollHeight;
+      textarea.value = '';
+      fetch(url, { method: 'POST', body: msgData, credentials: 'same-origin' })
+        .then(function (response) { return response.ok ? response.text() : Promise.reject(); })
+        .then(function (html) {
+          pending.remove();
+          if (html) {
+            box.insertAdjacentHTML('beforeend', html);
+            box.scrollTop = box.scrollHeight;
+          }
+        })
+        .catch(function () {
+          pending.remove();
+          textarea.value = question;
+          form.submit();
+        });
+    }
+  });
   </script>
   {# ★ body_end 必须排在上面那段 `window.__poll` 定义之后：页面在 body_end 里
      通过 `window.__poll.register(...)` 挂自己的探针（文献库页的取件探针就在这里），

@@ -11,6 +11,7 @@ from domain.tags.service import (
     add_tag_to_work,
     aggregate_states,
     canonical_tag_key,
+    canonical_tag_key_aliases,
     create_tag,
     create_tag_group,
     delete_tag,
@@ -230,6 +231,45 @@ def test_remove_tag_from_work_missing_raises(db):
     tag = create_tag(db, library_id=LIBRARY, name="X")
     with pytest.raises(WorkTagNotFound):
         remove_tag_from_work(db, work_id=WORK_A, tag_id=tag.id)
+
+
+def test_removing_an_orphaned_ai_tag_deletes_the_tag_itself(db):
+    """★ 审 AI 的建议、不要就是真的不要：这条关联是 `origin="ai"`，摘掉之后
+    全库没有别的文献在用这个标签了，标签本身也要跟着消失——不进标签池，
+    以后也不会在下拉/建议里出现。和手动标签摘关联、标签保留是两条不同的
+    规则（见 `remove_tag_from_work` 的文档字符串）。"""
+    tag = create_tag(db, library_id=LIBRARY, name="AI 建的")
+    add_tag_to_work(db, library_id=LIBRARY, work_id=WORK_A, tag_id=tag.id, origin="ai")
+
+    remove_tag_from_work(db, work_id=WORK_A, tag_id=tag.id)
+
+    with pytest.raises(TagNotFound):
+        get_tag(db, tag.id)
+
+
+def test_removing_an_ai_tag_still_used_elsewhere_keeps_the_tag(db):
+    """AI 碰巧选中了一个别的文献也在用的既有标签——摘掉这一篇的关联就行，
+    标签本身不能删，删了会影响那篇还在用它的文献。"""
+    tag = create_tag(db, library_id=LIBRARY, name="大家都用")
+    add_tag_to_work(db, library_id=LIBRARY, work_id=WORK_A, tag_id=tag.id, origin="ai")
+    add_tag_to_work(db, library_id=LIBRARY, work_id=WORK_B, tag_id=tag.id, origin="manual")
+
+    remove_tag_from_work(db, work_id=WORK_A, tag_id=tag.id)
+
+    assert get_tag(db, tag.id).id == tag.id
+    assert list_work_ids_for_tag(db, tag.id) == [WORK_B]
+
+
+def test_removing_a_manual_tag_never_deletes_it_even_if_orphaned(db):
+    """手动标签摘关联之后即使全库没人用了，也不删标签本身——这是自己选的
+    标签，不是在审一条被拒绝的 AI 提案，和上面两条 ai-origin 测试的区别
+    正是这次新规则要钉住的边界。"""
+    tag = create_tag(db, library_id=LIBRARY, name="手动建的")
+    add_tag_to_work(db, library_id=LIBRARY, work_id=WORK_A, tag_id=tag.id, origin="manual")
+
+    remove_tag_from_work(db, work_id=WORK_A, tag_id=tag.id)
+
+    assert get_tag(db, tag.id).id == tag.id
 
 
 # ── 三态聚合 ───────────────────────────────────────────────────────────────
@@ -1172,3 +1212,32 @@ def test_canonical_tag_key_is_not_the_tags_identity(db):
     first = create_tag(db, library_id=LIBRARY, name="CRISPR")
     second = create_tag(db, library_id=LIBRARY, name="crispr")
     assert first.id != second.id
+
+
+# ── canonical_tag_key_aliases ────────────────────────────────────────────
+#
+# `canonical_tag_key` 刻意不认单复数（上面
+# `test_canonical_tag_key_keeps_different_words_apart` 钉住了这一点）——
+# 这个函数是给"对齐时多认一下单复数"用的另一个口子，不改 `canonical_tag_key`
+# 本身的语义。
+
+
+def test_canonical_tag_key_aliases_includes_the_plural_form():
+    assert "biomarkers" in canonical_tag_key_aliases("biomarker")
+
+
+def test_canonical_tag_key_aliases_includes_the_singular_form():
+    assert "biomarker" in canonical_tag_key_aliases("biomarkers")
+
+
+def test_canonical_tag_key_aliases_strips_the_es_suffix():
+    """`box` → `boxes` 这种结尾本来就是 s/x/ch/sh 的词，复数是加 `es` 不是
+    加 `s`——不是这个函数处理的"简单变化"，所以只保证**从复数反推单数**
+    这一个方向（`boxes` 的 alias 里有 `box`），不保证反过来（`box` 的 alias
+    里没有 `boxes`，因为那条规则不是"结尾加一个 s"）。宁可漏判也不乱并。
+    """
+    assert "box" in canonical_tag_key_aliases("boxes")
+
+
+def test_canonical_tag_key_aliases_does_not_merge_unrelated_words():
+    assert set(canonical_tag_key_aliases("bus")).isdisjoint(canonical_tag_key_aliases("bug"))

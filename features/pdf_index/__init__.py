@@ -1,0 +1,31 @@
+"""features/pdf_index。详见 contract.py。"""
+
+from features.pdf_index.contract import (
+    BULK_INDEX_TRANSITIONS,
+    INDEXABLE_CONTENT_TYPES,
+    JOB_KIND_BULK_INDEX,
+    JOB_KIND_INDEX_ITEM,
+    BulkIndexOutcome,
+    BulkIndexResult,
+    IndexResult,
+    enqueue_bulk_index,
+    find_main_pdf_for_index,
+    index_attachment,
+    run_bulk_index_job,
+    search_work,
+)
+
+__all__ = [
+    "BULK_INDEX_TRANSITIONS",
+    "INDEXABLE_CONTENT_TYPES",
+    "JOB_KIND_BULK_INDEX",
+    "JOB_KIND_INDEX_ITEM",
+    "BulkIndexOutcome",
+    "BulkIndexResult",
+    "IndexResult",
+    "enqueue_bulk_index",
+    "find_main_pdf_for_index",
+    "index_attachment",
+    "run_bulk_index_job",
+    "search_work",
+]

@@ -1,0 +1,99 @@
+{# AI 聊文献的两栏面板：左侧会话历史，右侧当前对话（消息列表 + 输入框）。
+
+   独立聊天页（chat.html）和抽屉（library/index.html 的 `#chat-drawer-body`）
+   共用这一份——区别只在外层容器，内容是同一个住处。`routes_chat.py` 的
+   `chat_view` 带 `?panel=1` 时直接把这份片段整个当响应体，不套 base.html
+   的页面外壳，供 JS fetch 回来注入抽屉/原地换掉面板用。
+
+   `data-chat-nav`：切换会话的链接、新建/改名/删除会话的表单——JS 渐进增强时
+   拦下来，换成带 `panel=1` 的新内容，不整页刷新/不让抽屉跳出当前覆盖层
+   （见 base.html 的 `__chatSwapPanel`）。没有 JS 时就是普通链接/表单提交，
+   原样整页跳转——两条路径都要能用，这不是唯一路径。 #}
+<div class="chat-panel">
+  <aside class="chat-panel-rail">
+    <div class="chat-panel-rail-header">
+      <span class="chat-panel-title" title="{{ work.title }}">{{ work.title }}</span>
+      <form method="post" action="/l/{{ slug_and_id }}/works/{{ work.id }}/chat/threads" data-chat-nav>
+        <button type="submit" class="chat-new-thread-btn" title="新建会话" aria-label="新建会话">＋</button>
+      </form>
+    </div>
+    <div class="chat-thread-list">
+      {% for t in threads %}
+        <div class="chat-thread-row{% if active_thread and t.id == active_thread.id %} active{% endif %}">
+          <a href="/l/{{ slug_and_id }}/works/{{ work.id }}/chat?thread_id={{ t.id }}"
+             class="chat-thread-item" data-chat-nav>
+            <div class="chat-thread-label">{{ thread_labels[t.id] }}</div>
+            <div class="chat-thread-time muted">{{ t.updated_at.strftime("%m-%d %H:%M") }}</div>
+          </a>
+          <details class="chat-thread-more">
+            <summary aria-label="更多">⋯</summary>
+            <div class="chat-thread-more-panel">
+              <form method="post" class="chat-thread-rename-form" data-chat-nav
+                    action="/l/{{ slug_and_id }}/works/{{ work.id }}/chat/threads/{{ t.id }}/rename">
+                <input type="text" name="title" value="{{ thread_labels[t.id] }}" maxlength="80" required>
+                <button type="submit">改名</button>
+              </form>
+              <form method="post" data-chat-nav
+                    action="/l/{{ slug_and_id }}/works/{{ work.id }}/chat/threads/{{ t.id }}/delete"
+                    onsubmit="return confirm('删掉这个会话？不可撤销。')">
+                <button type="submit" class="chat-thread-more-danger">删除</button>
+              </form>
+            </div>
+          </details>
+        </div>
+      {% else %}
+        <div class="chat-thread-empty muted">还没有会话</div>
+      {% endfor %}
+    </div>
+  </aside>
+  <div class="chat-panel-main">
+    {# 这篇聊的材料基于什么——全文检索还是标题/摘要——不让用户猜
+       （2026-11-17，用户发现"没有 PDF 的话这是在聊什么"看不出来）。有/没有
+       主 PDF 都显示，新建会话前就能看到，不是开聊之后才知道。右边"导出会话"
+       只在有会话时显示——没有会话没东西可导（同一天，用户提到单条回答能
+       下载不够，整个会话也要能导出）。 #}
+    <div class="chat-grounding-badge {{ 'is-fulltext' if has_full_text else 'is-metadata' }}">
+      <span>
+        {% if has_full_text %}📄 基于全文 PDF（{{ chunk_summary.total_chunks }} 块）{% else %}📝 基于标题/摘要（没有 PDF 全文）{% endif %}
+        {% if chunk_summary %}
+          {# 默认不展示明细，鼠标/焦点移上去才弹一张小表格——平时不占地方，
+             想看的时候"一眼能看出来"（2026-11-20，用户的原话）。悬浮用纯
+             CSS（`:hover`/`:focus-within`），没有 JS。 #}
+          <span class="chat-index-info" tabindex="0">ⓘ
+            <table class="chat-index-info-popup">
+              <thead><tr><th>章节</th><th>块数</th><th>约字符数</th></tr></thead>
+              <tbody>
+                {% for s in chunk_summary.sections %}
+                  <tr><td>{{ s.label }}</td><td>{{ s.count }}</td><td>{{ s.chars }}</td></tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </span>
+        {% endif %}
+      </span>
+      {% if active_thread %}
+        <button type="button" class="chat-export-btn" data-chat-export
+                title="导出这个会话为 .md" aria-label="导出这个会话为 .md">⬇ 导出会话</button>
+      {% endif %}
+    </div>
+    {% if not active_thread %}
+      <div class="chat-empty-state">
+        还没开始聊这篇。
+        <form method="post" action="/l/{{ slug_and_id }}/works/{{ work.id }}/chat/threads" data-chat-nav>
+          <button type="submit" class="btn btn-primary">开始一个新会话</button>
+        </form>
+      </div>
+    {% else %}
+      <div class="chat-messages" data-chat-messages>
+        {% include "library/_chat_turn.html" %}
+      </div>
+      <div class="chat-panel-footer">
+        <form method="post" class="chat-input-form" data-chat-form
+              action="/l/{{ slug_and_id }}/works/{{ work.id }}/chat/threads/{{ active_thread.id }}/messages">
+          <textarea name="question" rows="1" placeholder="问点正文相关的问题……" required></textarea>
+          <button type="submit" class="chat-send-btn" aria-label="发送">↑</button>
+        </form>
+      </div>
+    {% endif %}
+  </div>
+</div>

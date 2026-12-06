@@ -67,6 +67,19 @@ const AUTH_WALL_PATTERNS = [
   /access through your institution/i,
 ];
 
+// 补充材料常见的命名方式——href 里出现这些词就不当正文 PDF 候选，和
+// `adapters/resolvers/generic_html.py` 的 `_SUPPLEMENTAL_RE` 是同一张表，
+// 两边各自维护一份是因为一个跑在 service worker 里（没有 DOM，只能看 href
+// 字符串，摸不到链接旁边的说明文字），一个跑在 Python 里能解析完整标签。
+// `mmc`/`moesm` 不加 `\b`：真实文件名长这样——`..._MOESM2_ESM.pdf`——前后
+// 挨着的都是下划线，正则的 `\w` 本来就包含下划线，`\b` 在这里永远匹配不上。
+const SUPPLEMENTAL_HREF_RE =
+  /suppl|supporting[\s_-]?information|appendix|additional[\s_-]?file|mmc\d|moesm\d/i;
+
+function looksSupplemental(href) {
+  return Boolean(href) && SUPPLEMENTAL_HREF_RE.test(href);
+}
+
 // 付费墙 / 没权限的正文文案，**跨站通用的兜底**（按家的那份在 publisher_rules.js）。
 // 只收那种不可能出现在可下载页面上的整句，别收 "Get Access" 这类侧栏常驻词——
 // 全局扫的词表宁可漏，不能误：误判一次就是把一篇本来能下的文章判成没权限。
@@ -263,13 +276,15 @@ const CHALLENGE_COOKIES = {
   //     （`ElsevierCra` 报 `INTERACTIVE`，见上面那条检测器）。这张表只回答
   //     "等哪条清关 cookie" 这一个问题。两个问题分开放，别再像 ⑤.e 那样
   //     给同一个事实开第二个住处。
-  // `swFetchIgnoresClearance: true` —— 这家的清关 cookie 哪怕已经有效，service
-  // worker 发的 fetch 一样读不到它（上面那段 §96 实测："人刚亲手清过的那一篇，
-  // SW 里 fetch 同一个地址回来的还是 53 KB 挑战页"）。所以"知道等哪条 cookie"
-  // （这个表回答的问题）和"拿到 cookie 之后 SW 的 fetch 能不能用上它"（下面
-  // `clearanceUsableInBackground` 回答的问题）是两件事，不能用同一个布尔值回答——
-  // 这一家正是两者答案不同的那个反例。
-  ElsevierCra: { cookie: (n) => n === "cra-ch-clearance", swFetchIgnoresClearance: true },
+  //   ⛔ **2026-11 中旬一度对这一家加过 `swFetchIgnoresClearance` 标记，整段
+  //   禁用了 `trySolveInteractiveWithExistingClearance`**，理由是 §96 量到
+  //   "重新 fetch 同一个还没跳转过的挑战入口地址"不行。但用户 2026-11-24 指出：
+  //   这家在清关 cookie 有效期内**本来就能自动下载成功**，是那次改动把这条路堵
+  //   死的——§96 测的是"原地重取同一个地址"，和 `trySolveInteractiveWithExisting
+  //   Clearance` 实际做的"**等标签页自己跳转、取跳转后的新地址**"不是同一件事，
+  //   当时把两者混为一谈了。按用户要求撤回那次改动，这家和其它家一样正常走
+  //   `canSolveChallenge` 这道闸。
+  ElsevierCra: { cookie: (n) => n === "cra-ch-clearance" },
 };
 
 /**
@@ -282,19 +297,6 @@ const CHALLENGE_COOKIES = {
  */
 function canSolveChallenge(type) {
   return Boolean(type) && Object.prototype.hasOwnProperty.call(CHALLENGE_COOKIES, type);
-}
-
-/**
- * 清关 cookie 已经有效的情况下，service worker 的后台 fetch 能不能吃到它的放行。
- *
- * 只有 `trySolveInteractiveWithExistingClearance` 这一条路径该问这个问题——它赌的
- * 正是"cookie 有效 → SW fetch 也会被放行"，`ElsevierCra` 是这个赌注已经实测输掉
- * 的反例（见上面 `swFetchIgnoresClearance` 的注释），对这家再试一次只是白等 7.5 秒
- * 后原样交回给人，不如直接交回给人。
- */
-function clearanceUsableInBackground(type) {
-  const entry = CHALLENGE_COOKIES[type];
-  return Boolean(entry) && !entry.swFetchIgnoresClearance;
 }
 
 /**
@@ -634,8 +636,21 @@ function extractFromHtml(html, finalUrl, response = null) {
   const titleMatch = html.match(/<title[^>]*>([\s\S]{0,300}?)<\/title>/i);
   const title = titleMatch ? titleMatch[1].replace(/\s+/g, " ").trim() : "";
 
+  // ★ `cf-turnstile` 是 Cloudflare 官方文档里 Turnstile 挂件容器的 class 名
+  //   （真渲染出来的那个验证码框）——**不能**改回"整页随便哪儿出现
+  //   `challenges.cloudflare.com` 这串域名就算命中"的旧写法。真实撞过的反例
+  //   （work 964，Ovid 的 Cdk5 一文）：页面是一篇正常的长文章（正文 5 万+
+  //   字符），里面某个和这篇文章毫不相关的分析/表单组件把 Turnstile 的**加载
+  //   脚本地址**写进了一段 JSON 配置（`"captchaProps":{"cfTurnstileCaptchaScript":
+  //   "https://challenges.cloudflare.com/..."}`）——域名字符串确实出现了，但
+  //   没有任何验证码挂件真的渲染在页面上挡着用户。旧写法把"这个域名被提到过"
+  //   当成"有验证码在挡路"，整篇文章因此被误判成 has_captcha，连 PDF 候选链接
+  //   都没抽就放弃了。和 `g-captcha`/`h-captcha` 用的是同一条纪律：认**挂件
+  //   容器真的渲染出来的 class**，不认"脚本地址在正文某处出现过"——后者只能
+  //   证明"这页加载过这个库"，不能证明"这页现在正拿它挡用户"，第 643 行那段
+  //   注释讲的是同一类风险，只是当时只堵了词表检测器那一半，没堵到这边。
   const hasChallengeMarkup =
-    /id=["']challenge-form["']|id=["']cf-challenge-running["']|challenges\.cloudflare\.com|class=["'][^"']*\b[gh]-captcha\b/i.test(
+    /id=["']challenge-form["']|id=["']cf-challenge-running["']|class=["'][^"']*\b(?:[gh]-captcha|cf-turnstile)\b/i.test(
       html
     );
   // 挑战页的两个真特征：标题就是那句话，以及整页**几乎没有可读内容**。
@@ -686,21 +701,40 @@ function extractFromHtml(html, finalUrl, response = null) {
 
   const links = [];
   const metaUrl = metaPdfUrl(html, finalUrl);
-  if (metaUrl) {
+  if (metaUrl && !looksSupplemental(metaUrl)) {
     links.push(metaUrl);
   }
   const relPdf = html.match(
     /<link[^>]+rel=["']alternate["'][^>]+type=["']application\/pdf["'][^>]*href=["']([^"']+)["']/i
   );
   if (relPdf) {
-    links.push(absoluteUrl(relPdf[1], finalUrl));
+    const relHref = absoluteUrl(relPdf[1], finalUrl);
+    if (relHref && !looksSupplemental(relHref)) {
+      links.push(relHref);
+    }
   }
+  // ★ 正文里随手扫出来的 `href` 这一级是最不可信的来源——真实撞到的 bug
+  //   （work 1530，Pushpakom 那篇药物重定位综述）：文章讨论的某个药物，正文里
+  //   引了药监局的产品说明书 PDF、出版商自己财报的 PDF，单看"以 .pdf 结尾"
+  //   完全合法，但跟这篇文章毫无关系——拦得住的只有"域名跟文章自己的域名
+  //   对不上"这一条，补充材料那几个关键词（mmc/moesm/supplement）拦不住
+  //   它，因为它压根不是补充材料，是正文里提到的别的文献。
+  //   `metaUrl`/`relPdf` 是出版商自己写的标签，哪怕跨域（补充材料常挂在
+  //   CDN 子域名）也还是在说"这是我这篇文章的资源"，不做这道域名限制。
+  const articleHost = hostOf(finalUrl);
   const hrefs = html.match(/href=["']([^"']+)["']/gi) || [];
   hrefs.forEach((raw) => {
     const href = absoluteUrl(raw.slice(6, -1), finalUrl);
-    if (href && /\.pdf(\?|#|$)|\/pdf\/|\/pdfdirect\/|\/epdf\/|type=printable/i.test(href)) {
-      links.push(href);
+    if (!href || !/\.pdf(\?|#|$)|\/pdf\/|\/pdfdirect\/|\/epdf\/|type=printable/i.test(href)) {
+      return;
     }
+    if (looksSupplemental(href)) {
+      return;
+    }
+    if (articleHost && hostOf(href) !== articleHost) {
+      return;
+    }
+    links.push(href);
   });
   // Wiley：`/doi/pdf/<doi>` 是 HTML 阅读器页，真文件在 `/doi/pdfdirect/<doi>`，
   // 而且它的下载按钮是 JS 控件，页面上抓不到对应的链接。见 observe.js 同一段注释。
@@ -811,7 +845,6 @@ export {
   absoluteUrl,
   detectChallenge,
   canSolveChallenge,
-  clearanceUsableInBackground,
   shouldSolveInBackground,
   looksLikeTransientInterstitial,
   elsevierPdfUrl,

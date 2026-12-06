@@ -46,3 +46,41 @@ document.getElementById("check").addEventListener("click", () => {
   say("检查中…");
   chrome.runtime.sendMessage({ type: "poll_now" }, () => say("检查完了，看看浏览器有没有弹出标签页。"));
 });
+
+// ── Telegram 目的地：保存即创建一条（第一条自动生效，见
+// features/chat_delivery.add_telegram_destination）────────────────────────
+const tgChatIdInput = document.getElementById("tgChatId");
+const tgBotTokenInput = document.getElementById("tgBotToken");
+const tgStatusEl = document.getElementById("tgStatus");
+
+function sayTg(text) {
+  tgStatusEl.textContent = text;
+}
+
+document.getElementById("tgSave").addEventListener("click", async () => {
+  const chatId = tgChatIdInput.value.trim();
+  const botToken = tgBotTokenInput.value.trim();
+  if (!chatId || !botToken) {
+    sayTg("chat_id 和 bot token 都要填。");
+    return;
+  }
+  const { serverUrl, apiToken } = await chrome.storage.local.get(["serverUrl", "apiToken"]);
+  if (!serverUrl || !apiToken) {
+    sayTg("先填好上面的服务器地址和访问令牌、点「保存」。");
+    return;
+  }
+  sayTg("保存中…");
+  try {
+    const response = await fetch(serverUrl.replace(/\/+$/, "") + "/api/extension/telegram/destinations", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer " + apiToken },
+      body: JSON.stringify({ chat_id: chatId, bot_token: botToken }),
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.detail || ("服务端返回 " + response.status));
+    sayTg("已保存，生效中：" + data.chat_id);
+    tgBotTokenInput.value = "";
+  } catch (error) {
+    sayTg("保存失败：" + error.message);
+  }
+});

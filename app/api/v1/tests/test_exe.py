@@ -7,13 +7,20 @@
 PubMed 一律打桩，理由见 `helpers.py`。
 """
 
+import json
+
+import httpx
+
 from app.api.v1.tests.helpers import make_folder, record, register, setup
+from app.shell.deps import ai_llm_transport as ai_llm_transport_dependency
+from app.shell.deps import telegram_transport as telegram_transport_dependency
 
 CMDS = {"import", "ls", "dirs", "libs", "tags", "job",
         "mkdir", "mvdir", "rmdir", "cp", "mv", "unfile", "tag", "untag",
-        "rm", "restore", "purge", "refresh", "fulltext", "review", "merge",
+        "rm", "restore", "purge", "refresh", "fulltext", "review", "index", "merge",
         "cite", "export", "note", "note-set", "rename-files",
-        "proxy-test", "mail-test", "intents", "discover", "dups", "dismiss"}
+        "proxy-test", "mail-test", "intents", "mkintent", "discover", "mktopic", "dests", "route", "dups", "dismiss",
+        "chat", "chatend", "chatroom", "rooms", "rooms-rm", "chattag", "aitag"}
 
 
 def _post(client, token, params):
@@ -862,7 +869,8 @@ def _ai_setup(client, *, templates=("甲段",)):
 
 
 def test_review_queues_it_and_the_job_id_is_the_one_to_poll(client, monkeypatch):
-    """★ 全站唯一一条真排队的 cmd，所以这条钉的是**两种 job 分得清**：
+    """★ 这条钉的是**两种 job 分得清**（`review`/`discover` 都真排队，其余
+    cmd 同步跑完回终态 job）：
 
     `status == "queued"` 且 counts 全是 0（一篇都还没跑）→ `job_id` 要轮询；
     同步那几条回来时 status 已是终态 → `job_id` 是历史记录。两种长一样的话，
@@ -947,6 +955,45 @@ def test_review_does_not_take_a_connection_id(client, monkeypatch):
     _ai_setup(client)
     response = _post(client, token, {"cmd": "review", "dir": "keep", "connection_id": "1"})
     assert response.status_code == 422, response.text
+
+
+# ── cmd: index ────────────────────────────────────────────────────────────
+
+
+def test_index_only_queues_it(client, monkeypatch):
+    """★ 和 `review` 一样是真排队的 cmd：`status == "queued"`、counts 全 0
+    （一篇都还没跑），`job_id` 才是要轮询的那个。这里**不打桩、不建真 PDF**——
+    索引跑没跑完不是这一层的判据（那在 `features/pdf_index` 的测试里），
+    这一层只钉"排对了队"。"""
+    token, _url, _lib = _two_works(client, monkeypatch, "ex79")
+
+    response = _post(client, token, {"cmd": "index", "dir": "keep"})
+    assert response.status_code == 200, response.text
+    result = response.json()["result"]
+    assert result["status"] == "queued", result
+    assert result["total"] == 1
+    assert result["counts"] == {"total": 1, "done": 0, "skipped": 0, "failed": 0}
+
+    from app.shell.deps import db as db_dep
+    from domain.jobs import get_job
+
+    gen = client.app.dependency_overrides[db_dep]()
+    session = next(gen)
+    try:
+        queued = get_job(session, response.json()["job_id"])
+        assert queued.kind == "pdf_index_bulk", queued.kind
+    finally:
+        gen.close()
+
+
+def test_index_refuses_a_selection_that_matched_nothing(client, monkeypatch):
+    """选中 0 篇 → 400（`enqueue_bulk_index` 的 `ValueError` 经 `as_http` 翻成
+    400），不是一条 total=0 的空 job——空 job 的横幅上多一行"索引 0/0"，
+    用户看不出发生了什么。"""
+    token, _url, _lib = _two_works(client, monkeypatch, "ex79b")
+
+    response = _post(client, token, {"cmd": "index", "q": "这个词一篇都不该命中"})
+    assert response.status_code == 400, response.text
 
 
 # ── cmd: merge ──────────────────────────────────────────────────────────────
@@ -1491,14 +1538,249 @@ def test_discover_lists_my_intents_when_the_name_is_wrong(client, monkeypatch):
     assert "我的意图" in again.json()["detail"], again.json()["detail"]
 
 
+def _openai_query_transport(query: str, rationale: str = "因为这是核心关键词"):
+    content = json.dumps({"query": query, "rationale": rationale})
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    return httpx.MockTransport(handler)
+
+
+def test_mkintent_creates_and_compiles(client, monkeypatch):
+    """建意图顺手编译——不然建完还要再打一条命令才能跑。"""
+    token, _url, _lib = setup(client, monkeypatch, username="ex119a")
+    _ai_setup(client)
+    client.app.dependency_overrides[ai_llm_transport_dependency] = (
+        lambda: _openai_query_transport("CRISPR in vivo delivery")
+    )
+    try:
+        response = _post(client, token, {
+            "cmd": "mkintent", "name": "我的意图", "question": "CRISPR 体内递送的最新进展",
+        })
+    finally:
+        del client.app.dependency_overrides[ai_llm_transport_dependency]
+    assert response.status_code == 200, response.text
+    result = response.json()["result"]
+    assert result["compile_status"] == "ready", result
+    assert result["query"] == "CRISPR in vivo delivery", result
+
+    listed = _get(client, token, {"cmd": "intents"}).json()["result"]
+    assert [row["name"] for row in listed] == ["我的意图"]
+
+
+def test_mkintent_without_ai_profile_still_creates_but_reports_skipped(client, monkeypatch):
+    """没配 AI 连接、没配 Telegram 目的地时意图照样建出来——两步都只是跳过，
+    回声里说清楚为什么，不是建了一半又报错回滚。"""
+    token, _url, _lib = setup(client, monkeypatch, username="ex119b")
+
+    response = _post(client, token, {"cmd": "mkintent", "name": "我的意图", "question": "问题"})
+    assert response.status_code == 200, response.text
+    result = response.json()["result"]
+    assert result["compile_status"] == "skipped"
+    assert result["follows_default"] is True and result["destinations"] == []
+
+    listed = _get(client, token, {"cmd": "intents"}).json()["result"]
+    assert [row["name"] for row in listed] == ["我的意图"]
+    assert listed[0]["follows_default"] is True
+
+
+def test_mkintent_does_not_touch_telegram_the_topic_is_made_on_first_push(client, monkeypatch):
+    """话题懒创建：建意图时一次 Telegram 请求都不发（默认传输是确定性 503，发了就会失败）。"""
+    token, _url, _lib = setup(client, monkeypatch, username="ex119f")
+    _telegram_setup(client, token)
+    response = _post(client, token, {"cmd": "mkintent", "name": "我的意图", "question": "问题"})
+    assert response.status_code == 200, response.text
+    assert "telegram_topic_status" not in response.json()["result"]
+    assert _get(client, token, {"cmd": "intents"}).json()["result"][0]["follows_default"] is True
+
+
+def test_mkintent_sets_a_default_daily_schedule(client, monkeypatch):
+    """★ 用户要求"REST API 添加的时候自动给个更新时间，每天"——建完就有
+    调度，不用再去设置页手动配一次，否则这个意图永远不会自动跑。"""
+    token, _url, _lib = setup(client, monkeypatch, username="ex119g")
+
+    response = _post(client, token, {"cmd": "mkintent", "name": "我的意图", "question": "问题"})
+    assert response.status_code == 200, response.text
+    assert response.json()["result"]["schedule_cron"] == "0 1 * * *"
+
+    listed = _get(client, token, {"cmd": "intents"}).json()["result"]
+    assert listed[0]["schedule_cron"] == "0 1 * * *"
+    assert listed[0]["schedule_enabled"] is True
+
+
+def test_mkintent_defaults_to_literature_only(client, monkeypatch):
+    token, _url, _lib = setup(client, monkeypatch, username="ex119h")
+
+    response = _post(client, token, {"cmd": "mkintent", "name": "我的意图", "question": "问题"})
+    assert response.json()["result"]["search_kinds"] == ["literature"]
+
+    listed = _get(client, token, {"cmd": "intents"}).json()["result"]
+    assert listed[0]["search_kinds"] == ["literature"]
+
+
+def test_mkintent_accepts_multiple_search_kinds(client, monkeypatch):
+    """★ 用户要求"这个 intent 要加一个启用哪个搜索类型的复选框"——REST 这边
+    对应的是可重复的 `search_kinds` 参数。"""
+    token, _url, _lib = setup(client, monkeypatch, username="ex119i")
+
+    response = _post(client, token, {
+        "cmd": "mkintent", "name": "我的意图", "question": "问题",
+        "search_kinds": ["literature", "grant"],
+    })
+    assert response.status_code == 200, response.text
+    assert response.json()["result"]["search_kinds"] == ["literature", "grant"]
+
+    listed = _get(client, token, {"cmd": "intents"}).json()["result"]
+    assert listed[0]["search_kinds"] == ["literature", "grant"]
+
+
+def test_mkintent_rejects_unknown_search_kind(client, monkeypatch):
+    token, _url, _lib = setup(client, monkeypatch, username="ex119j")
+
+    response = _post(client, token, {
+        "cmd": "mkintent", "name": "我的意图", "question": "问题", "search_kinds": ["preprint"],
+    })
+    assert response.status_code == 400, response.text
+
+
+def test_mkintent_rejects_duplicate_name(client, monkeypatch):
+    token, _url, _lib = setup(client, monkeypatch, username="ex119c")
+    assert _post(client, token, {"cmd": "mkintent", "name": "重名", "question": "a"}).status_code == 200
+    dup = _post(client, token, {"cmd": "mkintent", "name": "重名", "question": "b"})
+    assert dup.status_code == 400, dup.text
+
+
+def test_discover_without_ai_profile_is_409(client, monkeypatch):
+    token, _url, _lib = setup(client, monkeypatch, username="ex119d")
+    client.post("/settings/intents/create",
+                data={"name": "没配AI", "question_text": "问题"})
+    response = _post(client, token, {"cmd": "discover", "intent": "没配AI"})
+    assert response.status_code == 409, response.text
+    assert "AI" in response.json()["detail"], response.json()["detail"]
+
+
+def test_discover_queues_a_job_once_the_intent_is_ready(client, monkeypatch):
+    """★ `discover` 现在是真排队：拿到的是一个 `queued` 的 job_id，不是一个
+    "跑完了找到几篇"的同步结果。"""
+    token, _url, _lib = setup(client, monkeypatch, username="ex119e")
+    _ai_setup(client)
+    client.app.dependency_overrides[ai_llm_transport_dependency] = (
+        lambda: _openai_query_transport("CRISPR in vivo delivery")
+    )
+    try:
+        made = _post(client, token, {"cmd": "mkintent", "name": "我的意图", "question": "问题"})
+    finally:
+        del client.app.dependency_overrides[ai_llm_transport_dependency]
+    assert made.json()["result"]["compile_status"] == "ready", made.json()
+
+    response = _post(client, token, {"cmd": "discover", "intent": "我的意图"})
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["result"] == {"intent": "我的意图"}
+    assert payload["job_id"] is not None
+
+    polled = _get(client, token, {"cmd": "job", "id": str(payload["job_id"])})
+    assert polled.json()["result"]["status"] == "queued"
+
+
 def test_discover_refuses_an_intent_with_no_compiled_query(client, monkeypatch):
     """★ 刚建的意图还没编译出检索式 → 409（请求没错，是这条意图**当前的状态**
-    和它冲突），不是 500，也不是"跑了一轮但什么都没找到"。"""
+    和它冲突），不是 500，也不是"排进队列但什么都没找到"。
+
+    先配一条 AI 连接，不然这条 409 会被"这个账号没配 AI 连接"那条更早的检查
+    挡住——那样这条测试其实什么都没验到还没编译这件事。"""
     token, _url, _lib = setup(client, monkeypatch, username="ex119")
+    client.post("/settings/ai-profiles/create", data={
+        "provider": "openai_compat", "name": "测试连接", "model": "gpt-4o-mini", "api_key": "sk-test",
+    })
     client.post("/settings/intents/create",
                 data={"name": "还没编译", "question_text": "问题"})
     response = _post(client, token, {"cmd": "discover", "intent": "还没编译"})
     assert response.status_code == 409, response.text
+    assert "检索式" in response.json()["detail"], response.json()["detail"]
+
+
+# ── cmd: mktopic ─────────────────────────────────────────────────────────────
+
+
+def _telegram_setup(client, token, *, chat_id="12345", bot_token="bot-token-abc"):
+    """配一条 Telegram 目的地——走浏览器扩展那条配置入口（`POST
+    /telegram/destinations`），和真实配置路径一致（网页设置页没有这个分区，
+    见 `app/api/extension/telegram.py` 文件头）。"""
+    response = client.post(
+        "/api/extension/telegram/destinations",
+        json={"name": "", "chat_id": chat_id, "thread_id": None, "bot_token": bot_token},
+        headers={"X-Api-Key": token},
+    )
+    assert response.status_code == 200, response.text
+
+
+def _create_forum_topic_transport(message_thread_id=99):
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert "createForumTopic" in str(request.url), request.url
+        return httpx.Response(200, json={"ok": True, "result": {
+            "message_thread_id": message_thread_id, "name": "话题", "icon_color": 0,
+        }})
+
+    return httpx.MockTransport(handler)
+
+
+def test_mktopic_creates_a_topic_and_persists_thread_id(client, monkeypatch):
+    """建话题成功就把 `message_thread_id` 存回这个意图——之后 `discover` 推送
+    才知道该发到哪个话题。"""
+    token, _url, _lib = setup(client, monkeypatch, username="ex120a")
+    _telegram_setup(client, token)
+    client.post("/settings/intents/create", data={"name": "我的意图", "question_text": "问题"})
+
+    client.app.dependency_overrides[telegram_transport_dependency] = (
+        lambda: _create_forum_topic_transport(99)
+    )
+    try:
+        response = _post(client, token, {"cmd": "mktopic", "intent": "我的意图"})
+    finally:
+        del client.app.dependency_overrides[telegram_transport_dependency]
+    assert response.status_code == 200, response.text
+    result = response.json()["result"]
+    assert result == {"intent": "我的意图", "topics": [
+        {"destination": "12345", "thread_id": 99, "created": True}]}
+
+
+def test_mktopic_is_idempotent_once_already_set(client, monkeypatch):
+    """已经建过话题就直接回现成的那个值，不重新建——不打桩也能跑通，
+    因为根本不该再碰网络。"""
+    token, _url, _lib = setup(client, monkeypatch, username="ex120b")
+    _telegram_setup(client, token)
+    client.post("/settings/intents/create", data={"name": "我的意图", "question_text": "问题"})
+
+    client.app.dependency_overrides[telegram_transport_dependency] = (
+        lambda: _create_forum_topic_transport(99)
+    )
+    try:
+        first = _post(client, token, {"cmd": "mktopic", "intent": "我的意图"})
+    finally:
+        del client.app.dependency_overrides[telegram_transport_dependency]
+    assert first.json()["result"]["topics"][0]["created"] is True
+
+    #: 第二次故意**不覆盖** `telegram_transport`——默认值是确定性 503，真的
+    #: 发了网络请求的话这次就会报 `TelegramError`，而不是直接回现成的值。
+    second = _post(client, token, {"cmd": "mktopic", "intent": "我的意图"})
+    assert second.status_code == 200, second.text
+    assert second.json()["result"]["topics"] == [{"destination": "12345", "thread_id": 99, "created": False}]
+
+
+def test_mktopic_without_telegram_destination_is_409(client, monkeypatch):
+    token, _url, _lib = setup(client, monkeypatch, username="ex120c")
+    client.post("/settings/intents/create", data={"name": "我的意图", "question_text": "问题"})
+
+    response = _post(client, token, {"cmd": "mktopic", "intent": "我的意图"})
+    assert response.status_code == 409, response.text
+
+
+def test_mktopic_unknown_intent_is_404(client, monkeypatch):
+    token, _url, _lib = setup(client, monkeypatch, username="ex120d")
+    response = _post(client, token, {"cmd": "mktopic", "intent": "不存在"})
+    assert response.status_code == 404, response.text
 
 
 # ── cmd: dups / dismiss ─────────────────────────────────────────────────────
@@ -1591,3 +1873,368 @@ def test_dismissing_someone_elses_pair_fails_without_touching_it(client, monkeyp
     #: 这个 cookie 会话无关——第一版在这儿写了 `register(...)` 想"切回 A"，
     #: 那不是登录，而且撞上"用户名已被占用"，测试当场红。
     assert len(_get(client, token_a, {"cmd": "dups"}).json()["result"]) == 1
+
+
+# ── level（Telegram 命令机器人按它决定直接跑还是先确认）──────────────────────
+
+
+def test_help_gives_every_cmd_a_level_derived_from_writes_and_confirm(client, monkeypatch):
+    token, _url, _lib = setup(client, monkeypatch, username="lv1")
+    listed = {row["name"]: row for row in _get(client, token).json()["result"]["commands"]}
+    assert all(row["level"] in ("read", "write", "irreversible") for row in listed.values())
+    assert {n for n, r in listed.items() if r["level"] == "irreversible"} == {
+        "rmdir", "purge", "rename-files", "merge", "rooms-rm"}
+    assert listed["ls"]["level"] == "read" and listed["import"]["level"] == "write"
+    assert listed["chat"]["level"] == "write" and listed["chattag"]["level"] == "write"
+    for row in listed.values():  # 不另存一份：level 和 writes/needs_confirm 永远对得上
+        assert (row["level"] == "irreversible") == row["needs_confirm"]
+        assert (row["level"] == "read") == (not row["writes"])
+
+
+# ── cmd: chat / chatend ────────────────────────────────────────────────────
+
+
+def _chat_transport(*replies: str):
+    """每次 LLM 请求依次回一条 JSON 内容。`chat` 对没有全文索引的文献只发一次请求。"""
+    bodies = list(replies)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"choices": [{"message": {"content": bodies.pop(0)}}]})
+
+    return httpx.MockTransport(handler)
+
+
+def _with_ai(client, transport):
+    client.app.dependency_overrides[ai_llm_transport_dependency] = lambda: transport
+
+
+def _unwith_ai(client):
+    client.app.dependency_overrides.pop(ai_llm_transport_dependency, None)
+
+
+def _imported_work(client, token, monkeypatch=None):
+    out = _post(client, token, {"cmd": "import", "term": "1001"})
+    assert out.status_code == 200, out.text
+    return out.json()["result"]["items"][0]["work_id"]
+
+
+def test_chat_new_thread_then_continue_and_end_writes_note(client, monkeypatch):
+    token, url, _lib = setup(client, monkeypatch, username="ch1",
+                             by_pmid={"1001": record("1001", "Baicalin and apoptosis")})
+    _ai_setup(client)
+    work_id = _imported_work(client, token)
+
+    _with_ai(client, _chat_transport(json.dumps({"answer": "第一轮回答"}),
+                                     json.dumps({"answer": "第二轮回答"})))
+    try:
+        first = _post(client, token, {"cmd": "chat", "term": "1001", "text": "它是做什么的？"})
+        assert first.status_code == 200, first.text
+        r1 = first.json()["result"]
+        assert r1["answer"] == "第一轮回答" and r1["role"] == "assistant" and r1["title"]
+        thread_id = r1["thread_id"]
+
+        second = _post(client, token, {"cmd": "chat", "text": "再说说", "thread_id": thread_id})
+        assert second.json()["result"]["thread_id"] == thread_id
+        assert second.json()["result"]["answer"] == "第二轮回答"
+    finally:
+        _unwith_ai(client)
+
+    # 网页聊天页看得到同一场会话（同一张 ChatThread 表）
+    page = client.get(f"{url}works/{work_id}/chat", params={"thread_id": thread_id}).text
+    assert "第一轮回答" in page and "第二轮回答" in page
+
+    _with_ai(client, _chat_transport(json.dumps(
+        {"summary": "讨论了黄芩苷抗凋亡", "tags": ["apoptosis", "baicalin"]})))
+    try:
+        ended = _post(client, token, {"cmd": "chatend", "thread_id": thread_id})
+    finally:
+        _unwith_ai(client)
+    assert ended.status_code == 200, ended.text
+    result = ended.json()["result"]
+    assert result["summary"] == "讨论了黄芩苷抗凋亡"
+    assert result["suggested_tags"] == ["apoptosis", "baicalin"] and result["note_written"] is True
+
+    note = _get(client, token, {"cmd": "note", "term": "1001", "type": "pmid"}).json()["result"]["note"]
+    assert f"【AI 聊文献 · 会话 #{thread_id}】" in note and "讨论了黄芩苷抗凋亡" in note
+
+
+def test_chatend_appends_to_existing_note_and_is_idempotent(client, monkeypatch):
+    token, _url, _lib = setup(client, monkeypatch, username="ch2",
+                              by_pmid={"1001": record("1001", "Baicalin and apoptosis")})
+    _ai_setup(client)
+    work_id = _imported_work(client, token)
+    _post(client, token, {"cmd": "note-set", "term": "1001", "type": "pmid", "text": "我自己的笔记"})
+
+    _with_ai(client, _chat_transport(json.dumps({"answer": "答"})))
+    try:
+        thread_id = _post(client, token, {"cmd": "chat", "term": "1001", "text": "问"}
+                          ).json()["result"]["thread_id"]
+    finally:
+        _unwith_ai(client)
+
+    for summary in ("摘要一", "摘要二"):
+        _with_ai(client, _chat_transport(json.dumps({"summary": summary, "tags": []})))
+        try:
+            assert _post(client, token, {"cmd": "chatend", "thread_id": thread_id}).status_code == 200
+        finally:
+            _unwith_ai(client)
+
+    note = _get(client, token, {"cmd": "note", "term": "1001", "type": "pmid"}).json()["result"]["note"]
+    assert note.startswith("我自己的笔记")           # 不覆盖原有笔记
+    assert "摘要二" in note and "摘要一" not in note  # 同一会话重复收尾 = 原地换
+    assert note.count("【AI 聊文献") == 1
+
+
+def test_chat_rejects_a_work_from_nowhere_and_someone_elses_thread(client, monkeypatch):
+    token, _url, _lib = setup(client, monkeypatch, username="ch3")
+    _ai_setup(client)
+    assert _post(client, token, {"cmd": "chat", "term": "99999999", "text": "x"}).status_code == 404
+    assert _post(client, token, {"cmd": "chat", "text": "x"}).status_code == 400   # 没有 term 也没有 thread_id
+    assert _post(client, token, {"cmd": "chat", "thread_id": 1, "text": "x"}).status_code == 404
+    assert _post(client, token, {"cmd": "chatend", "thread_id": 1}).status_code == 404
+    assert _post(client, token, {"cmd": "chattag", "thread_id": 1, "name": "x"}).status_code == 404
+
+
+def test_chat_without_ai_profile_is_a_system_message_not_a_crash(client, monkeypatch):
+    token, _url, _lib = setup(client, monkeypatch, username="ch4",
+                              by_pmid={"1001": record("1001", "T")})
+    work_id = _imported_work(client, token)
+    out = _post(client, token, {"cmd": "chat", "term": "1001", "text": "hi"})
+    assert out.status_code == 200, out.text
+    assert out.json()["result"]["role"] == "system"
+    assert "AI" in out.json()["result"]["answer"]
+
+
+def test_chatend_without_ai_profile_is_400(client, monkeypatch):
+    token, _url, _lib = setup(client, monkeypatch, username="ch5",
+                              by_pmid={"1001": record("1001", "T")})
+    work_id = _imported_work(client, token)
+    out = _post(client, token, {"cmd": "chat", "term": "1001", "text": "hi"})
+    thread_id = out.json()["result"]["thread_id"]
+    assert _post(client, token, {"cmd": "chatend", "thread_id": thread_id}).status_code == 400
+
+
+def test_chattag_tags_exactly_the_chatted_work(client, monkeypatch):
+    token, _url, _lib = setup(client, monkeypatch, username="ch6",
+                              by_pmid={"1001": record("1001", "Baicalin"), "1002": record("1002", "Baicalin Two")})
+    _post(client, token, {"cmd": "import", "term": ["1001", "1002"]})
+    out = _post(client, token, {"cmd": "chat", "term": "1001", "text": "hi"})  # 无 AI 连接 → 系统消息，会话照样建
+    thread_id = out.json()["result"]["thread_id"]
+    tagged = _post(client, token, {"cmd": "chattag", "thread_id": thread_id, "name": ["apoptosis", "baicalin"]})
+    assert tagged.status_code == 200, tagged.text
+    assert tagged.json()["result"]["tags"] == ["apoptosis", "baicalin"]
+    only_first = _get(client, token, {"cmd": "ls", "tag": "apoptosis"}).json()["result"]
+    assert [i["title"] for i in only_first["items"]] == ["Baicalin"]
+
+
+def test_aitag_queues_and_refuses_when_unconfigured(client, monkeypatch):
+    token, _url, _lib = setup(client, monkeypatch, username="at1",
+                              by_pmid={"1001": record("1001", "Tag Me")})
+    _post(client, token, {"cmd": "import", "term": "1001"})
+    # 没配 AI 连接 → 409，不排队
+    assert _post(client, token, {"cmd": "aitag", "q": "Tag Me"}).status_code == 409
+    # 配了连接但一个标签模板都没有 → 仍然 409（配置错当场报，不排队）
+    _ai_setup(client, templates=())
+    no_tpl = _post(client, token, {"cmd": "aitag", "q": "Tag Me"})
+    assert no_tpl.status_code == 409 and "标签模板" in no_tpl.json()["detail"]
+    # 选不中任何东西 → 400
+    assert _post(client, token, {"cmd": "aitag", "q": "zzz-no-such"}).status_code == 400
+    # 建了标签模板 → 真排队
+    assert client.post("/settings/ai-tag-templates", data={
+        "name": "按机制", "instruction": "按作用机制打标签"}).status_code == 200
+    out = _post(client, token, {"cmd": "aitag", "q": "Tag Me"})
+    assert out.status_code == 200, out.text
+    assert out.json()["job_id"] is not None and out.json()["result"]["status"] == "queued"
+
+
+# ── cmd: dests / route / mkintent to= ────────────────────────────────────────
+
+_DISCORD = "discord://123456789012345678/abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab"
+
+
+def _apprise_setup(client, name="我的Discord"):
+    from infra.db import SessionFactory  # noqa: F401 — 走设置页路由，和真实配置路径一致
+    response = client.post("/settings/telegram/apprise", data={"name": name, "url": _DISCORD})
+    assert response.status_code == 200, response.text
+
+
+def test_dests_lists_destinations_with_service_purposes_and_default(client, monkeypatch):
+    token, _url, _lib = setup(client, monkeypatch, username="ex121a")
+    _telegram_setup(client, token)
+    _apprise_setup(client)
+    rows = {row["name"]: row for row in _get(client, token, {"cmd": "dests"}).json()["result"]}
+    assert rows["12345"]["service"] == "telegram" and rows["12345"]["default_push"] is True
+    assert rows["我的Discord"]["service"] == "apprise:discord" and rows["我的Discord"]["purposes"] == ["push"]
+    assert _DISCORD not in json.dumps(rows)                       # URL 是密文，不出现在任何回声里
+
+
+def test_route_sets_and_clears_an_intents_destinations(client, monkeypatch):
+    token, _url, _lib = setup(client, monkeypatch, username="ex121b")
+    _telegram_setup(client, token)
+    _apprise_setup(client)
+    client.post("/settings/intents/create", data={"name": "我的意图", "question_text": "问题"})
+
+    done = _post(client, token, {"cmd": "route", "intent": "我的意图", "to": ["我的Discord", "12345"]})
+    assert done.status_code == 200, done.text
+    assert done.json()["result"] == {"intent": "我的意图", "destinations": ["我的Discord", "12345"],
+                                     "follows_default": False}
+    assert _get(client, token, {"cmd": "intents"}).json()["result"][0]["destinations"] == ["我的Discord", "12345"]
+
+    cleared = _post(client, token, {"cmd": "route", "intent": "我的意图", "to": "default"})
+    assert cleared.json()["result"]["follows_default"] is True
+
+
+def test_route_rejects_an_unknown_destination_and_lists_the_valid_ones(client, monkeypatch):
+    token, _url, _lib = setup(client, monkeypatch, username="ex121c")
+    _telegram_setup(client, token)
+    client.post("/settings/intents/create", data={"name": "我的意图", "question_text": "问题"})
+    response = _post(client, token, {"cmd": "route", "intent": "我的意图", "to": "不存在"})
+    assert response.status_code == 400 and "12345" in response.json()["detail"]
+
+
+def test_mkintent_to_routes_the_new_intent(client, monkeypatch):
+    token, _url, _lib = setup(client, monkeypatch, username="ex121d")
+    _apprise_setup(client)
+    response = _post(client, token, {"cmd": "mkintent", "name": "我的意图", "question": "问题",
+                                     "to": "我的Discord"})
+    assert response.status_code == 200, response.text
+    assert response.json()["result"]["destinations"] == ["我的Discord"]
+
+
+# ── cmd: chatroom / rooms（聊天和意图的话题统一记在 rooms 表）──────────────────
+
+
+def _delete_topic_transport(*, fail: str | None = None):
+    calls: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert "deleteForumTopic" in str(request.url), request.url
+        calls.append(json.loads(request.content))
+        if fail:
+            return httpx.Response(400, json={"ok": False, "description": fail})
+        return httpx.Response(200, json={"ok": True, "result": True})
+
+    transport = httpx.MockTransport(handler)
+    transport.calls = calls  # type: ignore[attr-defined]
+    return transport
+
+
+def _with_telegram(client, transport):
+    client.app.dependency_overrides[telegram_transport_dependency] = lambda: transport
+
+
+def _unwith_telegram(client):
+    client.app.dependency_overrides.pop(telegram_transport_dependency, None)
+
+
+def _chat_with_room(client, token, *, room=85):
+    """开一场聊天，并让机器人把它的话题记下来；返回 (thread_id, destination_id)。"""
+    _ai_setup(client)
+    _imported_work(client, token)
+    _with_ai(client, _chat_transport(json.dumps({"answer": "答"})))
+    try:
+        thread_id = _post(client, token, {"cmd": "chat", "term": "1001", "text": "问"}
+                          ).json()["result"]["thread_id"]
+    finally:
+        _unwith_ai(client)
+    destination_id = _get(client, token, {"cmd": "dests"}).json()["result"][0]["id"]
+    recorded = _post(client, token, {"cmd": "chatroom", "thread_id": thread_id, "room": room,
+                                     "destination": destination_id})
+    assert recorded.status_code == 200, recorded.text
+    return thread_id, destination_id
+
+
+def test_rooms_lists_chat_and_intent_topics_together(client, monkeypatch):
+    token, _url, _lib = setup(client, monkeypatch, username="rm1",
+                              by_pmid={"1001": record("1001", "Baicalin and apoptosis")})
+    _telegram_setup(client, token)
+    client.post("/settings/intents/create", data={"name": "我的意图", "question_text": "问题"})
+    _with_telegram(client, _create_forum_topic_transport(99))
+    try:
+        _post(client, token, {"cmd": "mktopic", "intent": "我的意图"})
+    finally:
+        _unwith_telegram(client)
+    thread_id, _dest = _chat_with_room(client, token, room=85)
+
+    rooms = _get(client, token, {"cmd": "rooms"}).json()["result"]["rooms"]
+    assert {(r["kind"], r["room"], r["title"]) for r in rooms} == {
+        ("intent", 99, "我的意图"), ("chat", 85, f"会话 #{thread_id}")}
+    only_chat = _get(client, token, {"cmd": "rooms", "kind": "chat"}).json()["result"]["rooms"]
+    assert [r["kind"] for r in only_chat] == ["chat"]
+
+
+def test_rooms_delete_requires_confirm_then_deletes_the_chat_topic_only(client, monkeypatch):
+    token, _url, _lib = setup(client, monkeypatch, username="rm2",
+                              by_pmid={"1001": record("1001", "Baicalin and apoptosis")})
+    _telegram_setup(client, token)
+    thread_id, _dest = _chat_with_room(client, token, room=85)
+
+    refused = _post(client, token, {"cmd": "rooms-rm", "thread_id": thread_id})
+    assert refused.status_code == 400 and "confirm" in refused.json()["detail"]
+
+    transport = _delete_topic_transport()
+    _with_telegram(client, transport)
+    try:
+        done = _post(client, token, {"cmd": "rooms-rm", "thread_id": thread_id, "confirm": True})
+    finally:
+        _unwith_telegram(client)
+    assert done.status_code == 200, done.text
+    result = done.json()["result"]
+    assert [r["room"] for r in result["deleted"]] == [85] and result["failed"] == []
+    assert transport.calls == [{"chat_id": "12345", "message_thread_id": 85}]
+    assert _get(client, token, {"cmd": "rooms"}).json()["result"]["rooms"] == []
+    # 聊天记录本身还在：还能接着问
+    assert _post(client, token, {"cmd": "rooms-rm", "thread_id": thread_id, "confirm": True}).status_code == 404
+
+
+def test_rooms_delete_keeps_the_record_when_telegram_refuses(client, monkeypatch):
+    token, _url, _lib = setup(client, monkeypatch, username="rm3",
+                              by_pmid={"1001": record("1001", "Baicalin and apoptosis")})
+    _telegram_setup(client, token)
+    thread_id, _dest = _chat_with_room(client, token, room=85)
+
+    _with_telegram(client, _delete_topic_transport(fail="Bad Request: not enough rights"))
+    try:
+        done = _post(client, token, {"cmd": "rooms-rm", "all": True, "confirm": True})
+    finally:
+        _unwith_telegram(client)
+    result = done.json()["result"]
+    assert result["deleted"] == [] and "not enough rights" in result["failed"][0]["error"]
+    assert len(_get(client, token, {"cmd": "rooms"}).json()["result"]["rooms"]) == 1   # 还在，可重试
+
+
+def test_rooms_delete_intent_topic_by_name_then_mktopic_recreates_it(client, monkeypatch):
+    token, _url, _lib = setup(client, monkeypatch, username="rm4")
+    _telegram_setup(client, token)
+    client.post("/settings/intents/create", data={"name": "我的意图", "question_text": "问题"})
+    _with_telegram(client, _create_forum_topic_transport(99))
+    try:
+        _post(client, token, {"cmd": "mktopic", "intent": "我的意图"})
+    finally:
+        _unwith_telegram(client)
+
+    _with_telegram(client, _delete_topic_transport())
+    try:
+        done = _post(client, token, {"cmd": "rooms-rm", "intent": "我的意图", "confirm": True})
+    finally:
+        _unwith_telegram(client)
+    assert done.status_code == 200 and done.json()["result"]["deleted"][0]["room"] == 99
+
+    _with_telegram(client, _create_forum_topic_transport(100))
+    try:
+        again = _post(client, token, {"cmd": "mktopic", "intent": "我的意图"})
+    finally:
+        _unwith_telegram(client)
+    assert again.json()["result"]["topics"][0] == {"destination": "12345", "thread_id": 100, "created": True}
+
+
+def test_rooms_rejects_bad_kind_and_unknown_intent(client, monkeypatch):
+    token, _url, _lib = setup(client, monkeypatch, username="rm5")
+    assert _get(client, token, {"cmd": "rooms", "kind": "nope"}).status_code == 400
+    assert _post(client, token, {"cmd": "rooms-rm", "intent": "没有这个", "confirm": True}).status_code == 404
+
+
+def test_chatroom_unknown_thread_is_404(client, monkeypatch):
+    token, _url, _lib = setup(client, monkeypatch, username="rm6")
+    response = _post(client, token, {"cmd": "chatroom", "thread_id": 999, "room": 1, "destination": 1})
+    assert response.status_code == 404

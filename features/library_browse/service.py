@@ -137,7 +137,8 @@ def _validate_facet(facet: str | None) -> None:
 
 
 def _apply_facet(
-    db: Session, *, library_id: int, facet: str | None, work_ids: list[int] | None, deleted_only: bool, query: str | None
+    db: Session, *, library_id: int, facet: str | None, work_ids: list[int] | None,
+    deleted_only: bool, query: str | None,
 ) -> list[int] | None:
     """把一个二元分面收窄成 `work_id` 列表，和已有的标签/文件夹候选求交。
 

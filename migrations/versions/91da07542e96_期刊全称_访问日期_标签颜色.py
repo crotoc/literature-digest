@@ -14,9 +14,8 @@ Revision ID: 91da07542e96
 Revises: 2fd7c987443c
 Create Date: 2026-10-19 11:29:12.314437
 """
-from alembic import op
 import sqlalchemy as sa
-
+from alembic import op
 
 revision = '91da07542e96'
 down_revision = '2fd7c987443c'

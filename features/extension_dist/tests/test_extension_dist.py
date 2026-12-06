@@ -43,11 +43,14 @@ def test_the_user_download_contains_exactly_the_runtime_files():
     runtime = {
         "manifest.json",
         "background.js",
+        "cs-panel.js",
         "cs-wakeup.js",
         "extract.js",
         "publisher_rules.js",
         "options.html",
         "options.js",
+        "popup.html",
+        "popup.js",
         "icon.png",
         "README.md",
     }

@@ -168,6 +168,9 @@ def write_zip_to(
             when = item.mtime or datetime.now(UTC)
             info = zipfile.ZipInfo(safe_name, date_time=when.timetuple()[:6])
             info.compress_type = compression
+            # 传 ZipInfo 给 `archive.open` 时，ZipFile 构造参数里的等级不会被采用，
+            # 必须落在 ZipInfo 上（3.12 里这是唯一的入口，字段名带下划线）。
+            info._compresslevel = compresslevel
 
             with archive.open(info, mode="w") as handle:
                 for chunk in _iter_bytes(item.content):

@@ -11,10 +11,10 @@ import time
 
 import pytest
 
+import app.worker.intent_pipeline as intent_pipeline
 import app.worker.loop as loop
 import app.worker.registry as registry
 import infra.worker_wake as worker_wake
-import features.discovery as discovery
 from app.worker.loop import Stopping, run_one_job, tick, worker_id
 from app.worker.registry import Handler, handled_kinds, handler_for
 from domain.jobs import claim_next_job, create_job, get_job, transition
@@ -51,12 +51,14 @@ def registered(monkeypatch):
 
 @pytest.fixture()
 def no_schedules(monkeypatch):
-    """把「放定时」那一步掐掉——它要联网。
+    """把「放定时」那一步掐掉——不这么做的话每个不相关的测试都要先造出一个
+    真实可用的 intent + 已编译检索式 + AI 连接，`enqueue_due_intents` 才不会
+    在校验那一步就报错。
 
-    刻意**不是 autouse**：`test_the_schedule_chain_is_actually_wired_to_discovery`
-    盯的就是 `loop.run_due_intents` 本人，被 autouse 换掉的话那条测试验的是桩。
+    刻意**不是 autouse**：`test_the_schedule_chain_is_actually_wired_to_intent_pipeline`
+    盯的就是 `loop.enqueue_due_intents` 本人，被 autouse 换掉的话那条测试验的是桩。
     """
-    monkeypatch.setattr(loop, "run_due_intents", lambda db, **kw: [])
+    monkeypatch.setattr(loop, "enqueue_due_intents", lambda db, **kw: [])
 
 
 def _queue(db, *, kind=KIND, payload=None):
@@ -391,41 +393,41 @@ def test_sweeping_an_idle_queue_does_nothing(db):
 # ── 定时那条链 ─────────────────────────────────────────────────────────────
 
 
-def test_the_schedule_chain_is_actually_wired_to_discovery():
+def test_the_schedule_chain_is_actually_wired_to_intent_pipeline():
     """★★ 这条是这一整轮存在的理由之一。
 
     `caps/schedule` / `domain/schedules` / `features.discovery.run_due_intents`
     在 2026-10-24 之前全都写好了，但 **`run_due_intents` 没有任何生产调用方**
-    ——所以用户在页面上配的 ⏰ 从来没有响过。它们各自的 docstring 都写着"谁来
-    定期调是部署/`app/` 层的事"，而这里就是那个"谁"。
-
-    这条断言盯的是**接没接上**，不是跑得对不对（后者是 discovery 自己的测试）。
+    ——所以用户在页面上配的 ⏰ 从来没有响过。2026-11-27 这条链路搬到了
+    `app/worker/intent_pipeline.enqueue_due_intents`（原因见该模块
+    docstring：现在要排队而不是同步跑），这条断言跟着搬，盯的还是同一件事
+    ——**接没接上**，不是跑得对不对（后者是 `intent_pipeline` 自己的测试）。
     """
-    assert loop.run_due_intents is discovery.run_due_intents
+    assert loop.enqueue_due_intents is intent_pipeline.enqueue_due_intents
 
 
 def test_a_tick_counts_the_schedules_it_fired(registered, db, monkeypatch):
     registered()
     calls = []
 
-    class _Run:
+    class _Job:
         id = 42
 
-    monkeypatch.setattr(loop, "run_due_intents", lambda s, **kw: calls.append(s) or [_Run()])
+    monkeypatch.setattr(loop, "enqueue_due_intents", lambda s, **kw: calls.append(s) or [_Job()])
     assert tick(db, wid="w1").scheduled == 1
     assert len(calls) == 1
 
 
 def test_a_schedule_that_blows_up_does_not_kill_the_tick(registered, db, monkeypatch):
-    """★ 一个意图炸了（比如网络挂了）不能把整轮带下去，别的活还得干。"""
+    """★ 排队这一步炸了不能把整轮带下去，别的活还得干。"""
     seen = []
     registered(_handler(lambda s, job: seen.append(job.id)))
     _queue(db)
 
     def boom(s, **kw):
-        raise RuntimeError("网络挂了")
+        raise RuntimeError("数据库炸了")
 
-    monkeypatch.setattr(loop, "run_due_intents", boom)
+    monkeypatch.setattr(loop, "enqueue_due_intents", boom)
     result = tick(db, wid="w1")
     assert result.scheduled == 0
     assert result.jobs == 1  # 那条 job 照样跑了

@@ -9,8 +9,10 @@ from features.connection_setup import (
     create_source_credential,
     delete_source_credential,
     list_source_credentials,
-    rotate_api_key,
+    list_source_specs,
+    rotate_secret_value,
     set_default_source_credential,
+    source_spec,
     update_source_credential,
 )
 
@@ -51,12 +53,40 @@ def _pubmed_transport(status_code: int = 200, seen: dict | None = None):
     return httpx.MockTransport(handler)
 
 
+def _nih_reporter_transport(status_code: int = 200):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if status_code != 200:
+            return httpx.Response(status_code, json={"error": "nope"})
+        return httpx.Response(200, json={"results": [{"appl_id": 1, "project_title": "probe"}]})
+
+    return httpx.MockTransport(handler)
+
+
+# ── SourceSpec / list_source_specs ──────────────────────────────────────
+
+
+def test_list_source_specs_covers_all_three_sources():
+    specs = {spec.key: spec for spec in list_source_specs()}
+    assert set(specs) == {"crossref", "pubmed", "nih_reporter"}
+    assert specs["crossref"].plain_field == "mailto"
+    assert specs["crossref"].secret_field is None
+    assert specs["pubmed"].secret_field == "api_key"
+    assert specs["pubmed"].plain_field is None
+    assert specs["nih_reporter"].plain_field is None
+    assert specs["nih_reporter"].secret_field is None
+
+
+def test_source_spec_rejects_unknown_source():
+    with pytest.raises(UnknownSource):
+        source_spec("arxiv")
+
+
 # ── create_source_credential ──────────────────────────────────────────────
 
 
 def test_create_crossref_credential_stores_mailto_in_plain_config(db):
     connection = create_source_credential(
-        db, account_id=ACCOUNT, source="crossref", name="我的 Crossref", mailto="me@example.org"
+        db, account_id=ACCOUNT, source="crossref", name="我的 Crossref", plain_value="me@example.org"
     )
 
     assert connection.kind == "source_credential"
@@ -66,23 +96,46 @@ def test_create_crossref_credential_stores_mailto_in_plain_config(db):
 
 def test_create_pubmed_credential_encrypts_api_key(db):
     connection = create_source_credential(
-        db, account_id=ACCOUNT, source="pubmed", name="我的 PubMed", api_key="secret-123"
+        db, account_id=ACCOUNT, source="pubmed", name="我的 PubMed", secret_value="secret-123"
     )
 
     assert connection.config == {"source": "pubmed"}
     assert connection.has_secret is True
 
 
-def test_create_crossref_credential_rejects_api_key(db):
+def test_create_nih_reporter_credential_needs_no_fields(db):
+    """没有凭据可填——登记它纯粹是为了在同一个地方能看到/启停，和"确实
+    需要凭据"的另外两个来源形状不一样，但走的是同一套 API。"""
+    connection = create_source_credential(db, account_id=ACCOUNT, source="nih_reporter", name="NIH")
+
+    assert connection.config == {"source": "nih_reporter"}
+    assert connection.has_secret is False
+
+
+def test_create_nih_reporter_credential_rejects_plain_value(db):
     with pytest.raises(ValueError):
         create_source_credential(
-            db, account_id=ACCOUNT, source="crossref", name="x", api_key="should-not-be-allowed"
+            db, account_id=ACCOUNT, source="nih_reporter", name="x", plain_value="shouldnt-be-allowed"
         )
 
 
-def test_create_pubmed_credential_rejects_mailto(db):
+def test_create_nih_reporter_credential_rejects_secret_value(db):
     with pytest.raises(ValueError):
-        create_source_credential(db, account_id=ACCOUNT, source="pubmed", name="x", mailto="a@b.com")
+        create_source_credential(
+            db, account_id=ACCOUNT, source="nih_reporter", name="x", secret_value="shouldnt-be-allowed"
+        )
+
+
+def test_create_crossref_credential_rejects_secret_value(db):
+    with pytest.raises(ValueError):
+        create_source_credential(
+            db, account_id=ACCOUNT, source="crossref", name="x", secret_value="should-not-be-allowed"
+        )
+
+
+def test_create_pubmed_credential_rejects_plain_value(db):
+    with pytest.raises(ValueError):
+        create_source_credential(db, account_id=ACCOUNT, source="pubmed", name="x", plain_value="a@b.com")
 
 
 def test_create_source_credential_rejects_unknown_source(db):
@@ -104,19 +157,26 @@ def test_list_source_credentials_excludes_other_kinds(db):
 # ── update_source_credential ────────────────────────────────────────────
 
 
-def test_update_source_credential_changes_mailto_for_crossref(db):
+def test_update_source_credential_changes_plain_value_for_crossref(db):
     connection = create_source_credential(db, account_id=ACCOUNT, source="crossref", name="x")
 
-    updated = update_source_credential(db, connection.id, mailto="new@example.org")
+    updated = update_source_credential(db, connection.id, plain_value="new@example.org")
 
     assert updated.config["mailto"] == "new@example.org"
 
 
-def test_update_source_credential_rejects_mailto_for_pubmed(db):
+def test_update_source_credential_rejects_plain_value_for_pubmed(db):
     connection = create_source_credential(db, account_id=ACCOUNT, source="pubmed", name="x")
 
     with pytest.raises(ValueError):
-        update_source_credential(db, connection.id, mailto="a@b.com")
+        update_source_credential(db, connection.id, plain_value="a@b.com")
+
+
+def test_update_source_credential_rejects_plain_value_for_nih_reporter(db):
+    connection = create_source_credential(db, account_id=ACCOUNT, source="nih_reporter", name="x")
+
+    with pytest.raises(ValueError):
+        update_source_credential(db, connection.id, plain_value="whatever")
 
 
 def test_update_source_credential_rejects_wrong_kind(db):
@@ -126,29 +186,36 @@ def test_update_source_credential_rejects_wrong_kind(db):
         update_source_credential(db, other.id, name="new name")
 
 
-# ── rotate_api_key ───────────────────────────────────────────────────────
+# ── rotate_secret_value ───────────────────────────────────────────────────
 
 
-def test_rotate_api_key_on_pubmed_connection(db):
+def test_rotate_secret_value_on_pubmed_connection(db):
     connection = create_source_credential(db, account_id=ACCOUNT, source="pubmed", name="x")
     assert connection.has_secret is False
 
-    updated = rotate_api_key(db, connection.id, api_key="brand-new-key")
+    updated = rotate_secret_value(db, connection.id, secret_value="brand-new-key")
     assert updated.has_secret is True
 
 
-def test_rotate_api_key_rejects_crossref_connection(db):
+def test_rotate_secret_value_rejects_crossref_connection(db):
     connection = create_source_credential(db, account_id=ACCOUNT, source="crossref", name="x")
 
     with pytest.raises(ValueError):
-        rotate_api_key(db, connection.id, api_key="nope")
+        rotate_secret_value(db, connection.id, secret_value="nope")
 
 
-def test_rotate_api_key_rejects_wrong_kind(db):
+def test_rotate_secret_value_rejects_nih_reporter_connection(db):
+    connection = create_source_credential(db, account_id=ACCOUNT, source="nih_reporter", name="x")
+
+    with pytest.raises(ValueError):
+        rotate_secret_value(db, connection.id, secret_value="nope")
+
+
+def test_rotate_secret_value_rejects_wrong_kind(db):
     other = create_connection(db, account_id=ACCOUNT, kind="ai_profile", name="x")
 
     with pytest.raises(WrongKind):
-        rotate_api_key(db, other.id, api_key="nope")
+        rotate_secret_value(db, other.id, secret_value="nope")
 
 
 # ── delete / set_default ────────────────────────────────────────────────
@@ -187,7 +254,7 @@ def test_set_default_source_credential_demotes_previous_default(db):
 
 def test_check_connection_crossref_success_updates_last_check(db):
     connection = create_source_credential(
-        db, account_id=ACCOUNT, source="crossref", name="x", mailto="me@example.org"
+        db, account_id=ACCOUNT, source="crossref", name="x", plain_value="me@example.org"
     )
 
     updated = check_connection(db, connection.id, transport=_crossref_transport(), resolve=_FAKE_RESOLVE)
@@ -209,7 +276,7 @@ def test_check_connection_crossref_failure_records_message(db):
 
 def test_check_connection_pubmed_passes_decrypted_api_key_to_adapter(db):
     connection = create_source_credential(
-        db, account_id=ACCOUNT, source="pubmed", name="x", api_key="my-real-key"
+        db, account_id=ACCOUNT, source="pubmed", name="x", secret_value="my-real-key"
     )
     seen: dict = {}
 
@@ -225,6 +292,18 @@ def test_check_connection_pubmed_without_api_key_still_checkable(db):
     connection = create_source_credential(db, account_id=ACCOUNT, source="pubmed", name="x")
 
     updated = check_connection(db, connection.id, transport=_pubmed_transport(), resolve=_FAKE_RESOLVE)
+
+    assert updated.last_check_ok is True
+
+
+def test_check_connection_nih_reporter(db):
+    """没有凭据可传，`probe_config` 是空字典——`nih_reporter.check()` 本来
+    就不读 config 里的任何字段，这里钉住"没有凭据也能测通"。"""
+    connection = create_source_credential(db, account_id=ACCOUNT, source="nih_reporter", name="x")
+
+    updated = check_connection(
+        db, connection.id, transport=_nih_reporter_transport(), resolve=_FAKE_RESOLVE
+    )
 
     assert updated.last_check_ok is True
 

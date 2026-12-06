@@ -65,7 +65,6 @@ import {
   publisherRulesFor,
   matchesChallengeCookie,
   canSolveChallenge,
-  clearanceUsableInBackground,
   shouldSolveInBackground,
   looksLikeTransientInterstitial,
   matchesChallengeDomain,
@@ -707,11 +706,17 @@ async function visitPage(url, referrer, state) {
     } else if (
       attempt === 0 &&
       observation.challenge_mode === CHALLENGE_MODES.INTERACTIVE &&
-      clearanceUsableInBackground(observation.challenge_type)
+      canSolveChallenge(observation.challenge_type)
     ) {
       // 要人动手的那种，但清关 cookie 这次可能早就有效了（比如上一篇刚解过
       // 同一家）——试一次隐形标签页，成了就直接用这份字节，不弹按钮麻烦人；
       // 没成就是真的需要人，退回下面"has_captcha"那条老路。
+      //
+      // ⛔ 2026-11 中旬一度对 ElsevierCra 禁用过这条路（当时理由见 extract.js
+      // 的 CHALLENGE_COOKIES 表里 ElsevierCra 条目的注释），按用户 2026-11-24
+      // 的要求撤回：这家在清关 cookie 有效期内本来就能这样自动成功，禁用的那个
+      // 理由（§96）测的是另一件事（原地重取同一个还没跳转的地址），不能套到
+      // "等标签页自己跳转、取跳转后的新地址"这条机制上。
       const solved = await trySolveInteractiveWithExistingClearance(landed, observation.challenge_type);
       if (solved) {
         await dlog("清关 cookie 已经有效，隐形标签页自己过了关，不用麻烦人");
@@ -1613,6 +1618,285 @@ chrome.cookies.onChanged.addListener((change) => {
       await resolveChallengeTab(watch.jobId, tabId, watch);
     }
   })();
+});
+
+// ── 页面内面板（cs-panel.js）的消息桥 ─────────────────────────────────────
+//
+// 和上面的取件命令循环完全独立的另一条通道：`cs-panel.js` 在普通页面上检测到
+// 论文/书之后，通过这些消息调 `works.py`/`ai.py`/`telegram.py`/
+// `attachments.py` 那几个新补的扩展 API（见
+// `refs/browser-extension-v3-revival.md` P1/P2）。`api()` 硬编码了
+// `/api/extension/fulltext` 前缀（见该函数注释），这里单独一个不带前缀的
+// 版本，调用方自己拼完整子路径。
+
+async function apiExt(path, options = {}) {
+  const { serverUrl, apiToken } = await settings();
+  if (!serverUrl || !apiToken) {
+    throw new Error("还没填服务器地址和访问令牌（点扩展图标去设置）");
+  }
+  const response = await fetch(serverUrl + "/api/extension" + path, {
+    ...options,
+    headers: {
+      Authorization: "Bearer " + apiToken,
+      ...(options.headers || {}),
+    },
+  });
+  const body = await response.text();
+  const parsed = body ? JSON.parse(body) : null;
+  if (!response.ok) {
+    const detail = parsed && parsed.detail ? parsed.detail : body.slice(0, 200);
+    throw new Error(detail || ("服务端返回 " + response.status));
+  }
+  return parsed;
+}
+
+function metadataToPayload(detected) {
+  return {
+    item_type: detected.item_type,
+    title: detected.title || null,
+    authors: detected.authors || [],
+    year: detected.year || null,
+    container_title: detected.container_title || null,
+    abstract: detected.abstract || null,
+    doi: detected.doi || null,
+    pmid: detected.pmid || null,
+    url: detected.url || null,
+  };
+}
+
+// 徽章：图标右下角一个绿色 ✓——v1 就有这个行为（用户 2026-11-18 要求找回来），
+// `setBadgeText`/`setBadgeBackgroundColor` 只有 background/popup 这类特权上下文
+// 才能调，content script 碰不到，所以必须经这里。
+function setLibraryBadge(tabId, inLibrary) {
+  if (!tabId) return;
+  chrome.action.setBadgeBackgroundColor({ tabId, color: "#067647" }).catch(() => undefined);
+  chrome.action.setBadgeText({ tabId, text: inLibrary ? "✓" : "" }).catch(() => undefined);
+}
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (!message || typeof message.type !== "string" || !message.type.startsWith("panel") && message.type !== "get_server_url") {
+    return false;
+  }
+
+  (async () => {
+    try {
+      if (message.type === "get_server_url") {
+        const { serverUrl } = await settings();
+        sendResponse({ serverUrl });
+        return;
+      }
+      if (message.type === "panel_state") {
+        const metadata = metadataToPayload(message.payload);
+        const query = new URLSearchParams();
+        if (metadata.title) query.set("title", metadata.title);
+        if (metadata.year) query.set("year", String(metadata.year));
+        if (metadata.doi) query.set("doi", metadata.doi);
+        if (metadata.pmid) query.set("pmid", metadata.pmid);
+        const result = await apiExt("/library/state?" + query.toString());
+        // 这条消息永远来自 `cs-panel.js`（content script），`sender.tab` 一定在；
+        // popup.js 自己触发的那些消息没有 tab，走的是另一条路径（见该文件）。
+        setLibraryBadge(sender.tab?.id, Boolean(result?.in_library));
+        sendResponse(result);
+        return;
+      }
+      if (message.type === "panel_add") {
+        sendResponse(
+          await apiExt("/library/add", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(metadataToPayload(message.payload)),
+          })
+        );
+        return;
+      }
+      if (message.type === "panel_download") {
+        sendResponse(await apiExt("/fulltext/start?work_id=" + message.payload.work_id, { method: "POST" }));
+        return;
+      }
+      if (message.type === "panel_assess") {
+        sendResponse(await apiExt("/ai/assess?work_id=" + message.payload.work_id, { method: "POST" }));
+        return;
+      }
+      if (message.type === "panel_ai_tag") {
+        sendResponse(await apiExt("/ai/tag?work_id=" + message.payload.work_id, { method: "POST" }));
+        return;
+      }
+      if (message.type === "panel_ai_sections") {
+        sendResponse(await apiExt("/ai/sections?work_id=" + message.payload.work_id));
+        return;
+      }
+      if (message.type === "panel_ai_section_save") {
+        sendResponse(
+          await apiExt(
+            "/ai/sections/" + message.payload.section_id + "/save?work_id=" + message.payload.work_id,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ body: message.payload.body }),
+            }
+          )
+        );
+        return;
+      }
+      if (message.type === "panel_send_telegram") {
+        sendResponse(
+          await apiExt("/telegram/send", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ text: message.payload.text }),
+          })
+        );
+        return;
+      }
+      if (message.type === "panel_tag") {
+        // `tag_id`（勾现成的）或 `name`（打字新建/选已有）二选一——和后端
+        // `ApplyTagPayload` 的形状对齐，这里不能只转发 `name`，不然勾选框
+        // 那条路（只带 tag_id）永远凑不出一个合法请求体。
+        const body = message.payload.tag_id != null
+          ? { tag_id: message.payload.tag_id }
+          : { name: message.payload.name };
+        sendResponse(
+          await apiExt("/tags/create_and_apply?work_id=" + message.payload.work_id, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+          })
+        );
+        return;
+      }
+      if (message.type === "panel_untag") {
+        sendResponse(
+          await apiExt(
+            "/tags/remove?work_id=" + message.payload.work_id + "&tag_id=" + message.payload.tag_id,
+            { method: "POST" }
+          )
+        );
+        return;
+      }
+      if (message.type === "panel_folder") {
+        sendResponse(
+          await apiExt("/folders/add_work?work_id=" + message.payload.work_id, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ folder_path: message.payload.folder_path }),
+          })
+        );
+        return;
+      }
+      if (message.type === "panel_unfolder") {
+        sendResponse(
+          await apiExt(
+            "/folders/remove_work?work_id=" + message.payload.work_id + "&folder_id=" + message.payload.folder_id,
+            { method: "POST" }
+          )
+        );
+        return;
+      }
+      if (message.type === "panel_folders_for_work") {
+        sendResponse(await apiExt("/folders/for_work?work_id=" + message.payload.work_id));
+        return;
+      }
+      // 列出已有标签/文件夹——给 popup 里的下拉选择器用，不是叫用户每次手打
+      // 名字（旧版 `window.prompt` 的问题，用户反馈"非常不好"）。
+      if (message.type === "panel_list_tags") {
+        sendResponse(await apiExt("/tags/list"));
+        return;
+      }
+      if (message.type === "panel_tags_for_work") {
+        sendResponse(await apiExt("/tags/for_work?work_id=" + message.payload.work_id));
+        return;
+      }
+      if (message.type === "panel_list_folders") {
+        sendResponse(await apiExt("/folders/list"));
+        return;
+      }
+      sendResponse({ error: "未知消息类型：" + message.type });
+    } catch (error) {
+      sendResponse({ error: error.message });
+    }
+  })();
+  return true;
+});
+
+// ── 右键「附加到当前文献」（P3，参考 Paperpile `PP_ATTACH_FILE`）────────────
+//
+// 目标文献的判定：**文献库页面的勾选覆盖 > 右键所在标签页自己检测到的那篇**
+// （见 P4）。菜单项常驻可点——在构建期动态算"有没有候选"需要监听标签页切换/
+// 导航去保持同步，MV3 下这条同步链路本身就是一类已知的脆弱点；这里改成在
+// **点击那一刻**才解析目标，没有候选就弹通知告诉用户，而不是让菜单项的
+// 启用状态去追一个随时可能过期的判断。
+
+const ATTACH_MENU_ID = "ld-attach-to-current-work";
+
+function ensureContextMenu() {
+  chrome.contextMenus.removeAll(() => {
+    chrome.contextMenus.create(
+      {
+        id: ATTACH_MENU_ID,
+        title: "附加到当前文献（literature-digest）",
+        contexts: ["link", "image"],
+      },
+      () => void chrome.runtime.lastError // 已存在时的报错不是真错误，吞掉
+    );
+  });
+}
+
+chrome.runtime.onInstalled.addListener(ensureContextMenu);
+ensureContextMenu();
+
+async function findLibraryTabSelection() {
+  const tabs = await chrome.tabs.query({});
+  for (const tab of tabs) {
+    if (!tab.url || !/\/l\/[^/]+\/?/.test(new URL(tab.url).pathname)) continue;
+    try {
+      const response = await chrome.tabs.sendMessage(tab.id, { type: "get_library_selection" });
+      if (response && response.work_id) return response;
+    } catch (_error) {
+      // 这个标签页没有活着的内容脚本（还没刷新/不是我们注入的那份），跳过。
+    }
+  }
+  return null;
+}
+
+async function findCurrentTabWork(tabId) {
+  try {
+    const response = await chrome.tabs.sendMessage(tabId, { type: "get_current_work" });
+    return response && response.work_id ? response : null;
+  } catch (_error) {
+    return null;
+  }
+}
+
+chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+  if (info.menuItemId !== ATTACH_MENU_ID) return;
+  const targetUrl = info.linkUrl || info.srcUrl;
+  if (!targetUrl) return;
+
+  const selection = await findLibraryTabSelection();
+  const current = selection || (tab?.id ? await findCurrentTabWork(tab.id) : null);
+  if (!current || !current.work_id) {
+    notify("literature-digest", "没有识别到当前文献——先打开文章页，或在文献库里勾选一条。");
+    return;
+  }
+
+  try {
+    const response = await fetch(targetUrl, { credentials: "include" });
+    if (!response.ok) throw new Error("取不到这个地址：" + response.status);
+    const blob = await response.blob();
+    const filename = targetUrl.split("/").pop()?.split("?")[0] || "attachment";
+    const { serverUrl, apiToken } = await settings();
+    if (!serverUrl || !apiToken) throw new Error("还没填服务器地址和访问令牌");
+    const form = new FormData();
+    form.append("file", blob, filename);
+    const uploadResponse = await fetch(
+      serverUrl + "/api/extension/attachments/attach?work_id=" + current.work_id,
+      { method: "POST", headers: { Authorization: "Bearer " + apiToken }, body: form }
+    );
+    if (!uploadResponse.ok) throw new Error("服务端返回 " + uploadResponse.status);
+    notify("literature-digest", "已附加到《" + (current.title || "当前文献") + "》");
+  } catch (error) {
+    notify("literature-digest", "附加失败：" + error.message);
+  }
 });
 
 // ── 测试缝 ────────────────────────────────────────────────────────────────

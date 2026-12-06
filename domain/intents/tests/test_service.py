@@ -1,12 +1,14 @@
 import pytest
 
 from domain.intents import (
+    SEARCH_KINDS,
     DiscoveryRunNotFound,
     IntentNotFound,
     create_candidate,
     create_discovery_run,
     create_intent,
     create_intent_version,
+    delete_candidate,
     delete_intent,
     finish_discovery_run,
     get_discovery_run,
@@ -18,6 +20,7 @@ from domain.intents import (
     list_intent_versions,
     list_intents,
     mark_seen,
+    set_seen_outcome,
     update_intent,
 )
 
@@ -41,6 +44,8 @@ def test_create_intent_defaults(db):
     assert intent.candidate_limit == 40
     assert intent.lookback_days == 7
     assert intent.query_override is None
+    assert intent.telegram_thread_id is None
+    assert intent.search_kinds == ("literature",)
 
 
 def test_create_intent_empty_name_raises(db):
@@ -61,6 +66,17 @@ def test_create_intent_invalid_candidate_limit_raises(db):
 def test_create_intent_invalid_lookback_days_raises(db):
     with pytest.raises(ValueError):
         _make_intent(db, lookback_days=-1)
+
+
+def test_create_intent_rejects_duplicate_name_for_same_account(db):
+    _make_intent(db, name="重名")
+    with pytest.raises(ValueError):
+        _make_intent(db, name="重名")
+
+
+def test_create_intent_allows_same_name_across_different_accounts(db):
+    _make_intent(db, account_id=ACCOUNT, name="同名")
+    _make_intent(db, account_id=OTHER_ACCOUNT, name="同名")  # 不抛
 
 
 def test_create_intent_strips_query_override(db):
@@ -94,6 +110,49 @@ def test_update_intent_can_clear_query_override(db):
     intent = _make_intent(db, query_override="old query")
     updated = update_intent(db, intent.id, query_override=None)
     assert updated.query_override is None
+
+
+def test_create_intent_with_multiple_search_kinds(db):
+    intent = _make_intent(db, search_kinds=("literature", "grant"))
+    assert intent.search_kinds == ("literature", "grant")
+
+
+def test_create_intent_rejects_unknown_search_kind(db):
+    with pytest.raises(ValueError):
+        _make_intent(db, search_kinds=("literature", "preprint"))
+
+
+def test_create_intent_rejects_empty_search_kinds(db):
+    with pytest.raises(ValueError):
+        _make_intent(db, search_kinds=())
+
+
+def test_create_intent_dedupes_search_kinds(db):
+    intent = _make_intent(db, search_kinds=("literature", "literature"))
+    assert intent.search_kinds == ("literature",)
+
+
+def test_search_kinds_constant_matches_what_create_intent_accepts(db):
+    """`SEARCH_KINDS` 是给 REST/设置页画复选框用的——这条测试钉住它和
+    `create_intent` 实际认的值是同一份，不会出现"复选框多一个选项，提交
+    上去却被拒"的不一致。"""
+    for kind in SEARCH_KINDS:
+        _make_intent(db, name=f"意图-{kind}", search_kinds=(kind,))
+
+
+def test_update_intent_sets_search_kinds(db):
+    intent = _make_intent(db)
+    updated = update_intent(db, intent.id, search_kinds=("literature", "grant"))
+    assert updated.search_kinds == ("literature", "grant")
+
+
+def test_update_intent_sets_telegram_thread_id(db):
+    """`cmd=mktopic` 建完话题之后存回这里——每个意图推送到自己专属的
+    Telegram 话题，不跟其它意图挤在一起。"""
+    intent = _make_intent(db)
+    updated = update_intent(db, intent.id, telegram_thread_id=99)
+    assert updated.telegram_thread_id == 99
+    assert get_intent(db, intent.id).telegram_thread_id == 99
 
 
 # ── delete_intent（级联） ───────────────────────────────────────────────────
@@ -312,6 +371,44 @@ def test_list_candidates_filter_by_run(db):
     create_candidate(db, discovery_run_id=run2.id, intent_id=intent.id, source="crossref", source_id="b")
     only_run1 = list_candidates(db, intent_id=intent.id, discovery_run_id=run1.id)
     assert [c.source_id for c in only_run1] == ["a"]
+
+
+def test_delete_candidate_removes_row(db):
+    intent = _make_intent(db)
+    version = create_intent_version(db, intent_id=intent.id, query_json={}, source="ai")
+    run = create_discovery_run(db, intent_id=intent.id, intent_version_id=version.id, job_id=1)
+    candidate = create_candidate(
+        db, discovery_run_id=run.id, intent_id=intent.id, source="crossref", source_id="a"
+    )
+    delete_candidate(db, candidate.id)
+    assert list_candidates(db, intent_id=intent.id) == []
+
+
+def test_delete_candidate_missing_id_is_noop(db):
+    delete_candidate(db, 999999)  # 不抛
+
+
+def test_set_seen_outcome_after_mark_seen(db):
+    intent = _make_intent(db)
+    mark_seen(db, intent_id=intent.id, source="crossref", source_id="x")
+    set_seen_outcome(db, intent_id=intent.id, source="crossref", source_id="x", outcome="imported")
+    # 没有专门的读接口暴露 outcome，这里只验证不抛且幂等可重复设置
+    set_seen_outcome(db, intent_id=intent.id, source="crossref", source_id="x", outcome="dismissed")
+
+
+def test_set_seen_outcome_rejects_unknown_value(db):
+    intent = _make_intent(db)
+    mark_seen(db, intent_id=intent.id, source="crossref", source_id="x")
+    with pytest.raises(ValueError):
+        set_seen_outcome(db, intent_id=intent.id, source="crossref", source_id="x", outcome="maybe")
+
+
+def test_set_seen_outcome_requires_mark_seen_first(db):
+    intent = _make_intent(db)
+    with pytest.raises(ValueError):
+        set_seen_outcome(
+            db, intent_id=intent.id, source="crossref", source_id="never-seen", outcome="imported"
+        )
 
 
 def test_list_candidates_desc_order(db):

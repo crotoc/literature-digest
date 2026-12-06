@@ -15,7 +15,13 @@ from dataclasses import dataclass, field
 from caps.bibformats import BibFormatsError, Record, keywords_of, parse
 from domain.jobs import JobDTO, create_job, transition, update_counts
 from domain.libraries import resolve_scope
-from domain.tags import add_tag_to_work, canonical_tag_key, create_tag, list_tags
+from domain.tags import (
+    add_tag_to_work,
+    canonical_tag_key,
+    canonical_tag_key_aliases,
+    create_tag,
+    list_tags,
+)
 from domain.works import (
     add_identifier,
     create_work,
@@ -210,22 +216,29 @@ def _import_one(db, *, library_id: int, record: Record) -> ImportItemOutcome:
 
 
 def _tag_index(db, *, library_id: int) -> dict[str, object]:
-    """库里现有的标签，按「算不算同一个写法」的键索引（`canonical_tag_key`）。
+    """库里现有的标签，按「算不算同一个写法」的键索引（`canonical_tag_key_aliases`，
+    含单复数变体）。
 
     ★ `include_disabled=True` 是**故意**的，而且它承重：用户说过"别用
     CRISPR"，那导入就不该换个写法（`crispr`）把它新建回来。不看停用的那些，
     对齐这一步就看不见 `CRISPR`，于是正好新建一个**启用的**重复写法——
     停用那条设置就这么被绕过去了。
     和 `features/ai_enrichment._align_tags` 同一条规矩，判据也是同一个
-    函数（2026-10-26 搬到 `domain/tags` 就是为了这个）。
+    函数（2026-10-26 搬到 `domain/tags` 就是为了这个，2026-12-03 两边一起
+    从只认大小写/连字符扩到也认单复数）。
 
     **一批只读一次**：N 条记录各读一遍标签池是 N 次全表扫，而这一批里新建的
     标签由 `_apply_keywords` 顺手写回这个 dict，所以后面的记录看得见。
+
+    每个已有标签按它的全部 alias 存进去（`setdefault`：两个标签的 alias
+    真撞上时谁先处理谁占，不影响各自的精确键），而不是只存它自己那一个键——
+    查表时仍然只用候选名字自己的 `canonical_tag_key`，就能两个方向都对齐上。
     """
-    return {
-        canonical_tag_key(tag.name): tag
-        for tag in list_tags(db, library_id=library_id, include_disabled=True)
-    }
+    index: dict[str, object] = {}
+    for tag in list_tags(db, library_id=library_id, include_disabled=True):
+        for alias in canonical_tag_key_aliases(tag.name):
+            index.setdefault(alias, tag)
+    return index
 
 
 def _apply_keywords(db, *, library_id: int, work_id: int, record: Record, index: dict) -> tuple[int, int]:
@@ -265,7 +278,8 @@ def _apply_keywords(db, *, library_id: int, work_id: int, record: Record, index:
         except (AppError, ValueError):
             skipped += 1
             continue
-        index[key] = tag
+        for alias in canonical_tag_key_aliases(tag.name):
+            index.setdefault(alias, tag)
         applied += 1
     return applied, skipped
 

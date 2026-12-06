@@ -41,9 +41,9 @@ from dataclasses import dataclass
 
 from sqlalchemy.orm import Session
 
+from app.worker.intent_pipeline import enqueue_due_intents
 from app.worker.registry import Handler, handled_kinds, handler_for
 from domain.jobs import TERMINAL_STATUSES, JobDTO, claim_next_job, expire_overdue_jobs, get_job, transition
-from features.discovery import run_due_intents
 from infra.db import SessionFactory
 
 log = logging.getLogger(__name__)
@@ -188,23 +188,25 @@ def sweep_lost_jobs(db: Session) -> int:
 
 
 def fire_due_schedules(db: Session) -> int:
-    """放到期的定时，返回真跑起来了几个。
+    """放到期的定时，返回真排进队列了几个。
 
-    ★ 一个意图炸了不能把循环带下去。`run_due_intents` 自己已经咽掉了
-    `IntentDisabled`/`NoReadyQuery`（"调度还留着但意图被停用了"这一类），但它要
-    联网，而网络错误它不咽——所以这里再兜一层。
+    ★ 2026-11-27 起只**排队**，不在这里同步跑完——`enqueue_due_intents`
+    自己已经咽掉了 `IntentDisabled`/`NoReadyQuery`/没配 AI 连接（"调度还
+    留着但意图/配置后来出了问题"这一类），这里只是纯 DB 操作（建几条
+    `queued` 的 job），不联网，但仍然保留 try/except 兜底——万一哪天它
+    底下牵出别的查询炸了，不能把整个 tick 带崩。
     """
-    db.commit()  # 进 I/O 之前先放锁（§12.2）
+    db.commit()  # 进下一步之前先放锁（§12.2）
     try:
-        runs = run_due_intents(db)
+        jobs = enqueue_due_intents(db)
     except Exception:
         db.rollback()
-        log.exception("跑到期的研究意图时炸了，这一轮跳过")
+        log.exception("排到期的研究意图时炸了，这一轮跳过")
         return 0
-    if runs:
-        log.info("放了 %d 个到期的研究意图：%s", len(runs), [run.id for run in runs])
+    if jobs:
+        log.info("排了 %d 个到期的研究意图：%s", len(jobs), [job.id for job in jobs])
     db.commit()
-    return len(runs)
+    return len(jobs)
 
 
 def run_one_job(db: Session, *, wid: str, lease_seconds: int = LEASE_SECONDS) -> JobDTO | None:

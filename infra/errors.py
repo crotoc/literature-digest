@@ -27,11 +27,6 @@ class Conflict(AppError):
     code = "conflict"
 
 
-class PermissionDenied(AppError):
-    status_code = 403
-    code = "permission_denied"
-
-
 class ValidationFailed(AppError):
     status_code = 422
     code = "validation_failed"

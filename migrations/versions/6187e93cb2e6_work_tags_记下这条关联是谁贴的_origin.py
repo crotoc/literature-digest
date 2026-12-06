@@ -17,8 +17,8 @@ Create Date: 2026-10-21 23:20:44.603629
 对比 `2fd7c987443c`（first_author_sort）那条**必须**回填——那边算得出正确答案，
 不回填的话老数据会全挤在排序最前面。这边算不出来，所以回填的是"我不知道"。
 """
-from alembic import op
 import sqlalchemy as sa
+from alembic import op
 
 revision = '6187e93cb2e6'
 down_revision = '52ddf55319c8'

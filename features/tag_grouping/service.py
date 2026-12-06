@@ -40,9 +40,10 @@ LLM provider 的分发（`openai_compat` / `anthropic`）是本模块自己维�
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -54,6 +55,7 @@ from domain.jobs import JobDTO, create_job, transition, update_counts
 from domain.tags import (
     TagDTO,
     TagGroupDTO,
+    TagNotFound,
     add_tag_to_group,
     add_tag_to_work,
     create_tag,
@@ -68,10 +70,19 @@ from domain.tags import (
 from domain.tags import delete_tag as _delete_tag
 from domain.tags import remove_tag_from_work as _remove_tag_from_work
 from infra.errors import AppError
+from infra.worker_wake import wake_worker
 
 JOB_KIND_MERGE = "tag_grouping_merge"
 # 瞬时批量：父 job 一行 + counts_json，不建子 job（原因见模块 docstring）。
 _PARENT_TRANSITIONS = {"queued": {"running"}, "running": {"succeeded"}}
+
+#: 三种 AI 提案（建议分组/找重复/精简建议）共用这一个 kind——它们的区别只是
+#: `payload["proposal_kind"]` 不同，不是三种不同的后台活。排队而不是跟请求
+#: 同步跑，是因为一次提案要把整个标签池发给 LLM，标签池越大越慢（实测几十秒
+#: 到接近两分钟），同步的话这几个按钮点一下页面就卡住等那么久。
+JOB_KIND_PROPOSE = "tag_grouping_propose"
+PROPOSE_TRANSITIONS = {"queued": {"running"}, "running": {"succeeded", "failed"}}
+_PROPOSE_KINDS = ("groups", "duplicates", "simplify")
 
 _PROVIDERS = {
     "openai_compat": openai_compat.complete_structured,
@@ -208,6 +219,42 @@ _DUPLICATE_SYSTEM_PROMPT = (
     + _MERGE_RULES
 )
 
+#: 「精简」一次问两件不同的事，后果也不一样（合并不可逆、停用可逆），所以
+#: 不走 `_MERGE_CONSEQUENCE`/`_GROUP_CONSEQUENCE` 那两段，自己单独写清楚两种
+#: 后果各自是什么。
+_SIMPLIFY_SYSTEM_PROMPT = (
+    "你是一个文献标签整理助手。下面是一个标签池，每行是 `id: 名称（用在 N 篇"
+    "文献上）`。这个标签池粒度不齐，有的标签太具体、几乎只服务于一两篇文献；"
+    "有的标签太笼统、几乎什么文献都能贴、分不出区别。你要分别找出这两类，"
+    "给出两种不同的建议：\n\n"
+    "①「合并」——建议把几个标签合成一个。用户点一下，这组标签的名字全部消失，"
+    "相关文献上只剩合并后那一个，**不可逆**。用来处理太具体的标签：把它们"
+    "并进一个更概括的标签。\n\n"
+    "②「停用」——建议把一个标签停掉。用户点一下，这个标签在打标签/筛选里都"
+    "看不到了，但已经打上的关联还留着，**随时能再启用回来，可逆**。用来处理"
+    "太笼统、没有区分度的标签。\n\n"
+    "合并的规则：\n"
+    "- 挑太具体、归纳价值很低的标签（通常用的文献数很少，但**判断标准是"
+    "够不够概括，不是单看数字**）。\n"
+    "- 合并目标名**优先原样抄标签池里已经有的某个更概括的标签名**（这样才会"
+    "真的并到那个已有标签上，不会凭空多出一个新标签）；只有池子里确实没有"
+    "合适的已有标签时，才自己起一个新的概括性名字。\n"
+    "- 每组 2 到 {max_merge_size} 个标签。\n"
+    "- 一个标签只能出现在一组「合并」里，不要让两组共用同一个标签。\n\n"
+    "停用的规则：\n"
+    "- 挑太笼统、不能帮用户区分文献的标签（比如方法论里的大路话，不是具体"
+    "的技术/物种/数据类型/疾病），**不管它用了多少次**——用得多也可能是因为"
+    "大家都随手贴了这个没信息量的词。\n"
+    "- 给一句简短理由（不超过 20 个字）。\n\n"
+    "两类通用的规则：\n"
+    "- 一个标签不能同时出现在「合并」和「停用」里，各自挑各自的。\n"
+    "- 宁少勿多：拿不准的两类都别提，`merges`/`disables` 都允许是空列表；"
+    "整个标签池如果本来就粒度均匀，两个都返回空列表是完全可以接受的答案。\n"
+    "- 不要动用得很多、覆盖面本来就该广的正常标签（比如某个常见物种、常见"
+    "研究方法）——只处理明显太细或明显太空的那一部分，大多数标签应该保持"
+    "不动。"
+)
+
 
 #: 一组最多几个标签。超了就整组丢掉——提示词里也写了同一条，但**不能只靠
 #: 提示词**：模型照旧会偶尔吐一个"把半个标签池装进一组"的分类，而那一组一旦
@@ -236,6 +283,11 @@ MIN_POOL_FOR_GROUPING = 12
 #: "一个桶大到什么程度就不像一个桶了"。分组可逆，所以可以放宽。
 MAX_GROUP_SIZE = 20
 
+#: 「精简」里「合并」那一半最多几个标签。也是不可逆合并，但比 `MAX_CLUSTER_SIZE`
+#: 宽——那个数守的是"同一个词的几种写法"，天然就没几种；这里守的是"几个太
+#: 具体的标签并进一个概括名"，具体的那一侧可能本来就有不少个。
+MAX_SIMPLIFY_MERGE_SIZE = 10
+
 
 class TagGroupingError(AppError):
     """调用 LLM 失败，或者 LLM 的输出没有一个能用的簇。"""
@@ -253,6 +305,27 @@ class TagClusterProposal:
 
 
 @dataclass(frozen=True)
+class TagDisableProposal:
+    """AI「精简」建议停用的一个标签。`reason` 只是展示文案，不参与任何校验。"""
+
+    tag_id: int
+    reason: str
+
+
+@dataclass(frozen=True)
+class TagSimplifyProposal:
+    """AI「精简」一次提案：一批建议合并的簇 + 一批建议停用的标签。
+
+    「合并」落地走 `merge_tags`，和「找重复」共用同一条路——提案的形状
+    （`TagClusterProposal`）完全一样，只是挑选标准不同。「停用」落地走
+    设置页已有的停用路由，这里只给 `tag_id`，不新开一条 domain 函数。
+    """
+
+    merges: tuple[TagClusterProposal, ...]
+    disables: tuple[TagDisableProposal, ...]
+
+
+@dataclass(frozen=True)
 class MergeResult:
     job: JobDTO
     target_tag: TagDTO
@@ -263,6 +336,21 @@ class MergeResult:
 class _TagClusterItem(BaseModel):
     name: str
     tag_ids: list[int]
+
+
+class _TagSimplifyMergeItem(BaseModel):
+    name: str
+    tag_ids: list[int]
+
+
+class _TagSimplifyDisableItem(BaseModel):
+    tag_id: int
+    reason: str
+
+
+class _TagSimplifyResult(BaseModel):
+    merges: list[_TagSimplifyMergeItem]
+    disables: list[_TagSimplifyDisableItem]
 
 
 class _TagClusteringResult(BaseModel):
@@ -320,7 +408,15 @@ def merge_tags(
             )
             _remove_tag_from_work(db, work_id=work_id, tag_id=source_tag_id)
             works_retagged += 1
-        _delete_tag(db, source_tag_id)
+        # ★ `_remove_tag_from_work` 自己会在"摘掉的是 AI 贴的最后一条关联"时
+        # 顺手删掉那个标签（domain/tags 的规则：AI 标签没人用了就不留着）。
+        # 对 `source_tag_id` 来说，"这是它最后一条关联"和"这是上面循环的最后
+        # 一个 work_id"是同一件事，所以这里的删除经常已经被做过了——按"目标
+        # 本来就该不存在"处理，不是异常。
+        try:
+            _delete_tag(db, source_tag_id)
+        except TagNotFound:
+            pass
 
     update_counts(db, job.id, {"tags_merged": len(source_tag_ids), "works_retagged": works_retagged})
     job = transition(db, job.id, "succeeded", allowed=_PARENT_TRANSITIONS)
@@ -430,6 +526,200 @@ def propose_ai_duplicates(
         prefer_language=prefer_language, max_size=MAX_CLUSTER_SIZE,
         transport=transport, resolve=resolve,
     )
+
+
+def propose_ai_simplify(
+    db: Session,
+    *,
+    library_id: int,
+    provider: str,
+    model: str,
+    api_key: str,
+    base_url: str | None = None,
+    transport=None,
+    resolve=None,
+) -> TagSimplifyProposal:
+    """一次请求里同时找「该合并」（太具体）和「该停用」（太笼统）的标签。
+
+    不走 `_propose()`：那个函数假设输出只有一种形状（一份 `clusters`
+    列表），而这里要的是两份不同形状、后果也不同的列表（合并不可逆，
+    停用可逆），所以单独一份结构化输出 schema（`_TagSimplifyResult`）和
+    一份校验逻辑，和 `_propose()` 有重复但刻意不提炼——两边的校验规则
+    已经在往不同方向分叉（这里多了"合并和停用不能共用同一个 tag_id"
+    这条，`_propose()` 没有）。
+
+    `prefer_language` 不传：精简的合并目标名优先抄标签池里已有的名字，
+    没有合适的已有名字才自己起——语言由那个已有名字自己决定，不需要像
+    「找重复」/「建议分组」那样单独偏好一种语言。
+    """
+    tags = list_tags(db, library_id=library_id)
+    if len(tags) < MIN_POOL_FOR_GROUPING:
+        return TagSimplifyProposal(merges=(), disables=())
+
+    tag_listing = "\n".join(
+        f"{tag.id}: {tag.name}（用在 {len(list_work_ids_for_tag(db, tag.id))} 篇文献上）"
+        for tag in tags
+    )
+    kwargs: dict[str, object] = {
+        "response_model": _TagSimplifyResult,
+        "messages": [{"role": "user", "content": f"标签池：\n{tag_listing}"}],
+        "model": model,
+        "api_key": api_key,
+        "system": _SIMPLIFY_SYSTEM_PROMPT.format(max_merge_size=MAX_SIMPLIFY_MERGE_SIZE),
+    }
+    if base_url:
+        kwargs["base_url"] = base_url
+    if transport is not None:
+        kwargs["transport"] = transport
+    if resolve is not None:
+        kwargs["resolve"] = resolve
+
+    result = _complete_structured(provider, kwargs)
+
+    valid_tag_ids = {tag.id for tag in tags}
+    claimed: set[int] = set()
+    seen_names: set[str] = set()
+    merges: list[TagClusterProposal] = []
+    for item in result.merges:
+        name = item.name.strip()
+        ids = tuple(
+            dict.fromkeys(tid for tid in item.tag_ids if tid in valid_tag_ids and tid not in claimed)
+        )
+        if not name or len(ids) < 2 or len(ids) > MAX_SIMPLIFY_MERGE_SIZE or name in seen_names:
+            continue
+        seen_names.add(name)
+        merges.append(TagClusterProposal(name=name, tag_ids=ids))
+        claimed.update(ids)
+
+    disables: list[TagDisableProposal] = []
+    seen_disable_ids: set[int] = set()
+    for item in result.disables:
+        if (
+            item.tag_id not in valid_tag_ids
+            or item.tag_id in claimed
+            or item.tag_id in seen_disable_ids
+        ):
+            continue
+        seen_disable_ids.add(item.tag_id)
+        disables.append(TagDisableProposal(tag_id=item.tag_id, reason=item.reason.strip()))
+
+    return TagSimplifyProposal(merges=tuple(merges), disables=tuple(disables))
+
+
+def enqueue_propose(
+    db: Session,
+    *,
+    account_id: int,
+    library_id: int,
+    proposal_kind: str,
+    connection_id: int,
+    prefer_language: str = DEFAULT_PREFER_LANGUAGE,
+) -> JobDTO:
+    """把一次 AI 提案（建议分组/找重复/精简建议）**排进队列**。
+
+    只传 `connection_id`，不在这里解析成 provider/model/api_key——
+    `resolve_ai_profile` 是 `features.ai_enrichment` 的函数，这里不能 import
+    （lint 规则 4：features 之间零互依赖）。调用方（`app/pages/settings`）在
+    排队**之前**先解析一次：连接不存在/没配好当场报错、不排一条注定失败的
+    job；worker 那边的胶水（`app/worker/registry.py`）再解析一次给真正跑的
+    那一下用——两次解析不是多余，是"因为跨 feature 禁止互相 import，credential
+    不能提前塞进 payload 里存着"的必然结果（同一条路 `enqueue_bulk_tag` 也是
+    这么做的，只是那边两次解析都在 `features/ai_enrichment` 内部，看不出来
+    这条边界）。
+    """
+    if proposal_kind not in _PROPOSE_KINDS:
+        raise ValueError(f"不认识的提案类型：{proposal_kind!r}")
+
+    job = create_job(
+        db, account_id=account_id, kind=JOB_KIND_PROPOSE, library_id=library_id,
+        counts={"total": 1, "done": 0},
+        payload={
+            "proposal_kind": proposal_kind,
+            "connection_id": int(connection_id),
+            "prefer_language": prefer_language,
+        },
+    )
+    db.commit()
+    wake_worker()
+    return job
+
+
+def run_propose_job(
+    db: Session,
+    job: JobDTO,
+    *,
+    provider: str,
+    model: str,
+    api_key: str,
+    base_url: str | None = None,
+    transport=None,
+    resolve=None,
+) -> JobDTO:
+    """worker 的 handler：把排队好的那次 AI 提案跑完。
+
+    结果**存进 `counts_json`**（`{"total": 1, "done": 1, "result": "<json>"}`），
+    不是新建一张表——提案本来就不落库（只提案，确认才真改），这条规则到了
+    异步也一样，`counts_json` 现成是个 JSON 列，够用。`result` 是
+    `json.dumps` 过的字符串，不是嵌套 dict/list：`app/pages/activity` 的
+    `_done_of` 按"除了 total，剩下每个值都是数字"的假设把 counts 里的值当
+    计数加总，直接塞一个 list 进去会在那条通用轮询接口上炸——存成字符串绕开
+    这条假设，读的时候（`parse_propose_result`）自己 `json.loads` 回来。
+
+    LLM 失败时**不** re-raise：worker 的通用 catch-all 会把它标成
+    `reason="worker_error"`，前端拿不到具体原因。这里改成自己判定失败、把
+    具体消息存进 `counts_json["error"]`，`reason` 留一个简短的分类码
+    （`reason` 这一列是 `String(64)`，装不下一整句 LLM 错误消息）。
+    """
+    payload = job.payload or {}
+    proposal_kind = payload.get("proposal_kind")
+    prefer_language = payload.get("prefer_language") or DEFAULT_PREFER_LANGUAGE
+    library_id = job.library_id
+    assert library_id is not None, "AI 提案的 job 一定带 library_id"
+
+    try:
+        if proposal_kind == "groups":
+            proposals = propose_ai_groups(
+                db, library_id=library_id, provider=provider, model=model, api_key=api_key,
+                base_url=base_url, prefer_language=prefer_language, transport=transport, resolve=resolve,
+            )
+            result = {"kind": "groups", "proposals": [asdict(p) for p in proposals]}
+        elif proposal_kind == "duplicates":
+            proposals = propose_ai_duplicates(
+                db, library_id=library_id, provider=provider, model=model, api_key=api_key,
+                base_url=base_url, prefer_language=prefer_language, transport=transport, resolve=resolve,
+            )
+            result = {"kind": "duplicates", "proposals": [asdict(p) for p in proposals]}
+        elif proposal_kind == "simplify":
+            simplify = propose_ai_simplify(
+                db, library_id=library_id, provider=provider, model=model, api_key=api_key,
+                base_url=base_url, transport=transport, resolve=resolve,
+            )
+            result = {
+                "kind": "simplify",
+                "merges": [asdict(m) for m in simplify.merges],
+                "disables": [asdict(d) for d in simplify.disables],
+            }
+        else:
+            raise TagGroupingError(f"不认识的提案类型：{proposal_kind!r}")
+    except TagGroupingError as exc:
+        update_counts(db, job.id, {"total": 1, "done": 1, "error": str(exc)})
+        return transition(db, job.id, "failed", reason="llm_error", allowed=PROPOSE_TRANSITIONS)
+
+    update_counts(db, job.id, {"total": 1, "done": 1, "result": json.dumps(result)})
+    return transition(db, job.id, "succeeded", allowed=PROPOSE_TRANSITIONS)
+
+
+def parse_propose_result(job: JobDTO) -> dict | None:
+    """把 `run_propose_job` 存进 `counts_json["result"]` 的字符串解回 dict。
+
+    job 还没跑完、或者失败了（这时候是 `counts_json["error"]`，不是
+    `"result"`）都返回 `None`——调用方（设置页的结果路由）据此判断该显示
+    "还在跑"还是"提案出来了"。
+    """
+    raw = (job.counts or {}).get("result")
+    if not raw:
+        return None
+    return json.loads(raw)
 
 
 def _existing_groups_block(db: Session, *, library_id: int) -> str:
@@ -571,7 +861,11 @@ def _prefer_name(name: str, candidates: Sequence[str], prefer_language: str) -> 
     return name
 
 
-def _complete_structured(provider: str, kwargs: Mapping[str, object]) -> _TagClusteringResult:
+def _complete_structured(
+    provider: str, kwargs: Mapping[str, object]
+) -> _TagClusteringResult | _TagSimplifyResult:
+    """按 `kwargs["response_model"]` 返回对应的结构化结果——调用方自己知道
+    传的是哪个 schema，这里不关心，只管 provider 分发和错误包装。"""
     try:
         fn = _PROVIDERS[provider]
     except KeyError:

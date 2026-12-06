@@ -206,6 +206,21 @@ def test_a_keyword_aligns_to_the_spelling_the_library_already_uses(db, library_i
     assert [t.name for t in list_tags(db, library_id=library_id)] == ["CRISPR"]
 
 
+def test_a_keyword_that_only_differs_in_plural_form_aligns_to_the_existing_tag(db, library_id):
+    """`canonical_tag_key` 只认大小写/连字符，不认单复数——库里已经有
+    `biomarker`，Zotero 的关键词写的是 `biomarkers`，对齐逻辑靠
+    `canonical_tag_key_aliases` 多认这一种写法，不新建一个只差单复数的标签。
+    和 `features/ai_enrichment` 那边同一个病、同一个函数修的（2026-12-03）。
+    """
+    create_tag(db, library_id=library_id, name="biomarker")
+    raw = _raw(_csl(DOI="10.1000/kw-plural", keyword="biomarkers"))
+
+    result = import_records(db, account_id=ACCOUNT, library_id=library_id, format="csljson", raw_text=raw)
+
+    assert [t.name for t in list_tags_for_work(db, result.outcomes[0].work_id)] == ["biomarker"]
+    assert [t.name for t in list_tags(db, library_id=library_id)] == ["biomarker"]
+
+
 def test_a_disabled_tag_is_skipped_and_not_recreated_under_another_spelling(db, library_id):
     """★ 停用就是用户说过"别用它"。导入既不该打上它，也不该换个写法把它新建
     回来——所以这里断言标签池**没有变大**（只断言"没打上"的话，新建一个

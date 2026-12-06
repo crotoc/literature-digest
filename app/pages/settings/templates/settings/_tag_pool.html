@@ -38,7 +38,13 @@
   <div class="list-group list-group-flush">
     {% for tag in tags %}
     {% set used = tag_counts.get(tag.id, 0) %}
-    <div class="list-group-item">
+    {#- `data-tag-*` 是给「合并到…」那个下拉现场拼选项用的（见下面
+        `__populateTagMergeSelect`）：标签多的库（几百条）给每一行都
+        预先摆一份"其余全部标签"的 `<option>` 列表是 O(n²)，渲染这一张
+        卡片本身就要跑出几十 MB HTML——这是实测撞到的真实卡顿（不是预防性
+        优化），所以改成只在真的点开某一行的合并面板时，从这些数据属性现场
+        拼那一个下拉，其余 n-1 个合并面板的 `<select>` 永远是空的。 -#}
+    <div class="list-group-item" data-tag-id="{{ tag.id }}" data-tag-name="{{ tag.name }}" data-tag-count="{{ used }}">
       <div class="d-flex justify-content-between align-items-start gap-2 settings-row-head">
         <input type="checkbox" class="tag-pool-select form-check-input mt-1" name="tag_ids"
                value="{{ tag.id }}" form="tag-bulk-form"
@@ -90,7 +96,7 @@
           <a class="btn btn-sm btn-outline-secondary"
              href="/settings?tag_library_id={{ tag_library_id }}&edit=tag-merge-{{ tag.id }}#tags"
              data-edit-panel="tag-merge-{{ tag.id }}"
-             onclick="return __toggleSettingsEdit(this)"
+             onclick="return __openTagMergePanel(this)"
              title="把这个标签并进另一个：两边的文献都会挂上合并后那个标签，这一个消失">合并到…</a>
           <a class="btn btn-sm btn-outline-secondary"
              href="/settings?tag_library_id={{ tag_library_id }}&edit=tag-del-{{ tag.id }}#tags"
@@ -179,14 +185,25 @@
                而且**一行新 JS 都不用写**。
           （这条偏离记在计划的 §44 里。） -#}
       {% set open_merge = edit_panel == "tag-merge-" ~ tag.id %}
-      {% set others = tags | rejectattr("id", "equalto", tag.id) | list %}
+      {#- `others` 只在这一行真的是当前展开的那个面板时才算——`rejectattr`
+          要扫一遍全部标签，放在循环外层算的话就是 O(n²)（见上面
+          `data-tag-*` 那条注释）。没打开的 n-1 个面板统统不算，`<select>`
+          留空，JS 开面板时现场从 `data-tag-*` 拼。 -#}
+      {% set others = (tags | rejectattr("id", "equalto", tag.id) | list) if open_merge else [] %}
       <form method="post" action="/settings/tags/{{ tag.id }}/merge-into"
             class="settings-edit" id="tag-merge-{{ tag.id }}"
             {% if not open_merge %}hidden{% endif %}>
         <input type="hidden" name="library_id" value="{{ tag_library_id }}">
-        {% if others %}
+        {% if open_merge and not others %}
+        <span class="muted settings-edit-note">这个库里只有这一个标签，没有可以并进去的目标。</span>
+        <div class="settings-edit-actions">
+          <button type="button" class="btn btn-sm btn-ghost-secondary ms-auto"
+                  onclick="__cancelSettingsEdit(this)" title="收起来">收起</button>
+        </div>
+        {% else %}
         <label class="settings-field-label muted" for="tag-into-{{ tag.id }}">并进哪个标签</label>
         <select class="form-select form-select-sm" name="into_tag_id" id="tag-into-{{ tag.id }}"
+                data-tag-merge-select data-tag-id="{{ tag.id }}"
                 aria-label="把「{{ tag.name }}」并进哪个标签" required>
           {% for other in others %}
             <option value="{{ other.id }}">{{ other.name }}（{{ tag_counts.get(other.id, 0) }} 篇）</option>
@@ -203,12 +220,6 @@
           <button type="button" class="btn btn-sm btn-ghost-secondary ms-auto"
                   onclick="__cancelSettingsEdit(this)" title="收起来，不合并">取消</button>
           <button type="submit" class="btn btn-sm btn-primary">合并</button>
-        </div>
-        {% else %}
-        <span class="muted settings-edit-note">这个库里只有这一个标签，没有可以并进去的目标。</span>
-        <div class="settings-edit-actions">
-          <button type="button" class="btn btn-sm btn-ghost-secondary ms-auto"
-                  onclick="__cancelSettingsEdit(this)" title="收起来">取消</button>
         </div>
         {% endif %}
       </form>

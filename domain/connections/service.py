@@ -28,7 +28,10 @@ from domain.connections.models import Connection, _utcnow
 from infra.errors import NotFound
 
 KINDS = frozenset(
-    {"ai_profile", "telegram_destination", "source_credential", "download_proxy", "smtp"}
+    {
+        "ai_profile", "telegram_destination", "apprise_destination",
+        "source_credential", "download_proxy", "smtp",
+    }
 )
 _UNSET = object()
 

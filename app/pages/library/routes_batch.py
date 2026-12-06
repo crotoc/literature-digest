@@ -188,7 +188,8 @@ def batch_action_route(
                 )
         elif action == "remove_tag":
             tag_id = _require_target_id(target_tag_id, "标签")
-            result = bulk_remove_tag(session, account_id=account.id, library_id=library_id, work_ids=work_ids, tag_id=tag_id)
+            result = bulk_remove_tag(
+                session, account_id=account.id, library_id=library_id, work_ids=work_ids, tag_id=tag_id)
         elif action == "remove_ai_tags":
             # §10.4「可撤销的不拦，不可撤销的拦」：摘掉关联没有回收站，而这个
             # 动作配上「全选所有筛选结果」可以一下打到整库，所以要勾确认。

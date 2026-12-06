@@ -26,9 +26,8 @@ Revision ID: a7d4e1b93c08
 Revises: 371261a06aaf
 Create Date: 2026-10-27 10:30:00.000000
 """
-from alembic import op
 import sqlalchemy as sa
-
+from alembic import op
 
 revision = 'a7d4e1b93c08'
 down_revision = '371261a06aaf'

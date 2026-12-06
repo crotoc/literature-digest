@@ -83,9 +83,22 @@
    和文献库页卡片上那个 .chip-remove 不是同一个东西（那个是 hover 才滑出来、
    要省空间）；这里是一张临时弹出来的卡片，× 应该一直看得见。 */
 .ai-proposal-head { display: flex; align-items: baseline; gap: 0.5rem; }
-/* 一条建议一行：标签名 → 合并后的名字 → 确认 / 取消。两个按钮之后不横排的话
-   窄屏上会折得很难看。 */
-.ai-proposal-form { display: flex; align-items: center; gap: 0.35rem; flex-wrap: wrap; margin-top: 0.3rem; }
+/* 一条建议分两行：第一行"选中框 + 标签名列表"（名字多的时候——AI 精简的
+   合并簇最多 10 个标签——这一行本身就可能比面板还宽，让它自己折行），
+   第二行"→ 改名输入框 确认 取消"。2026-12-04 从单行 flex-wrap 改成这样：
+   单行塞当标签名一长（一条合并建议常常是五六个几十字符的标签名拼起来），
+   面板再怎么放大也放不下一整行，之前的做法是标签名、输入框、按钮全部
+   混在同一条 flex 流里挤着折行，折得乱、看不出一条建议从哪开始到哪结束。
+   拆成两行之后，哪怕标签名那一行自己要折成两三行，第二行（真正要操作的
+   输入框和按钮）永远独立成一行、永远不会被标签名挤没。 */
+.ai-proposal-form {
+  display: flex; flex-direction: column; gap: 0.2rem;
+  margin-top: 0.4rem; padding-bottom: 0.4rem;
+  border-bottom: 1px solid var(--tblr-border-color, rgba(0, 0, 0, 0.08));
+}
+.ai-proposal-form:last-child { border-bottom: none; }
+.ai-proposal-row1 { display: flex; align-items: flex-start; gap: 0.35rem; }
+.ai-proposal-row2 { display: flex; align-items: center; gap: 0.35rem; flex-wrap: wrap; padding-left: 1.3rem; }
 .ai-proposal-close {
   margin-left: auto; border: none; background: none; cursor: pointer;
   font: inherit; line-height: 1; padding: 0 0.15rem; border-radius: 0.2rem;
@@ -447,6 +460,13 @@ button.todo-badge, a.todo-badge { pointer-events: none; }
 .dropdown-card-more > summary { list-style: none; }
 .dropdown-card-more > summary::-webkit-details-marker { display: none; }
 .dropdown-card-more .dropdown-panel { left: auto; right: 0; min-width: 18rem; }
+
+/* 三个 AI 标签提案下拉（建议分组/找重复/精简建议）——默认的
+   `.dropdown-panel` 是给"文件夹▾/标签▾"这类几行选项设计的（14rem 宽、
+   20rem 高），提案列表一条就有好几个标签名 + 一个输入框 + 两个按钮，
+   塞不开全靠 flex-wrap 换行，二三十条提案挤成一大截还要来回滚动。
+   这里单独放大，不碰其它 `.dropdown-panel` 用法。 */
+.ai-propose-dropdown .dropdown-panel { min-width: 32rem; max-width: min(95vw, 64rem); max-height: 34rem; }
 .card-more-item {
   display: flex; align-items: center; gap: 0.5rem; width: 100%; text-align: left;
   border: none; background: none; cursor: pointer; font: inherit; font-size: 0.9rem;
@@ -466,6 +486,11 @@ button.todo-badge, a.todo-badge { pointer-events: none; }
   margin-right: 0.15em;
   opacity: 0.85;
 }
+
+/* 标签 pill 上的名字本身是个链接（点一下＝按这个标签筛选），和 `.facet-row a`
+   同一条规矩：不要浏览器默认的蓝色+下划线，hover 才划线提示能点。 */
+.chip-removable a { color: inherit; text-decoration: none; }
+.chip-removable a:hover { text-decoration: underline; }
 
 /* 标签/文件夹徽标上悬停才滑出的 × ——宽度 0→1em 的过渡，不是 display
    切换，这样 pill 变宽有个 80ms 的缓冲而不是"啪"地跳一下。 */
@@ -807,6 +832,32 @@ button.todo-badge, a.todo-badge { pointer-events: none; }
   flex-wrap: wrap;
   gap: 0.35rem;
 }
+
+/* AI 面板里的"本次 AI 标签"+手动加标签（2026-11-18）。 */
+.ai-tags-block {
+  margin-top: 0.5rem;
+  padding-top: 0.5rem;
+  border-top: 1px solid var(--tblr-border-color, rgba(0, 0, 0, 0.08));
+}
+.ai-tags-label { font-size: 0.85rem; display: block; margin-bottom: 0.25rem; }
+.ai-tags-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 0.9rem;
+}
+.ai-tags-item {
+  display: flex;
+  align-items: center;
+  gap: 0.3rem;
+  font-size: 0.85rem;
+}
+.ai-tag-add-form {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  margin-top: 0.5rem;
+}
+.ai-tag-add-form input[type="text"] { flex: 1; min-width: 0; }
 
 /* 设置页卡片标题栏里那个 `?`。
 
@@ -1224,3 +1275,222 @@ button.todo-badge, a.todo-badge { pointer-events: none; }
 .attention-pair { display: flex; flex-direction: column; gap: 0.15rem; line-height: 1.35; }
 .attention-actions { display: flex; gap: 0.35rem; flex-wrap: wrap; }
 .attention-byline { font-size: 0.76rem; padding-left: 1rem; }
+
+/* AI 聊文献（⑥）：同一份两栏面板（`_chat_panel.html`）有两个落地位置——
+   独立页面（`chat.html`，没有 JS 或直接访问 URL 时的样子）和文献库页里从
+   右边滑出的抽屉（`index.html` 的 `#chat-drawer`，卡片 💬 入口默认走这条）。
+   面板本身的 CSS 不关心自己在哪：左栏固定宽、右栏 flex:1 填满剩余高度，
+   在两种外壳里都成立。视觉上照 ChatGPT/Claude 网页那套："气泡"只用在用户
+   这一侧，助手的回答是贴着左边距的纯文本块，不是一个方框。 */
+
+.chat-panel { display: flex; height: 100%; min-height: 0; }
+
+.chat-panel-rail {
+  flex: 0 0 220px; width: 220px; display: flex; flex-direction: column;
+  border-right: 1px solid var(--tblr-border-color, rgba(0, 0, 0, 0.08));
+  background: var(--tblr-bg-surface-secondary, rgba(0, 0, 0, 0.02));
+  overflow-y: auto;
+}
+.chat-panel-rail-header {
+  display: flex; align-items: center; justify-content: space-between; gap: 0.4rem;
+  padding: 0.65rem 0.75rem; border-bottom: 1px solid var(--tblr-border-color, rgba(0, 0, 0, 0.08));
+}
+.chat-panel-title {
+  font-size: 0.82rem; font-weight: 600; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; min-width: 0;
+}
+.chat-new-thread-btn {
+  flex: 0 0 auto; width: 1.6rem; height: 1.6rem; border-radius: 50%; border: none;
+  background: var(--tblr-bg-surface-secondary, rgba(0, 0, 0, 0.06)); cursor: pointer;
+  font-size: 0.95rem; line-height: 1; color: inherit;
+}
+.chat-new-thread-btn:hover { background: var(--tblr-primary-lt, rgba(98, 105, 243, 0.15)); }
+.chat-thread-list { flex: 1; overflow-y: auto; padding: 0.4rem; display: flex; flex-direction: column; gap: 0.15rem; }
+/* 一行 = 链接（切换到这个会话）+ "⋯"（改名/删除）。`.active` 挂在行上，
+   不是链接本身——这样"⋯"展开时的高亮背景和链接是同一块，不会看起来像
+   两个不相关的东西贴在一起。 */
+.chat-thread-row { display: flex; align-items: stretch; gap: 0.1rem; border-radius: 0.5rem; }
+.chat-thread-row:hover { background: var(--tblr-bg-surface-secondary, rgba(0, 0, 0, 0.06)); }
+.chat-thread-row.active { background: var(--tblr-primary-lt, rgba(98, 105, 243, 0.15)); color: var(--tblr-primary); }
+.chat-thread-item {
+  flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 0.1rem; padding: 0.5rem 0.6rem;
+  text-decoration: none; color: inherit;
+}
+.chat-thread-label {
+  font-size: 0.85rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.chat-thread-time { font-size: 0.72rem; }
+
+/* "⋯"：改名/删除。原生 `<details>`，和全站别处的下拉菜单同一套心智模型，
+   不是又造一个浮层组件。 */
+.chat-thread-more { flex: 0 0 auto; position: relative; align-self: center; margin-right: 0.3rem; }
+.chat-thread-more > summary {
+  list-style: none; cursor: pointer; width: 1.5rem; height: 1.5rem; border-radius: 50%;
+  display: flex; align-items: center; justify-content: center; font-size: 0.9rem;
+  color: var(--tblr-secondary-color);
+}
+.chat-thread-more > summary::-webkit-details-marker { display: none; }
+.chat-thread-more > summary:hover { background: var(--tblr-bg-surface-secondary, rgba(0, 0, 0, 0.1)); }
+.chat-thread-more-panel {
+  position: absolute; right: 0; top: 100%; z-index: 5; min-width: 11rem; margin-top: 0.2rem;
+  background: var(--tblr-bg-surface, var(--tblr-body-bg));
+  border: 1px solid var(--tblr-border-color, rgba(0, 0, 0, 0.1));
+  border-radius: 0.5rem; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18); padding: 0.4rem;
+  display: flex; flex-direction: column; gap: 0.3rem;
+}
+.chat-thread-rename-form { display: flex; gap: 0.3rem; }
+.chat-thread-rename-form input {
+  flex: 1; min-width: 0; font-size: 0.82rem; padding: 0.2rem 0.4rem; border-radius: 0.3rem;
+  border: 1px solid var(--tblr-border-color, rgba(0, 0, 0, 0.15));
+}
+.chat-thread-rename-form button, .chat-thread-more-panel > form:last-child button {
+  font-size: 0.8rem; padding: 0.2rem 0.5rem; border-radius: 0.3rem; cursor: pointer; width: 100%;
+  border: 1px solid var(--tblr-border-color, rgba(0, 0, 0, 0.15));
+  background: var(--tblr-bg-surface-secondary, rgba(0, 0, 0, 0.04));
+}
+.chat-thread-more-danger { color: var(--tblr-danger, #d63939); }
+.chat-thread-empty { padding: 0.75rem 0.6rem; font-size: 0.85rem; }
+
+.chat-panel-main { flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: 0; }
+/* 这篇聊的是全文还是标题/摘要——不让用户猜（2026-11-17）。放在面板最上面，
+   新建会话前就看得到。 */
+.chat-grounding-badge {
+  flex: 0 0 auto; font-size: 0.78rem; padding: 0.5rem 1.5rem; color: var(--tblr-secondary-color);
+  border-bottom: 1px solid var(--tblr-border-color, rgba(0, 0, 0, 0.08));
+  background: var(--tblr-bg-surface-secondary, rgba(0, 0, 0, 0.02));
+  display: flex; align-items: center; justify-content: space-between; gap: 0.75rem;
+}
+.chat-grounding-badge.is-metadata { color: var(--tblr-warning, #f59f00); }
+/* 索引明细：平时只是一个"ⓘ"，鼠标/键盘焦点移上去才弹一张小表格——
+   纯 CSS 悬浮，没有 JS，和卡片那组"⋯"菜单（`<details>`）不是同一套机制，
+   因为这里要的是"划过去就出、挪开就收"，不是"点一下展开/收起"。 */
+.chat-index-info { position: relative; display: inline-block; margin-left: 0.3rem; cursor: help; }
+.chat-index-info-popup {
+  display: none; position: absolute; top: 100%; left: 0; z-index: 10; margin-top: 0.3rem;
+  background: var(--tblr-bg-surface, var(--tblr-body-bg));
+  border: 1px solid var(--tblr-border-color, rgba(0, 0, 0, 0.12));
+  border-radius: 0.4rem; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+  font-size: 0.78rem; white-space: nowrap; border-collapse: collapse;
+}
+.chat-index-info:hover .chat-index-info-popup, .chat-index-info:focus .chat-index-info-popup {
+  display: table;
+}
+.chat-index-info-popup th, .chat-index-info-popup td { padding: 0.25rem 0.6rem; text-align: left; }
+.chat-index-info-popup thead th {
+  border-bottom: 1px solid var(--tblr-border-color, rgba(0, 0, 0, 0.1)); color: var(--tblr-secondary-color);
+}
+.chat-index-info-popup tbody tr:not(:last-child) td {
+  border-bottom: 1px solid var(--tblr-border-color, rgba(0, 0, 0, 0.06));
+}
+.chat-export-btn {
+  flex: 0 0 auto; font-size: 0.75rem; padding: 0.15rem 0.6rem; border-radius: 0.3rem; cursor: pointer;
+  border: 1px solid var(--tblr-border-color, rgba(0, 0, 0, 0.15)); background: transparent;
+  color: inherit;
+}
+.chat-export-btn:hover { background: var(--tblr-bg-surface-secondary, rgba(0, 0, 0, 0.08)); }
+.chat-empty-state {
+  flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 0.85rem; text-align: center; padding: 2rem; color: var(--tblr-secondary-color);
+}
+
+.chat-messages {
+  flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 1.1rem;
+  padding: 1.25rem 1.5rem; max-width: 46rem; width: 100%; margin: 0 auto;
+}
+.chat-message { line-height: 1.6; font-size: 0.93rem; }
+.chat-message-role { font-size: 0.72rem; opacity: 0.6; margin-bottom: 0.2rem; text-transform: uppercase; letter-spacing: 0.03em; }
+.chat-message-content { white-space: pre-wrap; }
+.chat-message-citations { font-size: 0.78rem; margin-top: 0.4rem; opacity: 0.7; }
+.chat-message-download {
+  display: block; margin-top: 0.4rem; font-size: 0.75rem; padding: 0.15rem 0.5rem; border-radius: 0.3rem;
+  border: 1px solid var(--tblr-border-color, rgba(0, 0, 0, 0.12)); background: transparent;
+  color: var(--tblr-secondary-color); cursor: pointer;
+}
+.chat-message-download:hover { background: var(--tblr-bg-surface-secondary, rgba(0, 0, 0, 0.06)); }
+/* 用户：右对齐圆角气泡，浅主色底——唯一用"气泡"的一侧。
+   助手：靠左、不设背景、不设边框，和 Claude/ChatGPT 的回答一样是纯文本块。
+   系统（诚实兜底/错误）：居中的小药丸，一眼就看出"这条不是真的回答"。 */
+.chat-message-user {
+  align-self: flex-end; max-width: 80%; background: var(--tblr-primary-lt, rgba(98, 105, 243, 0.14));
+  border-radius: 1.1rem; padding: 0.6rem 1rem;
+}
+.chat-message-assistant { align-self: stretch; }
+/* 乐观更新的占位气泡（base.html 的发消息处理）：发出去那一刻就画上去，
+   答案还没回来，淡一点提示"还在等"，答案回来就被真实那份换掉，不是
+   常驻态——没有专门的"发送中"文案，淡化已经够说明问题。 */
+.chat-message-pending { opacity: 0.6; }
+.chat-message-system {
+  align-self: center; max-width: 90%; text-align: center; font-size: 0.85rem;
+  color: var(--tblr-secondary-color); background: var(--tblr-bg-surface-secondary, rgba(0, 0, 0, 0.05));
+  border-radius: 999px; padding: 0.35rem 0.9rem;
+}
+.chat-message-system .chat-message-role { display: none; }
+
+.chat-panel-footer {
+  border-top: 1px solid var(--tblr-border-color, rgba(0, 0, 0, 0.08));
+  padding: 0.75rem 1.5rem 1rem; background: var(--tblr-bg-surface, var(--tblr-body-bg));
+}
+.chat-input-form {
+  display: flex; align-items: flex-end; gap: 0.5rem; max-width: 46rem; margin: 0 auto;
+  background: var(--tblr-bg-surface-secondary, rgba(0, 0, 0, 0.05));
+  border: 1px solid var(--tblr-border-color, rgba(0, 0, 0, 0.1));
+  border-radius: 1.25rem; padding: 0.35rem 0.4rem 0.35rem 1rem;
+}
+.chat-input-form textarea {
+  flex: 1; border: none; background: transparent; resize: none; outline: none;
+  max-height: 8rem; padding: 0.45rem 0; font: inherit; line-height: 1.4;
+}
+.chat-send-btn {
+  flex: 0 0 auto; width: 2.2rem; height: 2.2rem; border-radius: 50%; border: none;
+  background: var(--tblr-primary); color: #fff; font-size: 1.05rem; line-height: 1;
+  display: flex; align-items: center; justify-content: center; cursor: pointer;
+}
+.chat-send-btn:hover { opacity: 0.9; }
+
+/* 独立聊天页外壳（`chat.html`，没有 JS 或直接访问 URL 时落地的样子）：满高、
+   不套 Tabler 默认 `.container` 的居中定宽，面板自己撑满剩下的空间。 */
+.chat-page-shell {
+  display: flex; flex-direction: column; height: calc(100vh - 3.75rem); max-width: none; padding: 0;
+}
+.chat-page-shell > .page-main { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 0; }
+.chat-page-topbar { padding: 0.6rem 1.5rem; border-bottom: 1px solid var(--tblr-border-color, rgba(0, 0, 0, 0.08)); }
+.chat-page-shell [data-chat-shell] { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+
+/* 聊天抽屉：卡片 💬 入口默认走这条（`data-chat-trigger`），从右边滑出，
+   内容就是上面那套面板。关闭按钮悬浮在右上角，会挡住消息区顶部，所以只
+   在抽屉里给消息区/空状态多留一点顶部空间（独立页面没有这个按钮，不用让）。 */
+.chat-drawer-backdrop {
+  position: fixed; inset: 0; background: rgba(0, 0, 0, 0.4); opacity: 0; pointer-events: none;
+  transition: opacity 0.2s ease; z-index: 1049;
+}
+.chat-drawer-backdrop.is-open { opacity: 1; pointer-events: auto; }
+.chat-drawer {
+  position: fixed; top: 0; right: 0; bottom: 0; width: min(880px, 92vw);
+  background: var(--tblr-bg-surface, var(--tblr-body-bg)); box-shadow: -12px 0 32px rgba(0, 0, 0, 0.2);
+  transform: translateX(100%); transition: transform 0.25s ease; z-index: 1050;
+  display: flex; flex-direction: column;
+}
+.chat-drawer.is-open { transform: translateX(0); }
+/* 拉这根线调宽度（`index.html` 的拖拽逻辑把 `style.width` 直接写在
+   `.chat-drawer` 上，覆盖掉上面这条默认值）。横跨左边缘、比视觉上那条线
+   宽一倍，鼠标不用卡得那么准。拖拽中体和抓手都给个主色提示，不然看不出
+   在拖什么。 */
+.chat-drawer-resize-handle {
+  position: absolute; top: 0; left: -4px; width: 9px; height: 100%; cursor: col-resize;
+  z-index: 3; touch-action: none;
+}
+.chat-drawer-resize-handle:hover, .chat-drawer-resize-handle.is-dragging {
+  background: var(--tblr-primary-lt, rgba(98, 105, 243, 0.3));
+}
+.chat-drawer-close {
+  position: absolute; top: 0.6rem; right: 0.6rem; z-index: 2; width: 2rem; height: 2rem;
+  border-radius: 50%; border: none; background: var(--tblr-bg-surface-secondary, rgba(0, 0, 0, 0.08));
+  font-size: 1.15rem; line-height: 1; cursor: pointer; color: inherit;
+}
+.chat-drawer-close:hover { background: var(--tblr-bg-surface-secondary, rgba(0, 0, 0, 0.14)); }
+#chat-drawer-body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+/* 关闭按钮悬浮在抽屉右上角，会挡住右栏顶部那条"基于全文/标题摘要"的标
+   （独立页面没有这个按钮，不用让）——`.chat-grounding-badge` 现在永远是
+   右栏最上面那块，只在抽屉里给它多留点顶部空间就够了，不用再分别处理
+   messages/empty-state 两种情况。 */
+.chat-drawer .chat-grounding-badge { padding-top: 2.75rem; }

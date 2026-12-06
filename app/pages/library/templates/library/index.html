@@ -460,6 +460,19 @@
   </div>
 
   {% include "library/_list_region.html" %}
+
+  {# 「聊这篇」抽屉：卡片的 💬 入口（`data-chat-trigger`）平时把这个从右边
+     滑出来，内容是 `library/_chat_panel.html` 那份 `?panel=1` 片段，和独立
+     聊天页（`chat.html`）同一份模板。没有 JS 时 `data-chat-trigger` 的链接
+     就是普通链接，整页跳到独立页——这个抽屉整个不会被用到。 #}
+  <div id="chat-drawer-backdrop" class="chat-drawer-backdrop" hidden></div>
+  <aside id="chat-drawer" class="chat-drawer" hidden aria-hidden="true">
+    {# 拉左边缘调宽度——鼠标/触摸拖这根线，宽度记到 localStorage，下次打开
+       接着用。不是装饰：默认宽度对长对话来说太窄是用户自己提的（2026-11-17）。 #}
+    <div id="chat-drawer-resize-handle" class="chat-drawer-resize-handle" aria-hidden="true"></div>
+    <button type="button" class="chat-drawer-close" aria-label="关闭">×</button>
+    <div id="chat-drawer-body" data-chat-shell></div>
+  </aside>
 {% endblock %}
 {% block body_end %}
   <script>
@@ -1736,5 +1749,129 @@
         })
         .finally(function () { if ('disabled' in submitter) { submitter.disabled = false; } });
     });
+  </script>
+  <script>
+    // ── 「聊这篇」抽屉：开/关 + 历史同步 ───────────────────────────────────
+    //
+    // 面板内部的渐进增强（切换会话/新建/删除/发消息）是 `base.html` 的
+    // `__chatSwapPanel` 通用逻辑，这里只管「抽屉本身」——打开时把 `?panel=1`
+    // 的那份 HTML 塞进 `#chat-drawer-body`（它带 `data-chat-shell`，于是
+    // base.html 那套委托对它一样生效），滑出来；关闭时滑回去。
+    //
+    // ★ 历史栈只在**打开**这一刻 `pushState` 一条；面板内部切会话走的是
+    //   `replaceState`（见 base.html），不会每切一次会话就叠一层历史。于是
+    //   浏览器「后退」、×、点遮罩、Esc 四条路都收敛成同一件事：退回打开前
+    //   的那条历史记录，`popstate` 一响就把抽屉收起来——不会出现"退了八次
+    //   才关掉抽屉"。
+    var __chatDrawerOpen = false;
+
+    function __openChatDrawer(url) {
+      var drawer = document.getElementById('chat-drawer');
+      var backdrop = document.getElementById('chat-drawer-backdrop');
+      var body = document.getElementById('chat-drawer-body');
+      var sep = url.indexOf('?') === -1 ? '?' : '&';
+      fetch(url + sep + 'panel=1', { credentials: 'same-origin' })
+        .then(function (response) {
+          // 会话过期：没开 JS 时这就是普通链接跳转，这里退回同样的行为，
+          // 不把登录页塞进一个 480px 的抽屉里。
+          if (response.redirected && response.url.indexOf('/login') !== -1) {
+            return Promise.reject();
+          }
+          return response.ok ? response.text() : Promise.reject();
+        })
+        .then(function (html) {
+          body.innerHTML = html;
+          drawer.hidden = false;
+          backdrop.hidden = false;
+          // 先摘掉 hidden 再加 .is-open：两步分开才能让 transform 的过渡动画
+          // 跑起来（摘 hidden 和加类名同一帧做，浏览器会把它们合并成一步、
+          // 滑入动画就没了）。
+          requestAnimationFrame(function () {
+            drawer.classList.add('is-open');
+            backdrop.classList.add('is-open');
+          });
+          drawer.setAttribute('aria-hidden', 'false');
+          __chatDrawerOpen = true;
+          history.pushState({ chatDrawer: true }, '', url);
+        })
+        .catch(function () { window.location.href = url; });
+    }
+
+    function __hideChatDrawerVisual() {
+      var drawer = document.getElementById('chat-drawer');
+      var backdrop = document.getElementById('chat-drawer-backdrop');
+      drawer.classList.remove('is-open');
+      backdrop.classList.remove('is-open');
+      drawer.setAttribute('aria-hidden', 'true');
+      __chatDrawerOpen = false;
+      setTimeout(function () { drawer.hidden = true; backdrop.hidden = true; }, 220);
+    }
+
+    function __closeChatDrawer() {
+      if (!__chatDrawerOpen) { return; }
+      // 打开时 push 过一条历史，退回去让 popstate 来做真正的收起——不然
+      // 地址栏还停在 /chat 那条 URL 上，和"看起来已经关掉了"的面不一致。
+      if (window.history.state && window.history.state.chatDrawer) { history.back(); }
+      else { __hideChatDrawerVisual(); }
+    }
+
+    document.addEventListener('click', function (event) {
+      var trigger = event.target.closest('[data-chat-trigger][href]');
+      if (trigger) { event.preventDefault(); __openChatDrawer(trigger.href); return; }
+      if (event.target.id === 'chat-drawer-backdrop' || event.target.closest('.chat-drawer-close')) {
+        __closeChatDrawer();
+      }
+    });
+    document.addEventListener('keydown', function (event) {
+      if (event.key === 'Escape') { __closeChatDrawer(); }
+    });
+    window.addEventListener('popstate', function () {
+      if (__chatDrawerOpen) { __hideChatDrawerVisual(); }
+    });
+
+    // ── 拖左边缘调抽屉宽度 ──────────────────────────────────────────────
+    //
+    // 一旦拖过一次就改用行内 `style.width`（覆盖 CSS 默认的 `min(880px,92vw)`），
+    // 存进 localStorage——下次打开这个账号在这台设备上记得住，不用每次都重新
+    // 拉一遍。拖拽中不接 __chatSwapPanel 那套，纯样式，不碰内容。
+    (function () {
+      var drawer = document.getElementById('chat-drawer');
+      var handle = document.getElementById('chat-drawer-resize-handle');
+      if (!drawer || !handle) { return; }
+      var MIN_WIDTH = 360;
+      var dragging = false;
+
+      function clamp(px) { return Math.max(MIN_WIDTH, Math.min(px, window.innerWidth * 0.95)); }
+      function applyWidth(px) { drawer.style.width = clamp(px) + 'px'; }
+
+      function onMove(event) {
+        if (!dragging) { return; }
+        var x = event.touches ? event.touches[0].clientX : event.clientX;
+        applyWidth(window.innerWidth - x);
+      }
+      function onUp() {
+        if (!dragging) { return; }
+        dragging = false;
+        handle.classList.remove('is-dragging');
+        document.body.style.cursor = '';
+        try { window.localStorage.setItem('chatDrawerWidthPx', drawer.style.width); } catch (e) { /* 隐私模式下写不进去，不影响本次使用 */ }
+      }
+      handle.addEventListener('mousedown', function (event) {
+        dragging = true; handle.classList.add('is-dragging'); document.body.style.cursor = 'col-resize';
+        event.preventDefault();
+      });
+      handle.addEventListener('touchstart', function () {
+        dragging = true; handle.classList.add('is-dragging');
+      }, { passive: true });
+      document.addEventListener('mousemove', onMove);
+      document.addEventListener('touchmove', onMove, { passive: true });
+      document.addEventListener('mouseup', onUp);
+      document.addEventListener('touchend', onUp);
+
+      try {
+        var saved = window.localStorage.getItem('chatDrawerWidthPx');
+        if (saved) { drawer.style.width = saved; }
+      } catch (e) { /* 同上 */ }
+    })();
   </script>
 {% endblock %}

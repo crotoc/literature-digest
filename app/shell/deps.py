@@ -94,6 +94,20 @@ def ai_llm_resolve():
     return default_resolve
 
 
+def telegram_transport():
+    """`features.chat_delivery.send_telegram_message`/`create_forum_topic`
+    的 `transport` 参数——生产路径返回 `None`（httpx 用默认传输，真的发
+    网络请求打 Telegram Bot API）。和 `ai_llm_transport()`/
+    `metadata_lookup_transport()` 同一条安全规则：测试必须用
+    `dependency_overrides` 换成 `httpx.MockTransport`。Telegram 没有自己的
+    `resolve` 依赖——`adapters/delivery/telegram` 直接用 `httpx.Client`
+    默认 DNS，不走 `caps.httpfetch` 的 SSRF 防护（目的地固定是
+    `api.telegram.org`，不像 Crossref/PubMed/LLM 那样 `base_url` 可配置，
+    没有"用户能让它打任意内网地址"的那条攻击面）。
+    """
+    return None
+
+
 def log_file() -> Path:
     """`features/logs_viewer` 操作的文件路径——走依赖注入而不是在页面层
     直接调 `settings().log_file`，理由和 `blob_store()` 一样：测试要能

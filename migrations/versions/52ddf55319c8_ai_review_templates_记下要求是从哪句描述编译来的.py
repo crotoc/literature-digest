@@ -14,9 +14,8 @@ Revision ID: 52ddf55319c8
 Revises: 0b235e298c68
 Create Date: 2026-10-21 14:12:02.271682
 """
-from alembic import op
 import sqlalchemy as sa
-
+from alembic import op
 
 revision = '52ddf55319c8'
 down_revision = '0b235e298c68'

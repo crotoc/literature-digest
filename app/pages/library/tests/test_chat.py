@@ -1,0 +1,392 @@
+"""AI 聊文献（⑥）路由层：路由接线、归属校验（会话私有）、模板渲染。
+
+业务逻辑（检索/LLM 调用/FTS5 安全查询/多轮历史）已经在 `domain/chat_threads`
+和 `features/ai_chat` 的测试里钉过，这里只钉"这一层接对了没有"——和
+`app/pages/library/tests/test_library.py` 对 AI 点评/打标签的测试同一个
+分工。
+"""
+
+import json
+import re
+
+import httpx
+
+from app.shell.deps import ai_llm_transport as ai_llm_transport_dependency
+from app.shell.deps import blob_store as blob_store_dependency
+from app.shell.deps import db as db_dependency
+from domain.attachments import create_attachment
+
+PASSWORD = "correct-horse-battery-staple"
+
+
+def _register(client, *, username, email):
+    return client.post(
+        "/register",
+        data={"username": username, "email": email, "password": PASSWORD, "confirm_password": PASSWORD},
+    )
+
+
+def _import_sample(client, *, title="A Sample Paper", abstract=None) -> int:
+    lib_response = client.get("/library")
+    library_url = str(lib_response.url).replace("http://testserver", "")
+    raw_text = f"TY  - JOUR\nTI  - {title}\nPY  - 2020///\n"
+    if abstract:
+        raw_text += f"AB  - {abstract}\n"
+    raw_text += "ER  -\n"
+    r = client.post(f"{library_url}import", data={"format": "ris", "raw_text": raw_text})
+    match = re.search(r"work_id=(\d+)", r.text)
+    assert match is not None, r.text
+    return int(match.group(1))
+
+
+def _library_url(client) -> str:
+    return str(client.get("/library").url).replace("http://testserver", "")
+
+
+def _library_id(client) -> int:
+    url = str(client.get("/library").url).rstrip("/")
+    return int(url.rpartition("-")[2])
+
+
+def _create_ai_profile(client, *, api_key="sk-test"):
+    return client.post(
+        "/settings/ai-profiles/create",
+        data={
+            "provider": "openai_compat", "name": "ai1", "model": "gpt-4o-mini",
+            "api_key": api_key, "base_url": "",
+        },
+    )
+
+
+def _answer_transport(text: str):
+    content = json.dumps({"answer": text})
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    return httpx.MockTransport(handler)
+
+
+def _make_pdf(text: str) -> bytes:
+    objects: list[bytes] = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [4 0 R] /Count 1 >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        (
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            b"/Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>"
+        ),
+    ]
+    content = f"BT /F1 24 Tf 72 720 Td ({text}) Tj ET\n".encode("ascii")
+    objects.append(b"<< /Length " + str(len(content)).encode() + b" >>\nstream\n" + content + b"endstream")
+    out = bytearray(b"%PDF-1.4\n")
+    offsets: list[int] = []
+    for number, payload in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out += f"{number} 0 obj\n".encode("ascii") + payload + b"\nendobj\n"
+    xref_at = len(out)
+    out += f"xref\n0 {len(objects) + 1}\n".encode("ascii")
+    out += b"0000000000 65535 f \n"
+    for offset in offsets:
+        out += f"{offset:010d} 00000 n \n".encode("ascii")
+    out += f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\n".encode("ascii")
+    out += f"startxref\n{xref_at}\n%%EOF\n".encode("ascii")
+    return bytes(out)
+
+
+def _attach_main_pdf(client, *, library_id, work_id, text="gene expression pathway analysis"):
+    """直接挂一个真实能被 `caps/pdftext` 解析的主 PDF——绕开上传表单，
+    和 `features/pdf_index` 自己的测试同一个做法：这里要测的是路由层的
+    归属校验/编排，不是上传流程本身。"""
+    store = client.app.dependency_overrides[blob_store_dependency]()
+    digest = store.put(_make_pdf(text)).digest
+    gen = client.app.dependency_overrides[db_dependency]()
+    session = next(gen)
+    try:
+        create_attachment(
+            session, library_id=library_id, work_id=work_id, filename="paper.pdf",
+            digest=digest, size=len(_make_pdf(text)), role="main", content_type="application/pdf",
+        )
+        session.commit()
+    finally:
+        gen.close()
+
+
+# ── 登录/归属 ─────────────────────────────────────────────────────────────
+
+
+def test_chat_page_requires_login(client):
+    response = client.get("/l/doesnotexist-1/works/1/chat", follow_redirects=False)
+    assert response.status_code == 303
+    assert response.headers["location"] == "/login"
+
+
+def test_chat_page_404s_for_a_work_from_another_library(client):
+    _register(client, username="chat1", email="chat1@example.org")
+    library_url = _library_url(client)
+    work_id = _import_sample(client)
+
+    _register(client, username="chat2", email="chat2@example.org")
+    other_library_url = _library_url(client)
+    assert other_library_url != library_url
+
+    response = client.get(f"{other_library_url}works/{work_id}/chat")
+    assert response.status_code == 404
+
+
+# ── 没有主 PDF：退回标题/摘要，不整个挡掉 ──────────────────────────────────
+
+
+def test_chat_page_without_main_pdf_shows_the_metadata_badge_not_a_hard_block(client):
+    """2026-11-17：用户发现"没有 PDF 就整个挡掉"没道理——改成退回标题/摘要，
+    面板上有一句话标出来，不是硬挡+不显示输入框。"""
+    _register(client, username="chat3", email="chat3@example.org")
+    library_url = _library_url(client)
+    work_id = _import_sample(client)
+
+    response = client.get(f"{library_url}works/{work_id}/chat")
+    assert response.status_code == 200
+    assert "基于标题/摘要" in response.text
+    assert "没法聊" not in response.text
+    assert "开始一个新会话" in response.text  # 没有 PDF 也能开聊，只是材料不一样
+
+
+def test_chat_without_main_pdf_answers_from_title_and_abstract(client):
+    _register(client, username="chat3b", email="chat3b@example.org")
+    library_url = _library_url(client)
+    work_id = _import_sample(client, title="Baicalin review", abstract="黄芩素能降低细胞凋亡")
+    _create_ai_profile(client)
+
+    created = client.post(f"{library_url}works/{work_id}/chat/threads")
+    thread_id = int(re.search(r"thread_id=(\d+)", str(created.url)).group(1))
+
+    captured: dict = {}
+
+    def handler(request):
+        captured["body"] = json.loads(request.content)
+        content = json.dumps({"answer": "根据标题和摘要来看，讲的是黄芩素的作用"})
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    client.app.dependency_overrides[ai_llm_transport_dependency] = lambda: httpx.MockTransport(handler)
+
+    response = client.post(
+        f"{library_url}works/{work_id}/chat/threads/{thread_id}/messages",
+        data={"question": "这篇讲了什么"},
+    )
+    assert response.status_code == 200
+    assert "根据标题和摘要来看" in response.text
+    sent = [m["content"] for m in captured["body"]["messages"]]
+    assert any("Baicalin review" in c for c in sent)
+    assert "来源：" not in response.text  # 没有检索，citations 恒为空，不该出现引用行
+
+
+# ── 有主 PDF：自动索引 + 新建会话 + 发消息 ─────────────────────────────────
+
+
+def test_chat_page_with_main_pdf_prompts_to_start_a_session(client):
+    _register(client, username="chat4", email="chat4@example.org")
+    library_id = _library_id(client)
+    library_url = _library_url(client)
+    work_id = _import_sample(client)
+    _attach_main_pdf(client, library_id=library_id, work_id=work_id)
+
+    response = client.get(f"{library_url}works/{work_id}/chat")
+    assert response.status_code == 200
+    assert "开始一个新会话" in response.text
+    assert "基于全文 PDF" in response.text
+    # 没有会话时没东西可导——导出按钮不该出现，省得点了导出一个空文件。
+    # 按 class 名找，不是 `data-chat-export`——那个属性选择器字符串本身也会
+    # 出现在 base.html 的 JS 源码里（每个页面都加载），裸找属性名会假阳性。
+    assert "chat-export-btn" not in response.text
+
+
+def test_full_text_badge_shows_an_index_detail_popup(client):
+    """2026-11-20：用户想知道索引到底认出了多少块/章节，但不想让这堆明细
+    一直占着地方——默认收起来，只留一个"ⓘ"，鼠标/焦点移上去才弹表格。"""
+    _register(client, username="chat4c", email="chat4c@example.org")
+    library_id = _library_id(client)
+    library_url = _library_url(client)
+    work_id = _import_sample(client)
+    _attach_main_pdf(client, library_id=library_id, work_id=work_id)
+
+    response = client.get(f"{library_url}works/{work_id}/chat")
+    assert response.status_code == 200
+    assert "chat-index-info" in response.text
+    assert "块）" in response.text  # 总块数写在badge文字里，不是只在悬浮表格里
+    assert "未识别" in response.text  # 单行测试 PDF 没有标题行，块落在"未识别"
+
+
+def test_metadata_only_badge_has_no_index_detail_popup(client):
+    """没有全文索引时没有块可统计，不该出现一个空表格的"ⓘ"。"""
+    _register(client, username="chat4d", email="chat4d@example.org")
+    library_url = _library_url(client)
+    work_id = _import_sample(client)
+
+    response = client.get(f"{library_url}works/{work_id}/chat")
+    assert response.status_code == 200
+    assert "chat-index-info" not in response.text
+
+
+def test_export_button_appears_once_a_thread_exists(client):
+    _register(client, username="chat4b", email="chat4b@example.org")
+    library_id = _library_id(client)
+    library_url = _library_url(client)
+    work_id = _import_sample(client)
+    _attach_main_pdf(client, library_id=library_id, work_id=work_id)
+
+    created = client.post(f"{library_url}works/{work_id}/chat/threads")
+    assert created.status_code == 200
+    assert "chat-export-btn" in created.text
+
+
+def test_create_thread_then_post_a_message_gets_an_answer(client):
+    _register(client, username="chat5", email="chat5@example.org")
+    library_id = _library_id(client)
+    library_url = _library_url(client)
+    work_id = _import_sample(client)
+    _attach_main_pdf(client, library_id=library_id, work_id=work_id, text="baicalin reduces apoptosis")
+    _create_ai_profile(client)
+
+    created = client.post(f"{library_url}works/{work_id}/chat/threads")
+    assert created.status_code == 200  # TestClient 默认跟随重定向
+    thread_id = int(re.search(r"thread_id=(\d+)", str(created.url)).group(1))
+
+    client.app.dependency_overrides[ai_llm_transport_dependency] = lambda: _answer_transport(
+        "baicalin 能降低细胞凋亡（见第1页）。"
+    )
+
+    response = client.post(
+        f"{library_url}works/{work_id}/chat/threads/{thread_id}/messages",
+        data={"question": "what does baicalin do"},
+    )
+    assert response.status_code == 200
+    assert "baicalin" in response.text
+    assert "第1页" in response.text
+    assert "data-chat-download" in response.text  # 助手回答能下载为 .md
+
+
+def test_post_message_with_partial_returns_a_fragment_not_a_full_page(client):
+    _register(client, username="chat6", email="chat6@example.org")
+    library_id = _library_id(client)
+    library_url = _library_url(client)
+    work_id = _import_sample(client)
+    _attach_main_pdf(client, library_id=library_id, work_id=work_id, text="baicalin reduces apoptosis")
+    _create_ai_profile(client)
+
+    created = client.post(f"{library_url}works/{work_id}/chat/threads")
+    thread_id = int(re.search(r"thread_id=(\d+)", str(created.url)).group(1))
+
+    client.app.dependency_overrides[ai_llm_transport_dependency] = lambda: _answer_transport("答案")
+
+    response = client.post(
+        f"{library_url}works/{work_id}/chat/threads/{thread_id}/messages?partial=1",
+        data={"question": "what does baicalin do"},
+    )
+    assert response.status_code == 200
+    assert "<!doctype html>" not in response.text.lower()
+    assert "答案" in response.text
+
+
+def test_no_ai_connection_is_recorded_as_a_system_message_not_a_500(client):
+    _register(client, username="chat7", email="chat7@example.org")
+    library_id = _library_id(client)
+    library_url = _library_url(client)
+    work_id = _import_sample(client)
+    _attach_main_pdf(client, library_id=library_id, work_id=work_id)
+
+    created = client.post(f"{library_url}works/{work_id}/chat/threads")
+    thread_id = int(re.search(r"thread_id=(\d+)", str(created.url)).group(1))
+
+    response = client.post(
+        f"{library_url}works/{work_id}/chat/threads/{thread_id}/messages",
+        data={"question": "随便问点什么"},
+    )
+    assert response.status_code == 200
+    assert "没有配置 AI 连接" in response.text
+
+
+# ── 改名会话 ──────────────────────────────────────────────────────────────
+
+
+def test_rename_thread_overrides_the_derived_label(client):
+    _register(client, username="chat11", email="chat11@example.org")
+    library_id = _library_id(client)
+    library_url = _library_url(client)
+    work_id = _import_sample(client)
+    _attach_main_pdf(client, library_id=library_id, work_id=work_id)
+    _create_ai_profile(client)
+
+    created = client.post(f"{library_url}works/{work_id}/chat/threads")
+    thread_id = int(re.search(r"thread_id=(\d+)", str(created.url)).group(1))
+    client.app.dependency_overrides[ai_llm_transport_dependency] = lambda: _answer_transport("答案")
+    client.post(
+        f"{library_url}works/{work_id}/chat/threads/{thread_id}/messages",
+        data={"question": "what does baicalin do"},
+    )
+
+    response = client.post(
+        f"{library_url}works/{work_id}/chat/threads/{thread_id}/rename",
+        data={"title": "关于黄芩素的讨论"},
+    )
+    assert response.status_code == 200
+    assert "关于黄芩素的讨论" in response.text
+
+
+def test_rename_thread_requires_login(client):
+    response = client.post(
+        "/l/doesnotexist-1/works/1/chat/threads/1/rename", data={"title": "x"}, follow_redirects=False
+    )
+    assert response.status_code == 303
+    assert response.headers["location"] == "/login"
+
+
+# ── 删除会话 ──────────────────────────────────────────────────────────────
+
+
+def test_delete_thread_removes_it_from_the_sidebar(client):
+    _register(client, username="chat8", email="chat8@example.org")
+    library_id = _library_id(client)
+    library_url = _library_url(client)
+    work_id = _import_sample(client)
+    _attach_main_pdf(client, library_id=library_id, work_id=work_id)
+
+    created = client.post(f"{library_url}works/{work_id}/chat/threads")
+    thread_id = int(re.search(r"thread_id=(\d+)", str(created.url)).group(1))
+
+    response = client.post(f"{library_url}works/{work_id}/chat/threads/{thread_id}/delete")
+    assert response.status_code == 200
+    assert "还没有会话" in response.text
+
+
+# ── ?panel=1：抽屉/原地切换用的裸面板 ──────────────────────────────────────
+
+
+def test_panel_query_param_returns_the_bare_panel_not_a_full_page(client):
+    """抽屉（和独立页面内部切会话）靠 fetch 这个变体拿 HTML 直接塞进去——
+    不能带 `<!doctype html>`/导航栏，那些东西会在抽屉里重复出现一次。"""
+    _register(client, username="chat10", email="chat10@example.org")
+    library_id = _library_id(client)
+    library_url = _library_url(client)
+    work_id = _import_sample(client)
+    _attach_main_pdf(client, library_id=library_id, work_id=work_id)
+
+    response = client.get(f"{library_url}works/{work_id}/chat?panel=1")
+    assert response.status_code == 200
+    assert "<!doctype html>" not in response.text.lower()
+    assert "chat-panel" in response.text
+    assert "开始一个新会话" in response.text
+
+
+# ── 卡片入口 ──────────────────────────────────────────────────────────────
+
+
+def test_the_card_links_to_the_chat_page(client):
+    _register(client, username="chat9", email="chat9@example.org")
+    library_url = _library_url(client)
+    work_id = _import_sample(client)
+
+    response = client.get(f"{library_url}?view=all")
+    assert f"/works/{work_id}/chat" in response.text
+    # `data-chat-trigger`：JS 把点击拦下来改成抽屉，没有它点击就是普通导航——
+    # 两者都在同一个属性上，漏了它抽屉/独立页面哪条都测不出区别。
+    assert "data-chat-trigger" in response.text

@@ -38,13 +38,12 @@ from urllib.parse import urlsplit
 
 from sqlalchemy.orm import Session
 
-from domain.accounts.contract import has_browser_extension
-
 from adapters.fetchers.direct import Done as _FetchDone
 from adapters.fetchers.direct import fetch_pdf as _direct_fetch_pdf
 from adapters.fetchers.extension import Command
 from adapters.resolvers.generic_html import resolve as _resolve_candidates
 from caps.redact import PLACEHOLDER
+from domain.accounts.contract import has_browser_extension
 from domain.attachments import create_attachment, list_attachments_for_work
 from domain.connections import (
     ConnectionDTO,

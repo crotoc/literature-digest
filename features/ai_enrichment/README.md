@@ -77,6 +77,13 @@ AI 建议的标签是真标签，走 `domain/tags.create_tag`（同名幂等）+
 `add_tag_to_work`——这样"AI 重新打标签"产生的标签和手动打的标签完全一
 样，侧栏筛选、三态聚合都直接能用，不需要任何特殊通道。
 
+**新造标签有硬上限，复用已有标签不限数量**（`_align_tags` 的
+`MAX_NEW_TAGS_PER_CALL`，`tag_work`/`review_work` 共用同一道闸）。
+提示词里会把库里最常用的前 `MAX_EXISTING_TAGS_IN_PROMPT` 个标签列出来
+让模型优先复用，但那只是请求，不是强制——真实账号撞到过 74% 的标签只
+挂过 1 篇文献，就是"只提示不强制"长期下来的真实后果，所以加了这道代码
+层面的硬闸兜底。
+
 ## `caps/template` 和 `caps/redact` 用在哪
 
 - `caps/template.render_jinja()` 渲染发给 LLM 的 prompt——和 `caps/

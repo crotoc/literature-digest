@@ -43,6 +43,21 @@ class Intent(Base):
     lookback_days: Mapped[int] = mapped_column(Integer, default=7)
     query_override: Mapped[str | None] = mapped_column(Text)
 
+    #: 这个意图要跑哪几种"搜索类型"，逗号分隔（比如 `"literature,grant"`）。
+    #: 每种类型对应一组数据源适配器 + 一个固定 `item_type`（映射表在
+    #: `features/discovery/service.py`，这里只存字符串，不知道、也不关心
+    #: "literature" 具体对应哪几个 adapter——和 `IntentSeen` 的 `source`
+    #: 同一条"刻意无知"纪律）。默认 `"literature"`：现有意图的行为不变。
+    search_kinds: Mapped[str] = mapped_column(String(64), default="literature")
+
+    #: 这个 intent 推送专属的 Telegram 话题（`features.chat_delivery` 的
+    #: `create_forum_topic` 返回的 `message_thread_id`）。`NULL` = 没建过
+    #: 专属话题，推送走 Telegram 目的地自己配的默认话题（旧行为，不是
+    #: 报错）。不像 `account_id`/`job_id` 那样跨 domain，但这里仍然不建
+    #: FK——它指向的不是本进程任何一张表的行，是 Telegram 那边的一个
+    #: 整数 id，本质和 `job_id` 是同一类"外部引用"。
+    telegram_thread_id: Mapped[int | None] = mapped_column(Integer)
+
     created_at: Mapped[datetime] = mapped_column(insert_default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(insert_default=_utcnow, onupdate=_utcnow)
 
@@ -105,4 +120,26 @@ class IntentSeen(Base):
     source: Mapped[str] = mapped_column(String(32))
     source_id: Mapped[str] = mapped_column(String(128))
 
+    #: "imported" | "dismissed" | NULL。NULL 有两种情况，都不需要区分：
+    #: ① `mark_seen` 创建时还没判过（候选还在排队），② 命中
+    #: `_already_in_library` 短路（本来就是库里的东西，不需要本流水线判）。
+    #: 这一列是 `intent-pipeline-rebuild` 分支加的——当年设计的
+    #: `domain/reports`/`ReportItem.recommend` 想记的就是这件事，但那条链路
+    #: 从没接线；这里改成记在本来就存在的轻量去重表上，不新建表。
+    outcome: Mapped[str | None] = mapped_column(String(16), nullable=True)
+
     first_seen_at: Mapped[datetime] = mapped_column(insert_default=_utcnow)
+
+
+class IntentDestination(Base):
+    """用户给一个意图选的推送去向（一行 = 发给这个目的地）。**没有行 = 跟随默认**。
+
+    `destination_id` 指 `domain/connections` 的一条连接，跨 domain 引用，刻意不建 FK。
+    """
+
+    __tablename__ = "intent_destinations"
+    __table_args__ = (UniqueConstraint("intent_id", "destination_id"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    intent_id: Mapped[int] = mapped_column(ForeignKey("intents.id"), index=True)
+    destination_id: Mapped[int] = mapped_column(index=True)

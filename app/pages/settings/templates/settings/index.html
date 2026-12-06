@@ -388,6 +388,207 @@
                  placeholder="{% if has_secret %}········{% else %}不是登录密码，见 ? 里的说明{% endif %}">
   {%- endmacro -%}
 
+  {# Telegram 目的地：**列表 + 一条默认**（和邮件、机构代理同一个逻辑）。目的地 = bot token +
+     chat id（群/频道）+ 可选话题 id。推送只用「默认」那条（启用着的里面挑 ★，没设过 ★ 就用第一条启用的）；
+     命令机器人的命令频道是另一条、在下面那张卡片里点名选。2026-12-04 补——v2 重构时这块界面被刻意裁掉，
+     目的地一直只能经浏览器扩展的接口加。 #}
+  <div class="card mb-3" id="telegram" data-tab="telegram">
+    <div class="card-header d-flex align-items-center">
+      <strong>推送目的地</strong>
+      <span class="text-secondary small ms-2">
+        {%- if dest_rows -%}现在有 {{ dest_rows | length }} 条{%- else -%}还没配{%- endif -%}
+      </span>
+      <details class="help-pop ms-auto">
+        <summary title="这张卡片是干什么的" aria-label="这张卡片是干什么的">?</summary>
+        <div class="help-pop-panel card p-3">
+          <p>
+            目的地 = <strong>一个 bot + 一个群/频道（chat id）+ 可选的话题 id</strong>。研究意图的推送、
+            浏览器扩展的「发到 Telegram」都从这里挑。
+          </p>
+          <p>
+            可以配<strong>好几条</strong>，两种：<strong>Telegram</strong>（支持话题、能当命令频道）和
+            <strong>通用（Apprise）</strong>——一条 URL 就能推到 Discord、企业微信、Slack、Bark、ntfy 等，只能推送。
+          </p>
+          <p>
+            <strong>每个研究意图</strong>可以在「研究意图 → 编辑」里勾选推到哪几个目的地，<strong>没勾 = 跟随默认</strong>：
+            每一种里带 ★ 的那条（Telegram 一条 + 通用一条），所以两种都配了的话，没单独设过的意图两边都收到。
+            规则是<strong>在启用着的里面挑 ★，没设过 ★ 就用第一条启用的</strong>；第一条自动是默认，之后加的不抢默认。
+            「命令」用途的目的地（命令话题）<strong>不参与推送</strong>。
+          </p>
+          <p>
+            <strong>不用每次都建新 bot</strong>：加新目的地时可以「复用某条已有目的地的 bot」，只填新的 chat id / 话题 id。
+            bot token 加密后存库，页面上看不到、取不回来；删一条会把它存着的 token 一起带走（另一条复用时是复制了一份，不受影响）。
+          </p>
+          <p>
+            chat id：群/频道形如 <code>-100…</code>（把 bot 拉进去、发一条消息后能查到），公开频道也可以填 <code>@频道名</code>。
+            话题 id：开了话题的群里，话题链接 <code>t.me/c/…/5</code> 最后那个数。bot 在群/频道里要有发消息的权限。
+          </p>
+          <p class="mb-0">
+            「测一下」只调 <code>getMe</code> 验证 bot token，<strong>不发任何消息</strong>；显示的是上一次的结论，不是此刻的真相。
+          </p>
+        </div>
+      </details>
+    </div>
+    <div class="list-group list-group-flush">
+      {% for row, is_command, purposes, is_apprise in dest_rows %}
+      <div class="list-group-item">
+        <div class="d-flex justify-content-between align-items-start gap-2 flex-wrap">
+          <div>
+            <span class="fw-bold">{{ row.name }}</span>
+            {% if row.is_default %}<span class="badge text-bg-primary ms-1" title="推送用这一条">★ 默认推送</span>{% endif %}
+            {% if is_command %}<span class="badge text-bg-info ms-1" title="命令机器人在这里收命令">🤖 命令频道</span>{% endif %}
+            {% if not row.enabled %}<span class="badge text-bg-secondary ms-1">已停用</span>{% endif %}
+            {% if "push" not in purposes %}<span class="badge text-bg-warning ms-1" title="只用来收命令，不参与推送">仅命令</span>{% endif %}
+            {% if is_apprise %}<span class="badge text-bg-light border ms-1">通用 · {{ row.config.get("service") or "apprise" }}</span>{% endif %}
+            <div class="small text-secondary">
+              {% if is_apprise %}
+              URL：{% if row.has_secret %}已存（加密，不显示）{% else %}<span class="text-danger">没存</span>{% endif %}
+              {% else %}
+              chat：{{ row.config.get("chat_id") }}{% if row.config.get("thread_id") %} · 话题：{{ row.config.get("thread_id") }}{% endif %}
+              · token：{% if row.has_secret %}已存{% else %}<span class="text-danger">没存</span>{% endif %}
+              {% endif %}
+            </div>
+            <div class="small text-secondary">
+              {%- if row.last_checked_at -%}
+                上次测试 {{ row.last_checked_at }}：{% if row.last_check_ok %}通了{% else %}没通{% endif %}——{{ row.last_check_message or "（没记）" }}
+              {%- else -%}
+                还没测过
+              {%- endif -%}
+            </div>
+          </div>
+          <div class="d-flex gap-1 align-items-center flex-wrap">
+            <form method="post" action="/settings/telegram/destinations/{{ row.id }}/check">
+              <button type="submit" class="btn btn-sm" title="Telegram：只验证 bot token；通用：只校验 URL 格式。都不发消息">测一下</button>
+            </form>
+            {% if not row.is_default %}
+            <form method="post" action="/settings/telegram/destinations/{{ row.id }}/default">
+              <button type="submit" class="btn btn-sm" title="推送用这一条">设为默认</button>
+            </form>
+            {% endif %}
+            <form method="post" action="/settings/telegram/destinations/{{ row.id }}/enabled">
+              <input type="hidden" name="enabled" value="{% if row.enabled %}0{% else %}1{% endif %}">
+              <button type="submit" class="btn btn-sm">{% if row.enabled %}停用{% else %}启用{% endif %}</button>
+            </form>
+            <form method="post" action="/settings/telegram/destinations/{{ row.id }}/delete">
+              <button type="submit" class="btn btn-sm btn-outline-danger">删除</button>
+            </form>
+          </div>
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+    <div class="card-body">
+      <strong>加一个通用（Apprise）目的地</strong>
+      <form method="post" action="/settings/telegram/apprise" class="mt-2 mb-4">
+        <label class="settings-field-label muted" for="ap-new-name">名字（可空）</label>
+        <input type="text" class="form-control form-control-sm mb-2" name="name" id="ap-new-name"
+               placeholder="例如 我的 Discord">
+        <label class="settings-field-label muted" for="ap-new-url">Apprise URL（含 token，加密保存）</label>
+        <input type="password" class="form-control form-control-sm mb-2" name="url" id="ap-new-url"
+               autocomplete="new-password" placeholder="discord://webhook_id/webhook_token 或 wecombot://key" required>
+        <div class="small text-secondary mb-2">
+          常用写法：<code>discord://id/token</code>、<code>wecombot://key</code>、<code>slack://…</code>、
+          <code>bark://…</code>、<code>ntfy://主题</code>（<a href="https://github.com/caronc/apprise/wiki" target="_blank" rel="noopener">全部支持的平台</a>）。
+          可以往任意地址发请求的 <code>json://</code> <code>http://</code> 等不收。
+        </div>
+        <button type="submit" class="btn btn-sm btn-primary">添加</button>
+      </form>
+      <strong>加一个 Telegram 目的地</strong>
+      <form method="post" action="/settings/telegram/destinations" class="mt-2">
+        <label class="settings-field-label muted" for="tg-new-chat">chat id（群/频道）</label>
+        <input type="text" class="form-control form-control-sm mb-2" name="chat_id" id="tg-new-chat"
+               placeholder="-1001234567890 或 @频道名" required>
+        <label class="settings-field-label muted" for="tg-new-thread">话题 id（开了话题的群才填，可空）</label>
+        <input type="text" class="form-control form-control-sm mb-2" name="thread_id" id="tg-new-thread"
+               inputmode="numeric" placeholder="例如 5">
+        <label class="settings-field-label muted" for="tg-new-name">名字（可空，默认用 chat id）</label>
+        <input type="text" class="form-control form-control-sm mb-2" name="name" id="tg-new-name">
+        <label class="settings-field-label muted" for="tg-new-reuse">复用哪条已有目的地的 bot</label>
+        <select class="form-select form-select-sm mb-2" name="reuse_destination_id" id="tg-new-reuse">
+          <option value="">（不复用，下面填 token）</option>
+          {% for row, _is_command in tg_rows %}
+          <option value="{{ row.id }}">{{ row.name }}（{{ row.config.get("chat_id") }}）的 bot</option>
+          {% endfor %}
+        </select>
+        <label class="settings-field-label muted" for="tg-new-token">bot token（复用时留空）</label>
+        <input type="password" class="form-control form-control-sm mb-2" name="bot_token" id="tg-new-token"
+               autocomplete="new-password">
+        <button type="submit" class="btn btn-sm btn-primary">添加</button>
+      </form>
+    </div>
+  </div>
+
+  {# Telegram 命令机器人：在一个**私有频道**里口头下命令，AI 翻成 REST 命令执行。
+     设计与理由 refs/telegram-bot-design.md。不新建机器人：命令频道 = 一条 Telegram 目的地。 #}
+  <div class="card mb-3" id="telegram-bot" data-tab="telegram">
+    <div class="card-header d-flex align-items-center">
+      <strong>Telegram 命令机器人</strong>
+      <span class="text-secondary small ms-2">{% if tgbot.enabled %}已开启{% else %}未开启{% endif %}</span>
+      <details class="help-pop ms-auto">
+        <summary title="这张卡片是干什么的" aria-label="这张卡片是干什么的">?</summary>
+        <div class="help-pop-panel card p-3">
+          <p>
+            在一个 Telegram <strong>命令频道</strong>里发一句话——一个文献标题（直接加进文献库）、
+            「给这几篇取全文」、「用 AI 给这篇打标签」、「聊聊 xxx 那篇」——AI 会把它翻成这个软件的命令执行，
+            并把结果回复到频道里。
+          </p>
+          <p>
+            <strong>聊文献</strong>：进入聊天后每句话都直接问那一篇，发「聊完了」结束；结束时 AI 会把聊天整理成摘要
+            <strong>追加</strong>进那篇文献的备注（不覆盖你原来的笔记），并建议几个标签让你点按钮打上。
+            聊天内容存成和网页「AI 聊文献」同一份会话，电脑上也能看到。命令话题在开了话题的群里时，<strong>每场聊天自动开一个新话题</strong>、聊完自动关掉；空闲超过设定分钟数自动结束。
+          </p>
+          <p>
+            <strong>取全文遇到 SSO / 人机验证只会通知你并停下</strong>，不会替你处理。
+            <strong>不可撤销的操作</strong>（彻底删除、合并等）会先发确认按钮，你点了才执行。
+          </p>
+          <p>
+            <strong>不新建机器人</strong>：命令频道就是上面「Telegram 目的地」里的一条；要用别的群/频道/话题，先到上面那张卡片加一条目的地，再回这里选。
+            改完设置机器人最迟 30 秒内生效。机器人是独立进程（<code>literature-digest-bot</code> 服务），没启用这个服务时开关不起作用。
+          </p>
+          <p class="mb-0">
+            <strong>安全前提：</strong>频道消息不带发送者身份，所以机器人只认<strong>频道本身</strong>。
+            这个频道必须是<strong>私有的、只有你自己是管理员</strong>，bot 要是它的管理员（否则收不到消息），别往里加任何别人。
+          </p>
+        </div>
+      </details>
+    </div>
+    <div class="card-body">
+      <form method="post" action="/settings/telegram-bot">
+        <div class="form-check mb-2">
+          <input class="form-check-input" type="checkbox" name="enabled" id="tgbot-enabled"
+                 {% if tgbot.enabled %}checked{% endif %}>
+          <label class="form-check-label" for="tgbot-enabled">开启命令机器人</label>
+        </div>
+        <label class="settings-field-label muted" for="tgbot-destination">命令频道</label>
+        <select class="form-select form-select-sm mb-2" name="destination_id" id="tgbot-destination">
+          <option value="">（还没选）</option>
+          {% for did, dname, dchat in tgbot_destinations %}
+          <option value="{{ did }}" {% if tgbot.destination_id == did %}selected{% endif %}>{{ dname }}（{{ dchat }}）</option>
+          {% endfor %}
+        </select>
+        <label class="settings-field-label muted" for="tgbot-idle">聊天空闲多少分钟后自动结束（{{ tgbot_idle_range[0] }}–{{ tgbot_idle_range[1] }}）</label>
+        <input type="number" class="form-control form-control-sm mb-2" name="idle_minutes" id="tgbot-idle"
+               min="{{ tgbot_idle_range[0] }}" max="{{ tgbot_idle_range[1] }}" value="{{ tgbot.idle_minutes }}">
+        <button type="submit" class="btn btn-sm btn-primary">保存</button>
+      </form>
+      <hr>
+      <strong>一键：在推送群里自动新建命令话题</strong>
+      <span class="muted" style="font-size:.85rem">（推荐。复用已有 bot 和它所在的群；群要开了话题功能、bot 要有「管理话题」权限）</span>
+      <form method="post" action="/settings/telegram-bot/auto-topic" class="mt-2 mb-3">
+        <label class="settings-field-label muted" for="tgbot-auto-reuse">用哪个目的地所在的群</label>
+        <select class="form-select form-select-sm mb-2" name="reuse_destination_id" id="tgbot-auto-reuse" required>
+          {% for did, dname, dchat in tgbot_destinations %}
+          <option value="{{ did }}">{{ dname }}（{{ dchat }}）</option>
+          {% endfor %}
+        </select>
+        <label class="settings-field-label muted" for="tgbot-auto-name">话题名字</label>
+        <input type="text" class="form-control form-control-sm mb-2" name="name" id="tgbot-auto-name"
+               value="📚 文献命令">
+        <button type="submit" class="btn btn-sm btn-primary" {% if not tgbot_destinations %}disabled{% endif %}>自动新建命令话题并选用</button>
+      </form>
+    </div>
+  </div>
+
   {# 邮件发送：**列表 + 一条生效**（§39.G）。分享面板要把那条公开链接用邮件发
      出去，而服务端发信就必须有一套 SMTP 凭据——这张卡片就是那套凭据的入口。
      id="mail"：分享面板里那条「去配置」指的就是 /settings#mail。
@@ -831,10 +1032,13 @@
   {#- 数据源凭据。**§39 的第 4 张**，和第 3 张（AI 模型连接）同构：列表 +
       单个 `★` 默认标记。但有两处**不能照抄**，都写在下面：
 
-      ① 两个 source 的形状不对称：crossref 有 `mailto`（明文、看得见），
-         pubmed 有 `api_key`（加密、永远看不见）。所以编辑面板里那个字段是
-         按 source 渲染的，而"框空着"在两边的意思正好相反（见 `/update`
-         那条路由的 docstring）。
+      ① 每个来源长什么样由 `features.connection_setup.SourceSpec` 登记
+         （2026-11-30 从硬编码的 crossref/pubmed 二选一改成表驱动，加
+         NIH RePORTER 就是加一条登记，不用再改这张模板的分支逻辑）：
+         crossref 有明文配置项 `mailto`（看得见），pubmed 有加密凭据
+         `api_key`（永远看不见），nih_reporter 两者都没有。"框空着"的
+         意思因此按字段类型走，不是按 source 硬编码（见 `/update` 那条
+         路由的 docstring）。
 
       ② ★ 的作用范围和 AI 那张不一样：`is_default` 是按 (账号, kind) 存的，
          所以**整张卡片只有一个 ★**；而 `features/{metadata_lookup,discovery}`
@@ -851,9 +1055,12 @@
         <summary title="这张卡片是干什么的" aria-label="这张卡片是干什么的">?</summary>
         <div class="help-pop-panel card p-3">
           <p>
-            Crossref / PubMed 的访问凭据。<strong>两条路会用到它</strong>：「自动更新元数据」
-            （按 DOI / PMID 去补作者、年份、期刊名），以及研究意图每次去发现新文献。
-            不配也能用，只是走匿名额度——容易被限流。
+            Crossref / PubMed / NIH RePORTER 的访问凭据。<strong>两条路会用到它</strong>：「自动更新元数据」
+            （按 DOI / PMID 去补作者、年份、期刊名），以及研究意图每次去发现新文献/资助项目。
+            不配也能用，只是走匿名额度——容易被限流（NIH RePORTER 本身不需要任何凭据）。
+          </p>
+          <p class="small text-secondary">
+            {%- for spec in source_specs %}{{ spec.label }}：<code>{{ spec.base_url }}</code>{% if not loop.last %}<br>{% endif %}{% endfor -%}
           </p>
           <p>
             <strong>Crossref</strong> 没有 key，只有一个 <strong>mailto</strong>：填上自己的邮箱就进
@@ -866,14 +1073,18 @@
             <strong>留空就是别动它</strong>，不是清空——否则改一下名字就把 key 弄丢了。
           </p>
           <p>
+            <strong>NIH RePORTER</strong> 不需要填任何东西——登记一条主要是为了能在这里
+            统一看到、启停，和另外两个来源共用同一套管理界面。
+          </p>
+          <p>
             <strong>绿点 / 红点</strong>说的是这条能不能用，<strong>★</strong> 说的是不指定时用哪条
             ——两件事。
           </p>
           <p class="mb-0">
-            ★ <strong>整张卡片只有一个</strong>，但 Crossref 和 PubMed 是<strong>各自挑</strong>的：
+            ★ <strong>整张卡片只有一个</strong>，但每个来源是<strong>各自挑</strong>的：
             先看这个 source 下有没有 ★，没有就用这个 source 下第一条启用着的。
-            所以给 Crossref 设了默认<strong>不影响</strong> PubMed——那边还是"第一条启用的"说话。
-            「测一下」会真的去打一次那个 API。
+            所以给 Crossref 设了默认<strong>不影响</strong> PubMed/NIH RePORTER——那边还是
+            "第一条启用的"说话。「测一下」会真的去打一次那个 API。
           </p>
         </div>
       </details>
@@ -881,6 +1092,7 @@
     <div class="list-group list-group-flush">
       {% for connection in connections %}
       {% set source = connection.config.source %}
+      {% set spec = source_spec_by_key[source] %}
       <div class="list-group-item">
         <div class="d-flex justify-content-between align-items-start gap-2 settings-row-head">
           <div class="settings-row-main">
@@ -888,8 +1100,9 @@
               <span class="fw-bold">{{ connection.name }}</span>
             </div>
             <div class="settings-panels">
-              <div class="settings-panel" data-panel="spec" hidden>来源：{{ source }}
-{% if source == "crossref" %}mailto：{{ connection.config.mailto or "（没填——走匿名额度，容易被限流）" }}{% else %}API key：{% if connection.has_secret %}配好了（加密存库，页面上看不到）{% else %}还没填——走匿名额度，容易被限流{% endif %}{% endif %}</div>
+              <div class="settings-panel" data-panel="spec" hidden>来源：{{ spec.label }}
+API 地址：{{ spec.base_url }}
+{% if spec.plain_field %}{{ spec.plain_label }}：{{ connection.config.get(spec.plain_field) or "（没填——走匿名额度，容易被限流）" }}{% elif spec.secret_field %}{{ spec.secret_label }}：{% if connection.has_secret %}配好了（加密存库，页面上看不到）{% else %}还没填——走匿名额度，容易被限流{% endif %}{% else %}不需要任何凭据{% endif %}</div>
               <div class="settings-panel" data-panel="check" hidden>{% if connection.last_checked_at %}上次测试：{{ connection.last_checked_at }}
 结果：{% if connection.last_check_ok %}通了{% else %}没通——{{ connection.last_check_message }}{% endif %}{% else %}还没测过。点右边「测一下」会真的去打一次那个 API。{% endif %}</div>
             </div>
@@ -901,7 +1114,7 @@
                   `.settings-mark-icon` 的 min-width，不靠圆点元素本身）。 -#}
               <button type="button" class="settings-mark-icon" data-panel="spec"
                       onclick="__toggleSettingsPanel(this)"
-                      title="来源 / {% if source == 'crossref' %}mailto{% else %}API key 配了没有{% endif %}——点开看"
+                      title="来源 / {% if spec.plain_field %}{{ spec.plain_label }}{% elif spec.secret_field %}{{ spec.secret_label }} 配了没有{% else %}不需要凭据{% endif %}——点开看"
                       aria-label="连接参数">⚙</button>
               <button type="button" class="settings-mark-icon" data-panel="check"
                       onclick="__toggleSettingsPanel(this)"
@@ -921,7 +1134,7 @@
                href="/settings?edit=src-edit-{{ connection.id }}#sources"
                data-edit-panel="src-edit-{{ connection.id }}"
                onclick="return __toggleSettingsEdit(this)"
-               title="改名字{% if source == 'crossref' %} / 改 mailto{% else %} / 换 API key{% endif %}">编辑</a>
+               title="改名字{% if spec.plain_field %} / 改{{ spec.plain_label }}{% elif spec.secret_field %} / 换{{ spec.secret_label }}{% endif %}">编辑</a>
             {#- 已经是默认的那一行没有这个按钮，但**位置要留着**（§39.C3）：
                 不留的话这一行的按钮组变窄，前面那组标记跟着右移。 -#}
             {% if connection.is_default %}
@@ -929,13 +1142,13 @@
             {% else %}
             <form method="post" action="/settings/connections/{{ connection.id }}/set-default">
               <button type="submit" class="btn btn-sm btn-outline-secondary"
-                      title="把这一条设成默认（只对 {{ source }} 这个来源起作用）"
+                      title="把这一条设成默认（只对 {{ spec.label }} 这个来源起作用）"
                       aria-label="把「{{ connection.name }}」设为默认">设为默认</button>
             </form>
             {% endif %}
             <form method="post" action="/settings/connections/{{ connection.id }}/check">
               <button type="submit" class="btn btn-sm btn-outline-secondary"
-                      title="真的去打一次 {{ source }} 的 API（要几秒）。结果记在 ✓ 那个图标里">测一下</button>
+                      title="真的去打一次 {{ spec.label }} 的 API（要几秒）。结果记在 ✓ 那个图标里">测一下</button>
             </form>
             <form method="post" action="/settings/connections/{{ connection.id }}/toggle">
               <input type="hidden" name="enabled" value="{{ '0' if connection.enabled else '1' }}">
@@ -958,25 +1171,29 @@
           <input type="text" class="form-control form-control-sm" name="name"
                  id="src-name-{{ connection.id }}" value="{{ connection.name }}"
                  aria-label="连接名" required>
-          {#- 按 source 只渲染那一个字段。两边"框空着"的意思正好相反，所以
-              placeholder 必须各说各的——这是用户唯一能看到的依据。 -#}
-          {% if source == "crossref" %}
-          <label class="settings-field-label muted" for="src-mailto-{{ connection.id }}">mailto（进 polite pool 的邮箱）</label>
-          <input type="text" class="form-control form-control-sm" name="mailto"
-                 id="src-mailto-{{ connection.id }}" value="{{ connection.config.mailto or '' }}"
-                 placeholder="清空就是去掉它（明文存，页面上看得见）" aria-label="mailto">
-          {% else %}
-          <label class="settings-field-label muted" for="src-key-{{ connection.id }}">新 API key（留空 = 别动）</label>
-          <input type="password" class="form-control form-control-sm" name="api_key"
-                 id="src-key-{{ connection.id }}" autocomplete="new-password"
+          {#- 按这条连接真实的 `SourceSpec` 只渲染它真的有的那一个字段。
+              明文/凭据两种"框空着"的意思正好相反，所以 placeholder 必须
+              各说各的——这是用户唯一能看到的依据。像 NIH RePORTER 这种
+              两者都没有的来源，这里什么输入框都不画（没有可改的字段）。 -#}
+          {% if spec.plain_field %}
+          <label class="settings-field-label muted" for="src-plain-{{ connection.id }}">{{ spec.plain_label }}</label>
+          <input type="text" class="form-control form-control-sm" name="plain_value"
+                 id="src-plain-{{ connection.id }}" value="{{ connection.config.get(spec.plain_field) or '' }}"
+                 placeholder="清空就是去掉它（明文存，页面上看得见）" aria-label="{{ spec.plain_label }}">
+          {% elif spec.secret_field %}
+          <label class="settings-field-label muted" for="src-secret-{{ connection.id }}">新{{ spec.secret_label }}（留空 = 别动）</label>
+          <input type="password" class="form-control form-control-sm" name="secret_value"
+                 id="src-secret-{{ connection.id }}" autocomplete="new-password"
                  placeholder="加密存库，页面上永远看不到——留空就是别动它"
-                 aria-label="新 API key">
+                 aria-label="新{{ spec.secret_label }}">
+          {% else %}
+          <p class="muted mb-0">{{ spec.label }} 不需要填任何东西。</p>
           {% endif %}
           {#- source 不给改：换 source 等于换一条连接（一边只有 mailto、一边只有
               加密凭据，连 adapter 都不是同一个），当成"改一个字段"会留下一条拼
               起来不自洽的记录。要换就删了重建。 -#}
           <div class="settings-edit-actions">
-            <span class="muted settings-edit-note">来源是 {{ source }}，不能改（换来源 = 换一条凭据）。</span>
+            <span class="muted settings-edit-note">来源是 {{ spec.label }}，不能改（换来源 = 换一条凭据）。</span>
             <button type="button" class="btn btn-sm btn-ghost-secondary ms-auto"
                     onclick="__cancelSettingsEdit(this)"
                     title="收起来，这次改的不保存">取消</button>
@@ -986,7 +1203,7 @@
       </div>
       {% else %}
       <div class="list-group-item text-secondary">
-        还没有数据源凭据。不配也能用，只是走匿名额度、容易被限流——点下面那个 <strong>＋</strong> 配一个；点标题栏那个 <strong>?</strong> 看 Crossref 和 PubMed 各要填什么。
+        还没有数据源凭据。不配也能用，只是走匿名额度、容易被限流——点下面那个 <strong>＋</strong> 配一个；点标题栏那个 <strong>?</strong> 看每个来源各要填什么。
       </div>
       {% endfor %}
     </div>
@@ -994,15 +1211,15 @@
       <a class="btn btn-sm btn-primary"
          href="/settings?edit=src-new#sources"
          data-edit-panel="src-new" onclick="return __toggleSettingsEdit(this)"
-         title="配一个数据源凭据：Crossref 填 mailto，PubMed 填 API key">＋ 加一个凭据</a>
+         title="配一个数据源凭据：按选的来源填对应字段，有的来源（比如 NIH RePORTER）什么都不用填">＋ 加一个凭据</a>
       {% set open_new = edit_panel == "src-new" %}
       <form method="post" action="/settings/connections/create"
             class="settings-edit" id="src-new"
             {% if not open_new %}hidden{% endif %}>
         <label class="settings-field-label muted" for="src-source-new">来源</label>
         <select name="source" id="src-source-new" class="form-select form-select-sm" aria-label="来源">
-          {% for source in sources %}
-            <option value="{{ source }}">{{ source }}</option>
+          {% for spec in source_specs %}
+            <option value="{{ spec.key }}">{{ spec.label }}</option>
           {% endfor %}
         </select>
         <label class="settings-field-label muted" for="src-name-new">连接名</label>
@@ -1010,15 +1227,16 @@
                placeholder="随便起个名，比如「Crossref（我的邮箱）」" aria-label="连接名" required>
         {#- 新建这一块**两个字段都摆出来**：source 是在同一个表单里选的，服务端
             渲染的时候还不知道选哪个，没法条件渲染。填错那一边会被
-            `features/connection_setup` 拒掉并给一句人话（crossref 不接受
-            api_key、pubmed 不接受 mailto），所以标签里写清楚哪个对哪个。 -#}
-        <label class="settings-field-label muted" for="src-mailto-new">mailto（<strong>只有 Crossref</strong> 要填）</label>
-        <input type="text" class="form-control form-control-sm" name="mailto" id="src-mailto-new"
-               placeholder="你的邮箱——填了就进 polite pool" aria-label="mailto">
-        <label class="settings-field-label muted" for="src-key-new">API key（<strong>只有 PubMed</strong> 要填）</label>
-        <input type="password" class="form-control form-control-sm" name="api_key" id="src-key-new"
-               autocomplete="new-password" placeholder="NCBI 账号里生成，加密存库"
-               aria-label="API key">
+            `features/connection_setup` 拒掉并给一句人话，所以标签里按
+            `SourceSpec` 动态写清楚哪个字段对应哪些来源——加新来源不用
+            改这段模板。 -#}
+        <label class="settings-field-label muted" for="src-plain-new">明文配置项（<strong>{{ source_specs | selectattr("plain_field") | map(attribute="label") | join("、") }}</strong> 要填）</label>
+        <input type="text" class="form-control form-control-sm" name="plain_value" id="src-plain-new"
+               placeholder="按选的来源填，比如 Crossref 的邮箱——填了就进 polite pool" aria-label="明文配置项">
+        <label class="settings-field-label muted" for="src-secret-new">凭据（<strong>{{ source_specs | selectattr("secret_field") | map(attribute="label") | join("、") }}</strong> 要填）</label>
+        <input type="password" class="form-control form-control-sm" name="secret_value" id="src-secret-new"
+               autocomplete="new-password" placeholder="按选的来源填，比如 PubMed 的 API key——加密存库"
+               aria-label="凭据">
         <div class="settings-edit-actions">
           <span class="muted settings-edit-note">两个字段按上面选的来源各填一个就行，填错那边会被拒。</span>
           <button type="button" class="btn btn-sm btn-ghost-secondary ms-auto"
@@ -1271,7 +1489,7 @@ base_url：{{ profile.config.base_url or "（用官方默认端点）" }}</div>
             <div class="settings-panels">
               <div class="settings-panel" data-panel="ask" hidden>{{ intent.question_text }}
 
-候选上限 {{ intent.candidate_limit }} 篇 · 回溯 {{ intent.lookback_days }} 天</div>
+候选上限 {{ intent.candidate_limit }} 篇 · 回溯 {{ intent.lookback_days }} 天 · 搜索类型：{{ intent_search_kind_options | selectattr('0', 'in', intent.search_kinds) | map(attribute=1) | join('、') }}</div>
               <div class="settings-panel" data-panel="query" hidden>{% if intent.query_override %}手写（在用）：{{ intent.query_override }}{% if latest_version %}
 {% endif %}{% endif %}{% if compiled_ok %}AI 编译（{{ latest_version.source }}）{% if intent.query_override %}——被上面那条盖掉了{% endif %}：{{ latest_version.query_json.get("query", "") }}{% elif compile_failed %}上次编译失败：{{ latest_version.error }}{% elif not intent.query_override %}还没编译出检索式。点右边「编译检索式」。{% endif %}</div>
               <div class="settings-panel" data-panel="cron" hidden>{% if schedule %}cron：{{ schedule.cron }}（{{ "启用中" if schedule.enabled else "配了，但停着——不会自己跑" }}）
@@ -1281,7 +1499,8 @@ base_url：{{ profile.config.base_url or "（用官方默认端点）" }}</div>
                   "最近那次发现跑出了什么"（新增几篇／为什么失败）。定时醒了但
                   发现失败是常见情形，两者合成一句话就说不清是哪一头出了问题。 -#}
               <div class="settings-panel" data-panel="run" hidden>{% if latest_run %}{{ latest_run.started_at }}{% if latest_run.status == "succeeded" %}
-成功：新增候选 {{ latest_run.new_candidate_count }} 篇（共看 {{ latest_run.candidate_count }} 篇）{% else %}
+成功：新增候选 {{ latest_run.new_candidate_count }} 篇（共看 {{ latest_run.candidate_count }} 篇）{% if latest_run.error %}
+但有一种搜索类型这次没跑成：{{ latest_run.error }}{% endif %}{% else %}
 失败：{{ latest_run.error }}{% endif %}{% else %}还没运行过。点右边「立即运行」，或者配个定时。{% endif %}</div>
             </div>
           </div>
@@ -1309,11 +1528,16 @@ base_url：{{ profile.config.base_url or "（用官方默认端点）" }}</div>
                   （2026-11-02 从首页搬过来的那一样信息，照这一行既有的三个图标
                   的形状做，不另起一种样式。） -#}
               {% set run_failed = latest_run and latest_run.status != "succeeded" %}
+              {#- 一个意图挂了多种搜索类型时，部分类型失败不会让整次运行
+                  判成 failed（见 features/discovery 的"按搜索类型独立成败"）
+                  ——但这里仍然要亮出 `!`，不能因为整体 status 是 succeeded
+                  就把"有一种没跑成"这件事藏起来。 -#}
+              {% set run_partial_error = latest_run and latest_run.status == "succeeded" and latest_run.error %}
               <button type="button" class="settings-mark-icon" data-panel="run"
                       onclick="__toggleSettingsPanel(this)"
-                      title="{% if not latest_run %}还没运行过{% elif run_failed %}最近一次发现失败了——点开看原因{% else %}最近一次发现：新增 {{ latest_run.new_candidate_count }} 篇——点开看{% endif %}"
-                      aria-label="{% if not latest_run %}还没运行过{% elif run_failed %}最近一次发现失败{% else %}最近一次发现成功{% endif %}"
-              >📡<span class="settings-mark-dot" {% if not latest_run %}style="visibility:hidden"{% endif %}></span><sup class="settings-mark-warn" aria-hidden="true" {% if not run_failed %}style="visibility:hidden"{% endif %}>!</sup></button>
+                      title="{% if not latest_run %}还没运行过{% elif run_failed %}最近一次发现失败了——点开看原因{% elif run_partial_error %}最近一次发现：新增 {{ latest_run.new_candidate_count }} 篇，但有一种类型没跑成——点开看{% else %}最近一次发现：新增 {{ latest_run.new_candidate_count }} 篇——点开看{% endif %}"
+                      aria-label="{% if not latest_run %}还没运行过{% elif run_failed %}最近一次发现失败{% elif run_partial_error %}最近一次发现部分成功{% else %}最近一次发现成功{% endif %}"
+              >📡<span class="settings-mark-dot" {% if not latest_run %}style="visibility:hidden"{% endif %}></span><sup class="settings-mark-warn" aria-hidden="true" {% if not (run_failed or run_partial_error) %}style="visibility:hidden"{% endif %}>!</sup></button>
               <span class="settings-state-dot {{ 'is-on' if intent.enabled else 'is-off' }}"
                     title="{{ '启用中：定时发现会用这个意图' if intent.enabled else '已停用：不会去发现新文献' }}"
                     aria-label="{{ '启用中' if intent.enabled else '已停用' }}"></span>
@@ -1391,6 +1615,31 @@ base_url：{{ profile.config.base_url or "（用官方默认端点）" }}</div>
           <input type="text" class="form-control form-control-sm" name="query_override"
                  id="intent-override-{{ intent.id }}" value="{{ intent.query_override or '' }}"
                  placeholder="留空 = 用 AI 编译的那条" aria-label="手写检索式">
+          <span class="settings-field-label muted">搜索类型（至少选一个）</span>
+          <div class="d-flex gap-3 flex-wrap">
+            {% for kind, label in intent_search_kind_options %}
+              <div class="form-check">
+                <input type="checkbox" class="form-check-input" name="search_kinds" value="{{ kind }}"
+                       id="intent-kind-{{ intent.id }}-{{ kind }}"
+                       {% if kind in intent.search_kinds %}checked{% endif %}>
+                <label class="form-check-label" for="intent-kind-{{ intent.id }}-{{ kind }}">{{ label }}</label>
+              </div>
+            {% endfor %}
+          </div>
+          <span class="settings-field-label muted">推送到哪里（都不勾 = 跟随默认目的地）</span>
+          <input type="hidden" name="route_form" value="1">
+          <div class="d-flex gap-3 flex-wrap">
+            {% for dest_id, dest_name in push_targets %}
+              <div class="form-check">
+                <input type="checkbox" class="form-check-input" name="destination_ids" value="{{ dest_id }}"
+                       id="intent-dest-{{ intent.id }}-{{ dest_id }}"
+                       {% if dest_id in intent_routes.get(intent.id, ()) %}checked{% endif %}>
+                <label class="form-check-label" for="intent-dest-{{ intent.id }}-{{ dest_id }}">{{ dest_name }}</label>
+              </div>
+            {% else %}
+              <span class="muted small">还没有可用的推送目的地——到「Telegram」分区加一个</span>
+            {% endfor %}
+          </div>
           <div class="settings-edit-actions">
             <button type="button" class="btn btn-sm btn-ghost-secondary ms-auto"
                     onclick="__cancelSettingsEdit(this)"
@@ -1465,6 +1714,16 @@ base_url：{{ profile.config.base_url or "（用官方默认端点）" }}</div>
             <input type="number" class="form-control form-control-sm" name="lookback_days"
                    id="intent-lookback-new" value="7" min="1" style="width: 7rem" aria-label="回溯天数">
           </div>
+        </div>
+        <span class="settings-field-label muted">搜索类型（至少选一个）</span>
+        <div class="d-flex gap-3 flex-wrap">
+          {% for kind, label in intent_search_kind_options %}
+            <div class="form-check">
+              <input type="checkbox" class="form-check-input" name="search_kinds" value="{{ kind }}"
+                     id="intent-kind-new-{{ kind }}" {% if kind == "literature" %}checked{% endif %}>
+              <label class="form-check-label" for="intent-kind-new-{{ kind }}">{{ label }}</label>
+            </div>
+          {% endfor %}
         </div>
         <div class="settings-edit-actions">
           <button type="button" class="btn btn-sm btn-ghost-secondary ms-auto"
@@ -1966,6 +2225,69 @@ base_url：{{ profile.config.base_url or "（用官方默认端点）" }}</div>
         {% endfor %}
       </select>
       {% endif %}
+      {#- 三个 AI 标签提案按钮。2026-12-03 从卡片底部（`_tag_pool.html` 整张
+          标签池渲染完之后）挪到标题栏——标签池几百条时原来的位置每次都要
+          翻到最后才点得到。
+
+          各自一个 `<details class="dropdown-toolbar">`（和下面"批量"同一套
+          现成样式），点开才看到"开始"按钮和结果槏位。**各自独立的槏位 id**
+          （`tag-groups-proposals`/`tag-duplicates-proposals`/
+          `tag-simplify-proposals`）——原来"建议分组"和"找重复"共用一个
+          `tag-proposals`，点一个会把另一个的结果冲掉，没法两个同时跑、
+          来回切换着看。收起下拉不等于清空结果：`<details>` 收起只是 CSS
+          隐藏，槏位里的内容原样留在 DOM 里，下次点开照样看到；只有点提案
+          自己的「×」（`__dismissProposals`）才会真的清掉。三个下拉之间的
+          互斥靠下面 `TAG_PROPOSAL_DROPDOWN_SELECTOR` 那段 `toggle` 监听，
+          开一个收起其它已开的。 -#}
+      {% if libraries and tags %}
+      <details class="dropdown-toolbar ai-propose-dropdown">
+        <summary class="btn btn-sm"
+                 title="找出合并掉也不会丢信息的标签：同义词、中英对照、缩写和全称">AI 建议分组</summary>
+        <div class="dropdown-panel card p-2">
+          <form method="post" action="/settings/tags/propose-groups"
+                onsubmit="return __proposeTags(this, '按意思相近分组', 'tag-groups-proposals');">
+            <input type="hidden" name="library_id" value="{{ tag_library_id }}">
+            <button type="submit" class="btn btn-sm btn-outline-secondary d-block mb-1">开始</button>
+          </form>
+          {#- 整页刷新/换标签页回来还要能看到结果：`recent_propose_job_ids`
+              是这个库最近一次每种提案的 job id（见 `_recent_propose_job_ids`
+              的 docstring）——不管它现在到底是还在跑还是早就跑完，一律先
+              按"待解析"渲染，页面加载时 `__resolvePendingProposals` 会立刻
+              去问一次真实结果，跑完的话几乎立刻就换成真内容。 -#}
+          {% with slot_id = "tag-groups-proposals", tag_proposal_job_id = recent_propose_job_ids.get("groups"), tag_proposal_kind = "AI 分组提案", tag_proposal_error = none %}
+            {% include "settings/_tag_proposal_pending.html" %}
+          {% endwith %}
+        </div>
+      </details>
+      <details class="dropdown-toolbar ai-propose-dropdown">
+        <summary class="btn btn-sm"
+                 title="只找写法不同、概念相同的：大小写、单复数、全半角、错别字">AI 找重复标签</summary>
+        <div class="dropdown-panel card p-2">
+          <form method="post" action="/settings/tags/propose-duplicates"
+                onsubmit="return __proposeTags(this, '找写法不同的重复标签', 'tag-duplicates-proposals');">
+            <input type="hidden" name="library_id" value="{{ tag_library_id }}">
+            <button type="submit" class="btn btn-sm btn-outline-secondary d-block mb-1">开始</button>
+          </form>
+          {% with slot_id = "tag-duplicates-proposals", tag_proposal_job_id = recent_propose_job_ids.get("duplicates"), tag_proposal_kind = "AI 重复标签", tag_proposal_error = none %}
+            {% include "settings/_tag_proposal_pending.html" %}
+          {% endwith %}
+        </div>
+      </details>
+      <details class="dropdown-toolbar ai-propose-dropdown">
+        <summary class="btn btn-sm"
+                 title="找太具体（归纳价值低）建议合并、太笼统（没区分度）建议停用的标签">AI 精简建议</summary>
+        <div class="dropdown-panel card p-2">
+          <form method="post" action="/settings/tags/propose-simplify"
+                onsubmit="return __proposeTags(this, '找粒度太细/太泛的标签', 'tag-simplify-proposals');">
+            <input type="hidden" name="library_id" value="{{ tag_library_id }}">
+            <button type="submit" class="btn btn-sm btn-outline-secondary d-block mb-1">开始</button>
+          </form>
+          {% with slot_id = "tag-simplify-proposals", tag_proposal_job_id = recent_propose_job_ids.get("simplify"), tag_proposal_kind = "AI 精简建议", tag_proposal_error = none %}
+            {% include "settings/_tag_proposal_pending.html" %}
+          {% endwith %}
+        </div>
+      </details>
+      {% endif %}
       {#- 批量停用/删除——挂在标题栏，和 `?` 放在一起（而不是列表上方单独占
           一条），因为它和 `?` 一样是**这张卡片**级别的操作，不属于某一行
           （§39.H4 同一个道理）。靠 `ms-auto` 和 `?` 一起被推到标题栏最右边。 -#}
@@ -2016,11 +2338,18 @@ base_url：{{ profile.config.base_url or "（用官方默认端点）" }}</div>
             还会统一成小写加连字符，像 <code>single-cell</code>），以及「AI 建议分组」
             合并时组名优先选这个语言的写法。
           </p>
-          <p class="mb-0">
+          <p>
             <strong>已经在库里的标签不会被自动改名。</strong> 中英两种写法混在一起的，
             用下面那两个 AI 按钮找出来再合并——「建议分组」认同义词 / 中英对照 / 缩写全称，
             「找重复」只认写法不同（大小写、单复数、错别字）。
             两个按钮都<strong>只提案、不改库</strong>，要点每一条的「确认合并」才会真改。
+          </p>
+          <p class="mb-0">
+            <strong>「AI 精简建议」管的是标签池粒度不齐的问题</strong>——有的标签太具体
+            （比如只服务于一两篇文献），有的太笼统（比如方法论里的大路话，什么文献都能
+            贴）。它一次给两种建议：太具体的建议<strong>合并</strong>进一个更概括的标签
+            （不可逆，和上面两个按钮一样要点「确认合并」）；太笼统的建议<strong>停用</strong>
+            （可逆，随时能再启用回来）。同样只提案、不改库。
           </p>
         </div>
       </details>
@@ -2063,31 +2392,6 @@ base_url：{{ profile.config.base_url or "（用官方默认端点）" }}</div>
         </select>
         <button type="submit" class="btn btn-sm btn-outline-secondary">保存</button>
       </form>
-
-      {% if libraries and tags %}
-      {#- 两个 AI 提案：只算不改库，确认合并走的还是 `/settings/tags/merge`
-          （它收一串 tag_ids，一组可能有三四个——行上那个「合并到…」只处理
-          两个，两条路由各管一种，见 `/merge-into` 的 docstring）。 -#}
-      {#- `<form>` 留着：没有 JS 时它照常整页提交（服务端两条路都在）。
-          有 JS 时按钮被 onsubmit 拦下来走 fetch，只换下面那一块。 -#}
-      <form method="post" action="/settings/tags/propose-groups" class="d-inline"
-            onsubmit="return __proposeTags(this, '按意思相近分组');">
-        <input type="hidden" name="library_id" value="{{ tag_library_id }}">
-        <button type="submit" class="btn btn-sm btn-outline-secondary"
-                title="找出合并掉也不会丢信息的标签：同义词、中英对照、缩写和全称">AI 建议分组</button>
-      </form>
-      <form method="post" action="/settings/tags/propose-duplicates" class="d-inline"
-            onsubmit="return __proposeTags(this, '找写法不同的重复标签');">
-        <input type="hidden" name="library_id" value="{{ tag_library_id }}">
-        <button type="submit" class="btn btn-sm btn-outline-secondary"
-                title="只找写法不同、概念相同的：大小写、单复数、全半角、错别字">AI 找重复标签</button>
-      </form>
-
-      {#- 提案结果只换这一块，不整页刷新（用户 2026-10-20："点击 ai 建议分组
-          的时候不要刷新整个网页，这样很慢"）。AI 那一下要几秒到几十秒，
-          整页重渲染之后还会跳回页面顶部——而标签卡片在中间。 -#}
-      {% include "settings/_tag_proposals.html" %}
-      {% endif %}
     </div>
   </div>
 
@@ -2640,28 +2944,44 @@ base_url：{{ profile.config.base_url or "（用官方默认端点）" }}</div>
     // 合并成功之后要换的只有标签池那一块（名字/篇数/颜色都变了）；剩下的几条
     // 建议**不用重算**：提案之间是互斥的（服务端那个 claimed 集合保证一个标签
     // 最多被一组占用），所以合掉一组不会让别的组失效。
-    function __mergeOneProposal(form) {
+    // 真正发请求、换标签池、挪掉这一行的那部分——抽成**返回 promise** 的版本，
+    // 这样批量确认（见下面 `__batchConfirmProposals`）才能等一条做完再做下一条。
+    // `__mergeOneProposal` 是喂给 `onsubmit` 的同步外壳：inline 事件属性只认
+    // 严格等于 `false` 才会取消默认提交，promise 对象做不到这件事，所以两个
+    // 不能合成一个。
+    // `skipRender`：批量确认连续点几十条时用——每条本来都要让服务端重渲染
+    // 一次整个标签池（几百个标签，实测单条 ~0.45-0.5s），批量二三十条时
+    // 这笔钱重复付了二三十遍，而中间那些渲染结果刚显示出来就被下一条盖掉，
+    // 没人看得到，是 2026-12-04 用户反馈"确认的过程有点延迟"的真正原因。
+    // 批量循环（`__batchConfirmProposals`）对中间那些条目传 `true`：后端
+    // 照常把那条操作提交掉，只是跳过渲染直接回空响应；最后一条照常不传，
+    // 换回最新的标签池。单条手动点"确认"不受影响，还是立刻看到结果。
+    function __submitProposalForm(form, skipRender) {
       var pool = document.getElementById('tag-pool');
-      if (!pool || !window.fetch) { return true; }   // 没 JS/没这块 → 整页提交
+      if (!pool || !window.fetch) { return Promise.resolve(); }
       var button = form.querySelector('button[type="submit"]');
       if (button) { button.disabled = true; }
 
       var body = new FormData(form);
       body.set('fragment', 'true');
-      fetch(form.action, { method: 'POST', body: body, credentials: 'same-origin' })
+      if (skipRender) { body.set('skip_render', 'true'); }
+      return fetch(form.action, { method: 'POST', body: body, credentials: 'same-origin' })
         .then(function (r) {
           return r.text().then(function (text) {
-            if (!r.ok) { throw new Error(text || '合并没成功'); }
+            if (!r.ok) { throw new Error(text || '操作没成功'); }
             return text;
           });
         })
         .then(function (html) {
-          pool.outerHTML = html;             // 标签池换成合并后的样子
+          if (!skipRender) {
+            var freshPool = document.getElementById('tag-pool');
+            if (freshPool) { freshPool.outerHTML = html; }   // 标签池换成操作后的样子
+          }
           __dismissOneProposal(form.querySelector('.ai-proposal-cancel') || form);
         })
         .catch(function (err) {
-          // 失败就把这一行留着（用户可以改个名字再试），错误写在行内——
-          // 页面顶部那条全局横幅在这儿滚不到。
+          // 失败就把这一行留着（用户可以改个名字再试，或者批量确认接着做
+          // 下一条），错误写在行内——页面顶部那条全局横幅在这儿滚不到。
           var note = form.querySelector('.ai-proposal-error');
           if (!note) {
             note = document.createElement('span');
@@ -2670,13 +2990,68 @@ base_url：{{ profile.config.base_url or "（用官方默认端点）" }}</div>
           }
           note.textContent = String(err && err.message ? err.message : err);
           if (button) { button.disabled = false; }
+          // 不往外 re-throw：批量确认靠这个 promise 总是 resolve 来判断
+          // "这一条处理完了，继续下一条"，一条失败不该卡住整批。
         });
+    }
+
+    function __mergeOneProposal(form) {
+      var pool = document.getElementById('tag-pool');
+      if (!pool || !window.fetch) { return true; }   // 没 JS/没这块 → 整页提交
+      __submitProposalForm(form);
       return false;
     }
 
     function __dismissProposals(btn) {
       var card = btn.closest('.ai-proposal-list');
       if (card) { card.remove(); }
+    }
+
+    // ── 批量确认：勾选任意几条，一次性按顺序替用户点那几条各自的「确认」 ──
+    //
+    // 2026-12-04：提案一次几十条，一条条点"确认"太慢。`.proposal-select`
+    // 复选框和批量按钮都是**纯前端**——没有新的后端接口，就是循环复用每条
+    // 自己那个 `<form>`/`action`，和手动一条条点效果完全一样，只是省了手。
+    //
+    // **按顺序一条等一条做**，不并发：`__submitProposalForm` 每次调用都在
+    // 当时那一刻重新 `getElementById('tag-pool')`，只要上一条的 DOM 替换
+    // 已经做完，下一条拿到的就是最新的那个节点；并发发的话谁先谁后替换
+    // `#tag-pool` 就说不准了，萝卜青菜挑一个说不清楚的賭不值得。
+    function __selectAllProposals(btn, checked) {
+      var group = btn.closest('.proposal-batch-group');
+      if (!group) { return; }
+      group.querySelectorAll('.proposal-select').forEach(function (cb) { cb.checked = checked; });
+    }
+
+    function __batchConfirmProposals(btn) {
+      var group = btn.closest('.proposal-batch-group');
+      if (!group) { return; }
+      var forms = Array.prototype.map.call(
+        group.querySelectorAll('.proposal-select:checked'),
+        function (cb) { return cb.closest('.ai-proposal-form'); }
+      ).filter(Boolean);
+      if (!forms.length) { return; }
+      btn.disabled = true;
+      var i = 0;
+      function next() {
+        if (i >= forms.length) { btn.disabled = false; return; }
+        var form = forms[i++];
+        var isLast = i >= forms.length;   // 只有最后一条才真的渲染标签池
+        __submitProposalForm(form, !isLast).then(next);
+      }
+      next();
+    }
+
+    // 批量取消：纯前端，不发请求——跟单条"取消"一样，提案不落库，勾掉的
+    // 这些只是从列表里去掉，什么都不改。
+    function __batchDismissProposals(btn) {
+      var group = btn.closest('.proposal-batch-group');
+      if (!group) { return; }
+      var forms = Array.prototype.map.call(
+        group.querySelectorAll('.proposal-select:checked'),
+        function (cb) { return cb.closest('.ai-proposal-form'); }
+      ).filter(Boolean);
+      forms.forEach(__dismissOneProposal);
     }
 
     // ── AI 标签提案：只换结果那一块 ──────────────────────────────────────
@@ -2686,8 +3061,8 @@ base_url：{{ profile.config.base_url or "（用官方默认端点）" }}</div>
     //
     // **等待状态必须有**：一个点下去几十秒没动静的按钮，用户会以为它坏了，
     // 然后再点一次 —— 那就是又一次 LLM 调用（花钱的）。所以按钮先禁掉。
-    function __proposeTags(form, label) {
-      var slot = document.getElementById('tag-proposals');
+    function __proposeTags(form, label, slotId) {
+      var slot = document.getElementById(slotId || 'tag-proposals');
       if (!slot || !window.fetch) { return true; }   // 没 JS/没这块 → 让它整页提交
       var button = form.querySelector('button[type="submit"]');
       if (button) { button.disabled = true; }
@@ -2704,6 +3079,43 @@ base_url：{{ profile.config.base_url or "（用官方默认端点）" }}</div>
         .finally(function () { if (button) { button.disabled = false; } });
       return false;   // 拦住表单自己的整页提交
     }
+
+    // ── AI 提案跑完了没：接住全局那套 `/activity` 轮询 ───────────────────
+    //
+    // `__proposeTags` 现在只排队（见 `app/pages/settings/page.py` 的
+    // `_enqueue_tag_proposal`），拿到的第一份 HTML 是"正在后台算"那个占位
+    // （`_tag_proposal_pending.html`），**不是**最终结果——提示词是整个
+    // 标签池，几十秒到接近两分钟才有答案，不能让这一次 HTTP 请求攥着等
+    // 那么久。真正的"跑完了"由 `base.html` 里那套通用轮询
+    // （`GET /activity`，看 `tag_grouping_propose` 这个 kind 有没有任务
+    // 从活跃变不活跃）发现，发现了就调这个全局钩子——和文献库页用同一套
+    // 机制（那边挂在 `library/index.html`），这里是设置页自己的实现。
+    //
+    // 轮询只说"这个 kind 刚有动静"，不说是哪一条 job，所以这里反过来扫
+    // 页面上所有带 `data-pending-job-id` 的占位，各自去问一遍结果——问到
+    // 还没跑完的就原样换回占位（幂等，等下一轮轮询再问），不会出错。
+    //
+    // **页面刚加载时也要跑一次**（不只是等轮询信号）：`recent_propose_job_ids`
+    // （`app/pages/settings/page.py`）会把这个库最近一次每种提案的 job id
+    // 整页渲染时原样标成"待解析"——不管它其实是还在跑还是早就跑完了。
+    // 不在加载时主动问一次的话，一条其实已经跑完的 job 会一直显示"正在
+    // 后台算"，等到用户凑巧在这条 job 跑完**之后**又触发一次 `/activity`
+    // 轮询才会被动发现，期间看起来就是"提交了却看不到结果"——而这正是
+    // 这个函数要堵上的那个洞。
+    function __resolvePendingProposals() {
+      document.querySelectorAll('[data-pending-job-id]').forEach(function (el) {
+        var jobId = el.dataset.pendingJobId;
+        fetch('/settings/tags/propose-result/' + jobId, { credentials: 'same-origin' })
+          .then(function (r) { return r.text(); })
+          .then(function (html) { el.outerHTML = html; })
+          .catch(function () {});
+      });
+    }
+    window.__onBackgroundWorkDone = function (kinds) {
+      if (kinds.indexOf('tag_grouping_propose') === -1) { return; }
+      __resolvePendingProposals();
+    };
+    __resolvePendingProposals();
 
     // ── 「用 AI 写要求」：把描述编译成要求，填进框里但**不保存** ─────────
     //
@@ -2735,6 +3147,46 @@ base_url：{{ profile.config.base_url or "（用官方默认端点）" }}</div>
     document.addEventListener('click', function (evt) {
       if (evt.target.closest && evt.target.closest('.help-pop')) { return; }
       document.querySelectorAll('.help-pop[open]').forEach(function (pop) { pop.open = false; });
+    });
+
+    // ── 标签库标题栏那几个下拉（批量 / 三个 AI 提案）互斥 ────────────────
+    //
+    // 抄 `app/pages/library/templates/library/index.html` 的
+    // `TOOLBAR_DROPDOWN_SELECTOR` 那套（同一个坑：`toggle` 不冒泡，必须
+    // 用捕获阶段），范围缩小成这页实际有的 `.dropdown-toolbar`。
+    //
+    // **收起不等于清空**：开一个新的会把其它已开的收起，但那只是 `<details>`
+    // 的 `open` 属性变了，槏位里的提案结果（进行中/已出结果）原样留在 DOM
+    // 里——下次点开那个下拉还在，不会因为被别的下拉顶掉就丢。用户 2026-12-03：
+    // "我有可能同时跑，这样的话我可以在三个窗口之间切换……直到我点击关闭，
+    // 才会把那次的结果给清掉。"
+    var TAG_PROPOSAL_DROPDOWN_SELECTOR = '.dropdown-toolbar';
+    document.addEventListener('toggle', function (evt) {
+      var node = evt.target;
+      if (!node.matches || !node.matches(TAG_PROPOSAL_DROPDOWN_SELECTOR) || !node.open) { return; }
+      document.querySelectorAll(TAG_PROPOSAL_DROPDOWN_SELECTOR).forEach(function (other) {
+        if (other !== node) { other.open = false; }
+      });
+    }, true);
+
+    document.addEventListener('click', function (evt) {
+      // ★ 用 `composedPath()`，不用 `evt.target.closest(...)`：点"取消"那一下，
+      // `__dismissOneProposal` 在同一次点击的处理过程中就把那个按钮所在的
+      // `<form>` 从 DOM 里摘掉了（`form.remove()`），等事件冒泡到这里
+      // `evt.target` 早就没有父节点链了，`.closest()` 找不到任何祖先，
+      // 于是误判成"点在下拉外面"，把用户正在操作的那个下拉也收起来——
+      // 2026-12-04 用户反馈"点单条取消会顺带关闭下拉"就是这个。
+      // `composedPath()` 记录的是**派发那一刻**的路径，不随后续 DOM 变动改变，
+      // 不管点击目标是不是在处理过程中被挪走，这里拿到的都是点击发生时
+      // 真正的祖先链。
+      var path = evt.composedPath ? evt.composedPath() : [evt.target];
+      var insideDropdown = path.some(function (node) {
+        return node.matches && node.matches(TAG_PROPOSAL_DROPDOWN_SELECTOR);
+      });
+      if (insideDropdown) { return; }
+      document.querySelectorAll(TAG_PROPOSAL_DROPDOWN_SELECTOR + '[open]').forEach(function (details) {
+        details.open = false;
+      });
     });
 
     // ── 列表行上那几个"标签页"图标（设置页公共件，§39.D1）──────────────
@@ -2791,6 +3243,33 @@ base_url：{{ profile.config.base_url or "（用官方默认端点）" }}</div>
         if (name) { name.focus(); }
       }
       return false;
+    }
+
+    // 「合并到…」那个下拉**不预先渲染好**（标签多的库几百个标签，n 行各摆一份
+    // "其余 n-1 个"的选项就是 O(n²)，是设置页刷新实测的真实卡顿来源）——点开
+    // 哪一行才现场从标签池其余每一行的 `data-tag-*` 拼那一份选项。没有 JS 的
+    // 话走 `href` 整页刷新，服务端照旧只给当前这一行渲染全量选项，行为不变。
+    function __populateTagMergeSelect(select) {
+      if (select.options.length > 0) { return; }
+      var currentId = select.dataset.tagId;
+      var rows = document.querySelectorAll('#tag-pool .list-group-item[data-tag-id]');
+      rows.forEach(function (row) {
+        var id = row.dataset.tagId;
+        if (id === currentId) { return; }
+        var opt = document.createElement('option');
+        opt.value = id;
+        opt.textContent = row.dataset.tagName + '（' + row.dataset.tagCount + ' 篇）';
+        select.appendChild(opt);
+      });
+    }
+
+    function __openTagMergePanel(link) {
+      var panel = document.getElementById(link.dataset.editPanel || '');
+      if (panel) {
+        var select = panel.querySelector('select[data-tag-merge-select]');
+        if (select) { __populateTagMergeSelect(select); }
+      }
+      return __toggleSettingsEdit(link);
     }
 
     // 取消 = 收起来 **并且把这次的改动丢掉**。不 reset 的话下次点开看到的是

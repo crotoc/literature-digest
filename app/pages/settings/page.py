@@ -60,11 +60,19 @@ _require_attachment_in_library 同一类问题，必须在页面层补
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 
+from app.bot.config import (
+    MAX_IDLE_MINUTES,
+    MIN_IDLE_MINUTES,
+    forget_destination,
+    get_bot_settings,
+    save_bot_settings,
+)
 from app.shell.deps import (
     ai_llm_resolve,
     ai_llm_transport,
@@ -72,6 +80,7 @@ from app.shell.deps import (
     db,
     metadata_lookup_resolve,
     metadata_lookup_transport,
+    telegram_transport,
 )
 from app.shell.deps import log_file as log_file_dependency
 from app.shell.registry import NavItem
@@ -145,16 +154,23 @@ from domain.ai_tag_templates import (
 )
 from domain.connections import ConnectionDTO, ConnectionNotFound, get_connection
 from domain.intents import (
+    SEARCH_KINDS,
     IntentDTO,
     IntentNotFound,
     create_intent,
     delete_intent,
     get_intent,
     list_discovery_runs,
+    list_intent_destination_ids,
     list_intent_versions,
     list_intents,
+    set_intent_destinations,
     update_intent,
 )
+from domain.intents import (
+    forget_destination as forget_intent_routes,
+)
+from domain.jobs import JobNotFound, get_job, list_jobs
 from domain.libraries import LibraryNotFound, list_libraries_for_account, resolve_scope
 from domain.naming import (
     NamingTemplateNotFound,
@@ -164,14 +180,17 @@ from domain.naming import (
     list_naming_templates,
     set_active_naming_template,
 )
+from domain.rooms import forget_destination as forget_rooms_of_destination
 from domain.schedules import delete_schedule, list_schedules, upsert_schedule
 from domain.tags import (
     TagGroupNotFound,
     TagNameTaken,
     TagNotFound,
+    count_works_by_tag,
     create_tag_group,
     delete_tag,
     delete_tag_group,
+    get_tag,
     list_group_member_ids,
     list_tag_group_ids,
     list_tag_groups,
@@ -207,6 +226,24 @@ from features.ai_enrichment import (
     tag_language,
     update_ai_profile,
 )
+from features.chat_delivery import (
+    APPRISE_CONNECTION_KIND,
+    PURPOSE_COMMAND,
+    TelegramError,
+    TelegramNotConfigured,
+    add_apprise_destination,
+    add_telegram_destination,
+    check_telegram_destination,
+    create_topic_for_destination,
+    delete_telegram_destination,
+    destination_credentials,
+    destination_purposes,
+    list_destinations,
+    list_push_targets,
+    list_telegram_destinations,
+    set_default_telegram_destination,
+    set_telegram_destination_enabled,
+)
 from features.connection_setup import (
     KIND as SOURCE_CREDENTIAL_KIND,
 )
@@ -216,8 +253,10 @@ from features.connection_setup import (
     create_source_credential,
     delete_source_credential,
     list_source_credentials,
-    rotate_api_key,
+    list_source_specs,
+    rotate_secret_value,
     set_default_source_credential,
+    source_spec,
     update_source_credential,
 )
 from features.discovery import IntentDisabled, NoReadyQuery, run_discovery
@@ -255,12 +294,14 @@ from features.mail_delivery import (
 )
 from features.query_planner import compile_intent_query
 from features.tag_grouping import (
+    JOB_KIND_PROPOSE,
     MIN_POOL_FOR_GROUPING,
     TagGroupingError,
+    TagSimplifyProposal,
     apply_tag_groups,
+    enqueue_propose,
     merge_tags,
-    propose_ai_duplicates,
-    propose_ai_groups,
+    parse_propose_result,
 )
 from features.uploading import (
     add_naming_template,
@@ -286,6 +327,17 @@ LOG_LIST_LIMIT = 50
 # feature（`features.discovery`）和调它的页面各自认定——discovery 自己的
 # `_SCHEDULE_TARGET_KIND` 是私有常量，不对外导出，这里独立声明同一个字符串。
 INTENT_SCHEDULE_TARGET_KIND = "intent"
+
+#: `domain.intents.SEARCH_KINDS` 里每个值在设置页复选框上显示成什么人话
+#: ——`SEARCH_KINDS` 本身只是给校验用的一组合法字符串，不带展示文案，
+#: 这份标签只在这一层（页面）需要，不下沉进 domain。
+INTENT_SEARCH_KIND_LABELS = {
+    "literature": "文献（Crossref + PubMed）",
+    "grant": "资助项目（NIH RePORTER）",
+}
+#: ★ 漏标文案的后果是复选框上出现一个没有名字的选项——这条断言在 import
+#: 时就把漏写的那一个拦住，不用等到有人手动点开设置页才发现。
+assert set(INTENT_SEARCH_KIND_LABELS) == SEARCH_KINDS, "INTENT_SEARCH_KIND_LABELS 和 SEARCH_KINDS 不同步"
 
 #: 左边那份菜单，**也是"这一页一共有哪几块"的唯一依据**。
 #:
@@ -336,6 +388,7 @@ SETTINGS_TAB_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         "其他",
         (
             ("mail", "邮件发送"),
+            ("telegram", "推送与 Telegram"),
             ("logs", "日志"),
         ),
     ),
@@ -576,6 +629,8 @@ def _settings_context(
     tag_proposals: tuple = (),
     tag_proposal_kind: str | None = None,
     tag_proposal_error: str | None = None,
+    tag_simplify_proposal: TagSimplifyProposal | None = None,
+    tag_simplify_error: str | None = None,
     review_proposal: dict | None = None,
     tag_template_proposal: dict | None = None,
     edit_panel: str | None = None,
@@ -593,11 +648,22 @@ def _settings_context(
         if tag_library_id is not None
         else []
     )
-    tag_counts = {tag.id: len(list_work_ids_for_tag(session, tag.id)) for tag in tags}
+    # 一条查询数全部标签，不是逐个标签查——标签多的库（几百条）逐个查会让这整页
+    # 变成几百次往返，是真实撞到的卡顿（不是预防性优化），见 count_works_by_tag。
+    tag_counts = count_works_by_tag(session, library_id=tag_library_id) if tag_library_id is not None else {}
     # 每个标签现在显示成什么颜色（自定义优先，否则按名字 hash）+ 可选的调色板。
     # 和文献库页侧栏用的是 `app/shell/tagcolors` 同一份规则——不然这边选的色
     # 那边显示不出来。
     tag_color_classes = {tag.id: tag_color_class(tag.name, tag.color) for tag in tags}
+
+    # 整页渲染时重新接上"最近一次 AI 提案"——理由见 `_recent_propose_job_ids`
+    # 的 docstring（排队之后那个 job id 只活在浏览器内存里，刷新页面就丢了，
+    # 表现成"提交了却看不到结果"）。
+    recent_propose_job_ids = (
+        _recent_propose_job_ids(session, account_id=account.id, library_id=tag_library_id)
+        if tag_library_id is not None
+        else {}
+    )
 
     # AI 标签语言是**账号级**的（和下面那个库级的标签池不一样）：它约束的是
     # "以后 AI 产出的标签用什么语言"，跨库共用一个答案。
@@ -668,14 +734,25 @@ def _settings_context(
             "proxy_status": proxy_test_status(session, account.id),
             "institution_total": institution_count(),
             **_mail_context(session, account.id),
+            **_telegram_bot_context(session, account.id),
             "connections": connections,
-            "sources": sorted(SOURCES),
+            # ★ 模板按这份表渲染下拉框 + 每条连接该显示哪个字段标签——
+            # `SourceSpec` 是"这个来源长什么样"唯一的住处，模板不自己判断
+            # "这个 source 该填哪个框"（原来是硬编码 `if source == 'crossref'`
+            # 的二选一，加 NIH RePORTER 就撑不住了）。
+            "source_specs": list_source_specs(),
+            "source_spec_by_key": {spec.key: spec for spec in list_source_specs()},
             "ai_profiles": ai_profiles,
             "ai_providers": sorted(PROVIDERS),
             "intents": intents,
             "intent_latest_versions": intent_latest_versions,
             "intent_schedules": intent_schedules,
             "intent_latest_runs": intent_latest_runs,
+            #: 复选框渲染顺序固定（不是 `sorted(SEARCH_KINDS)` 的集合随机
+            #: 顺序）——"文献"排第一，是绝大多数意图都会勾的那个。
+            "intent_search_kind_options": [
+                (kind, INTENT_SEARCH_KIND_LABELS[kind]) for kind in ("literature", "grant")
+            ],
             "error": error,
             "notice": notice,
             "log_levels": LOG_LEVELS,
@@ -720,6 +797,12 @@ def _settings_context(
             # 提案失败的话写在那一块自己身上，不写页面顶部的全局横幅——
             # 标签卡片在页面中间，滚回去看一条横幅没道理。
             "tag_proposal_error": tag_proposal_error,
+            # 「AI 精简」是单独一种提案形状（合并簇 + 停用列表混在一起），
+            # 不复用上面那三个 tag_proposal* 键——理由见
+            # `propose_tag_simplify_route` 的 docstring。
+            "tag_simplify_proposal": tag_simplify_proposal,
+            "tag_simplify_error": tag_simplify_error,
+            "recent_propose_job_ids": recent_propose_job_ids,
     }
 
 
@@ -1023,6 +1106,227 @@ def _mail_context(session, account_id: int) -> dict:
 # §46.10 J15 那个声明顺序的坑（代理那边有 `/test`、`/search`、`/status`，
 # 必须声明在 `{proxy_id}` 前面）。「测一下」在这张卡片上是按行给的，所以它的
 # 路径是 `/{profile_id}/test`，和路径参数不同位，撞不上。
+
+# ── Telegram 命令机器人（refs/telegram-bot-design.md）────────────────────────
+# 配置存在账号级设置里（`app/bot/config.py`），bot 进程（`python -m app.bot`）每 30 秒对账一次，
+# 所以这里改完不用重启。**不新建机器人**：命令频道 = 一条 `telegram_destination`，可以直接选已有的，
+# 也可以「复用已有 bot 的 token + 填一个新频道」建一条新目的地。
+
+
+def _telegram_bot_context(session, account_id: int) -> dict:
+    bot = get_bot_settings(session, account_id)
+    destinations = list_telegram_destinations(session, account_id)
+    return {
+        "dest_rows": [
+            (row, row.id == bot.destination_id, destination_purposes(row),
+             row.kind == APPRISE_CONNECTION_KIND)
+            for row in list_destinations(session, account_id)
+        ],
+        "tgbot": bot,
+        "tg_rows": [(row, row.id == bot.destination_id) for row in destinations],
+        "push_targets": [(row.id, row.name) for row in list_push_targets(session, account_id)],
+        "intent_routes": {
+            intent.id: set(list_intent_destination_ids(session, intent.id))
+            for intent in list_intents(session, account_id=account_id)
+        },
+        "tgbot_destinations": [
+            (row.id, row.name, str(row.config.get("chat_id") or "")) for row in destinations
+        ],
+        "tgbot_idle_range": (MIN_IDLE_MINUTES, MAX_IDLE_MINUTES),
+    }
+
+
+@router.post("/settings/telegram-bot")
+def save_telegram_bot_route(
+    enabled: str = Form(""),
+    destination_id: str = Form(""),
+    idle_minutes: str = Form("30"),
+    account: AccountDTO | None = Depends(current_account),
+    session=Depends(db),
+):
+    """存开关、命令频道和聊天空闲超时。开着开关却没选频道会被拒——开了也没有地方收消息。"""
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+    turn_on = enabled == "on"
+    chosen = int(destination_id) if destination_id.strip().isdigit() else None
+    if chosen is not None:
+        owned = {row.id for row in list_telegram_destinations(session, account.id)}
+        if chosen not in owned:
+            return _back_to_settings("没有这条 Telegram 目的地", anchor="telegram")
+    if turn_on and chosen is None and get_bot_settings(session, account.id).destination_id is None:
+        return _back_to_settings("要先选一个命令频道才能开启", anchor="telegram")
+    save_bot_settings(
+        session, account.id, enabled=turn_on, destination_id=chosen,
+        idle_minutes=int(idle_minutes) if idle_minutes.strip().isdigit() else 30,
+    )
+    return _back_to_settings(notice="已保存" + ("，机器人最迟 30 秒后开始收消息" if turn_on else "，机器人已关闭"),
+                             anchor="telegram")
+
+
+@router.post("/settings/telegram-bot/auto-topic")
+def auto_topic_telegram_bot_route(
+    reuse_destination_id: str = Form(""),
+    name: str = Form("📚 文献命令"),
+    account: AccountDTO | None = Depends(current_account),
+    session=Depends(db),
+    transport=Depends(telegram_transport),
+):
+    """一键：在已有 Telegram 目的地所在的群里**自动新建一个命令话题**，并选为命令频道。
+    复用那条目的地的 bot token 和群，不动那条推送目的地本身。群要开了话题功能、bot 要有
+    「管理话题」权限，不满足时 Telegram 的原话会带回页面。"""
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+    if not reuse_destination_id.strip().isdigit():
+        return _back_to_settings("先选一个已有的 Telegram 目的地（它所在的群会用来新建话题）", anchor="telegram")
+    destination_id = int(reuse_destination_id)
+    try:
+        source, token = destination_credentials(session, account_id=account.id, destination_id=destination_id)
+        thread_id = create_topic_for_destination(
+            session, account_id=account.id, destination_id=destination_id,
+            name=name.strip() or "📚 文献命令", transport=transport)
+        created = add_telegram_destination(
+            session, account_id=account.id, name=f"命令话题 {name.strip() or '文献命令'}",
+            chat_id=str(source.config.get("chat_id") or ""), thread_id=thread_id, bot_token=token,
+            purposes=[PURPOSE_COMMAND])
+    except (ConnectionNotFound, TelegramNotConfigured, TelegramError, AppError) as exc:
+        return _back_to_settings(f"没建成话题：{exc}", anchor="telegram")
+    current = get_bot_settings(session, account.id)
+    save_bot_settings(session, account.id, enabled=current.enabled, destination_id=created.id,
+                      idle_minutes=current.idle_minutes)
+    return _back_to_settings(notice="命令话题建好了，已选为命令频道；记得打开上面的开关", anchor="telegram")
+
+
+def _own_telegram_destination_or_back(session, account_id: int, destination_id: int):
+    """这条目的地是我的才放行；不是（或不存在）回同一句——不泄露存在性。"""
+    if destination_id not in {row.id for row in list_destinations(session, account_id)}:
+        return _back_to_settings("没有这条 Telegram 目的地", anchor="telegram")
+    return None
+
+
+@router.post("/settings/telegram/destinations")
+def add_telegram_destination_route(
+    chat_id: str = Form(""),
+    thread_id: str = Form(""),
+    name: str = Form(""),
+    reuse_destination_id: str = Form(""),
+    bot_token: str = Form(""),
+    account: AccountDTO | None = Depends(current_account),
+    session=Depends(db),
+):
+    """加一条 Telegram 目的地：填 bot token，或者**复用已有目的地的 bot token**（只填新的群/频道/话题）。
+    这个账号的第一条自动成为默认推送目的地；之后加的不抢默认。"""
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+    chat_id = chat_id.strip()
+    if not chat_id:
+        return _back_to_settings("chat id 不能是空的（形如 -100123… 或 @频道名）", anchor="telegram")
+    token = bot_token.strip()
+    if not token:
+        if not reuse_destination_id.strip().isdigit():
+            return _back_to_settings("选一个已有目的地来复用它的 bot，或者填 bot token", anchor="telegram")
+        try:
+            _row, token = destination_credentials(
+                session, account_id=account.id, destination_id=int(reuse_destination_id))
+        except (ConnectionNotFound, TelegramNotConfigured) as exc:
+            return _back_to_settings(str(exc), anchor="telegram")
+    try:
+        add_telegram_destination(
+            session, account_id=account.id, name=name.strip(), chat_id=chat_id,
+            thread_id=int(thread_id) if thread_id.strip().isdigit() else None, bot_token=token)
+    except AppError as exc:
+        return _back_to_settings(str(exc), anchor="telegram")
+    return _back_to_settings(notice="加好了", anchor="telegram")
+
+
+@router.post("/settings/telegram/apprise")
+def add_apprise_destination_route(
+    name: str = Form(""),
+    url: str = Form(""),
+    account: AccountDTO | None = Depends(current_account),
+    session=Depends(db),
+):
+    """加一条 Apprise 通用目的地（Discord/企业微信/Slack/Bark/ntfy…，一条 URL）。只能**推送**；
+    URL 里有 token，加密存库，页面上看不到、取不回来。"""
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+    try:
+        add_apprise_destination(session, account_id=account.id, name=name.strip(), url=url)
+    except AppError as exc:
+        return _back_to_settings(str(exc), anchor="telegram")
+    return _back_to_settings(notice="加好了，点「测一下」可以校验 URL 格式", anchor="telegram")
+
+
+@router.post("/settings/telegram/destinations/{destination_id}/enabled")
+def set_telegram_destination_enabled_route(
+    destination_id: int,
+    enabled: str = Form(""),
+    account: AccountDTO | None = Depends(current_account),
+    session=Depends(db),
+):
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+    refused = _own_telegram_destination_or_back(session, account.id, destination_id)
+    if refused is not None:
+        return refused
+    set_telegram_destination_enabled(
+        session, account_id=account.id, destination_id=destination_id, enabled=enabled == "1")
+    return _back_to_settings(notice="已启用" if enabled == "1" else "已停用", anchor="telegram")
+
+
+@router.post("/settings/telegram/destinations/{destination_id}/default")
+def set_default_telegram_destination_route(
+    destination_id: int,
+    account: AccountDTO | None = Depends(current_account),
+    session=Depends(db),
+):
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+    refused = _own_telegram_destination_or_back(session, account.id, destination_id)
+    if refused is not None:
+        return refused
+    set_default_telegram_destination(session, account_id=account.id, destination_id=destination_id)
+    return _back_to_settings(notice="已设为默认推送", anchor="telegram")
+
+
+@router.post("/settings/telegram/destinations/{destination_id}/check")
+def check_telegram_destination_route(
+    destination_id: int,
+    account: AccountDTO | None = Depends(current_account),
+    session=Depends(db),
+    transport=Depends(telegram_transport),
+):
+    """`getMe`：只验证 bot token，**不发消息**。结果落在那一行上，页面显示上一次的结论。"""
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+    refused = _own_telegram_destination_or_back(session, account.id, destination_id)
+    if refused is not None:
+        return refused
+    result = check_telegram_destination(
+        session, account_id=account.id, destination_id=destination_id, transport=transport)
+    if result.ok:
+        return _back_to_settings(notice=f"通了：{result.message}", anchor="telegram")
+    return _back_to_settings(f"没通：{result.message}", anchor="telegram")
+
+
+@router.post("/settings/telegram/destinations/{destination_id}/delete")
+def delete_telegram_destination_route(
+    destination_id: int,
+    account: AccountDTO | None = Depends(current_account),
+    session=Depends(db),
+):
+    """删一条目的地（连它存着的 bot token）。它如果是命令频道，命令机器人同时关掉。"""
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+    refused = _own_telegram_destination_or_back(session, account.id, destination_id)
+    if refused is not None:
+        return refused
+    delete_telegram_destination(session, account_id=account.id, destination_id=destination_id)
+    forget_intent_routes(session, destination_id)
+    forget_rooms_of_destination(session, account.id, destination_id)
+    session.commit()
+    stopped = forget_destination(session, account.id, destination_id)
+    return _back_to_settings(
+        notice="已删除" + ("；它是命令频道，命令机器人已关闭" if stopped else ""), anchor="telegram")
 
 
 @router.post("/settings/mail-profiles")
@@ -1443,8 +1747,8 @@ def delete_proxy_route(
 def create_source_credential_route(
     source: str = Form(...),
     name: str = Form(...),
-    mailto: str = Form(""),
-    api_key: str = Form(""),
+    plain_value: str = Form(""),
+    secret_value: str = Form(""),
     account: AccountDTO | None = Depends(current_account),
     session=Depends(db),
 ):
@@ -1462,8 +1766,8 @@ def create_source_credential_route(
             account_id=account.id,
             source=source,
             name=name.strip(),
-            mailto=mailto.strip() or None,
-            api_key=api_key.strip() or None,
+            plain_value=plain_value.strip() or None,
+            secret_value=secret_value.strip() or None,
         )
     except ValueError as error:
         return _back_to_settings(str(error), edit_panel="src-new", anchor="sources")
@@ -1512,34 +1816,30 @@ def set_default_source_credential_route(
 def update_source_credential_route(
     connection_id: int,
     name: str = Form(...),
-    mailto: str = Form(""),
-    api_key: str = Form(""),
+    plain_value: str = Form(""),
+    secret_value: str = Form(""),
     account: AccountDTO | None = Depends(current_account),
     session=Depends(db),
 ):
-    """改一个数据源凭据：名字 +（按 source）mailto 或 API key。
+    """改一个数据源凭据：名字 +（这个来源真的有的话）明文配置项 / 凭据。
 
-    **两个 source 的形状是不对称的**，所以这条路由按**库里那条记录真实的
-    `config["source"]` 分派**，不按表单里恰好带了哪几个字段——伪造一个表单
-    只会被忽略，不会变成一句看不懂的报错：
+    **按这条连接真实的 `SourceSpec` 分派，不按表单里恰好带了哪几个字段**
+    ——伪造一个表单只会被拒掉，不会变成一句看不懂的报错：
 
-    | source | 那个字段 | 存法 | 空的时候 |
-    |---|---|---|---|
-    | crossref | `mailto` | 明文进 config（polite pool 本来就是公开约定） | **清空**它 |
-    | pubmed | `api_key` | 加密存库、永不回填 | **别动**它 |
+    | 字段类型 | 存法 | 空的时候 |
+    |---|---|---|
+    | 明文配置项（比如 crossref 的 `mailto`） | 明文进 config | **清空**它 |
+    | 凭据（比如 pubmed 的 `api_key`） | 加密存库、永不回填 | **别动**它 |
 
-    最后那一列的差别不是随手定的，它跟着"这个字段回填得回来吗"走：
-    mailto 在页面上看得见，所以把框清空就是"我要去掉它"；api_key 永远看不见，
-    所以框是空的只能是"我没打算改"——否则改一下名字就把 key 弄丢了，而且一点
-    提示都没有（和「邮件发送」那张卡片的密码、AI 连接那张的 key 同一条规矩）。
+    最后那一列的差别不是随手定的，它跟着"这个字段回填得回来吗"走：明文
+    字段在页面上看得见，所以把框清空就是"我要去掉它"；凭据字段永远看不
+    见，所以框是空的只能是"我没打算改"——否则改一下名字就把 key 弄丢了，
+    而且一点提示都没有（和「邮件发送」那张卡片的密码、AI 连接那张的 key
+    同一条规矩）。
 
     `enabled` / `is_default` **不在这里**：它们各有自己的按钮，而且必须传目标值
     而不是"翻一下"（§39.G2）。混进这个部分更新里的话，用户只改了个名字就会悄悄
     把它停用掉（§38.3 那个坑的同款）。
-
-    这条路由取代了原来的 `/rotate-key`：那一条只收一个 `api_key`，而 §39.D5 的
-    编辑面板是"这条记录的全部字段"——留着就是同一件事两个入口，而且其中一个在
-    页面上没有任何触发点。
     """
     if account is None:
         return RedirectResponse("/login", status_code=303)
@@ -1549,31 +1849,30 @@ def update_source_credential_route(
     if not name.strip():
         return _back_to_settings("连接名不能为空", edit_panel=panel, anchor="sources")
 
-    source = connection.config.get("source")
+    spec = source_spec(connection.config.get("source"))
 
-    # 填了**不属于这个 source** 的那个字段 → 照实拒掉，不要默默忽略。
-    # 页面上渲染不出这种组合（编辑面板按 source 只给一个框），所以走到这儿
-    # 的只能是脚本/老书签——而"默默当没看见"会让它以为 key 换好了。
-    # 原来 `/rotate-key` 在 crossref 上就是这么拒的，那条语义要留着。
-    if source == "crossref" and api_key.strip():
+    # 填了**这个来源没有**的那个字段 → 照实拒掉，不要默默忽略。页面上
+    # 渲染不出这种组合（编辑面板只给这个来源真的有的那几个框），所以走到
+    # 这儿的只能是脚本/老书签——而"默默当没看见"会让它以为换好了。
+    if plain_value.strip() and spec.plain_field is None:
         return _back_to_settings(
-            "source='crossref' 没有 api_key（它的凭据只有 mailto）",
+            f"source={spec.key!r}（{spec.label}）没有明文配置项",
             edit_panel=panel, anchor="sources",
         )
-    if source == "pubmed" and mailto.strip():
+    if secret_value.strip() and spec.secret_field is None:
         return _back_to_settings(
-            "source='pubmed' 没有 mailto（它的凭据是 api_key）",
+            f"source={spec.key!r}（{spec.label}）没有凭据字段",
             edit_panel=panel, anchor="sources",
         )
 
     fields = {"name": name.strip()}
-    if source == "crossref":
-        fields["mailto"] = mailto.strip()
+    if spec.plain_field:
+        fields["plain_value"] = plain_value.strip()
 
     try:
         update_source_credential(session, connection_id, **fields)
-        if source == "pubmed" and api_key.strip():
-            rotate_api_key(session, connection_id, api_key=api_key.strip())
+        if spec.secret_field and secret_value.strip():
+            rotate_secret_value(session, connection_id, secret_value=secret_value.strip())
     except ValueError as error:
         return _back_to_settings(str(error), edit_panel=panel, anchor="sources")
     return _back_to_settings(notice=f"「{name.strip()}」存好了", anchor="sources")
@@ -1765,6 +2064,7 @@ def create_intent_route(
     question_text: str = Form(...),
     candidate_limit: int = Form(40),
     lookback_days: int = Form(7),
+    search_kinds: list[str] = Form(default_factory=lambda: ["literature"]),
     account: AccountDTO | None = Depends(current_account),
     session=Depends(db),
 ):
@@ -1779,6 +2079,7 @@ def create_intent_route(
             question_text=question_text,
             candidate_limit=candidate_limit,
             lookback_days=lookback_days,
+            search_kinds=search_kinds,
         )
     except ValueError as error:
         return _back_to_settings(str(error), anchor="intents")
@@ -1793,6 +2094,16 @@ def update_intent_route(
     candidate_limit: int = Form(...),
     lookback_days: int = Form(...),
     query_override: str = Form(""),
+    #: ★ 复选框"没勾"在 HTML 表单里**不会提交这个字段**（不是提交一个空
+    #: 值）——和 `toggle_intent_route` 的 `enabled: bool = Form(...)` 不
+    #: 同一种情况（那边是单个 checkbox，这里是同名的一组）。默认空列表
+    #: 是对的：表单页面本身在模板里保证"至少勾一个"（和 `create_intent`
+    #: 这一层的"不能是空的"校验是两道独立的闸，前端拦不住的后端仍然挡）。
+    search_kinds: list[str] = Form(default_factory=list),
+    #: 推送去向：勾的目的地 id。`route_form` 是表单里的标记——它在才说明这一块出现过（没勾任何一个
+    #: = 回到跟随默认）；缺了就不碰路由，避免旧表单/别的入口误清掉。
+    route_form: str = Form(""),
+    destination_ids: list[str] = Form(default_factory=list),
     account: AccountDTO | None = Depends(current_account),
     session=Depends(db),
 ):
@@ -1809,9 +2120,14 @@ def update_intent_route(
             candidate_limit=candidate_limit,
             lookback_days=lookback_days,
             query_override=query_override.strip() or None,
+            search_kinds=search_kinds,
         )
     except ValueError as error:
         return _back_to_settings(str(error), anchor="intents")
+    if route_form:
+        allowed = {row.id for row in list_push_targets(session, account.id)}
+        wanted = [int(x) for x in destination_ids if x.strip().isdigit() and int(x) in allowed]
+        set_intent_destinations(session, intent_id, wanted)
     return _back_to_settings(anchor="intents")
 
 
@@ -2521,6 +2837,18 @@ def set_tag_language_route(
     )
 
 
+#: 批量确认（`__batchConfirmProposals`）连续点几十条时，`merge_tags_route`/
+#: `toggle_tag_route` 原来每一条都要重渲染整个标签池（几百个标签、
+#: 每个还要查分组关系/算颜色），2026-12-04 实测单条 ~0.45-0.5s，批量
+#: 二三十条时这笔重渲染的钱**付了二三十遍**，而中间那些渲染结果展示出来
+#: 立刻又被下一条覆盖掉，没人看得到——真正要紧的只有批量跑完之后那一次。
+#: 批量循环里中间那些请求带上 `skip_render=true`，服务端照常把那条真正的
+#: 合并/停用提交掉，只是跳过这笔白花的渲染，回一个空响应；最后一条照常
+#: 渲染，标签池换成批量跑完之后的样子。单条手动点"确认"不受影响——还是
+#: 老样子立刻看到最新的标签池。
+_SKIP_RENDER_ACK = HTMLResponse("", status_code=200)
+
+
 def _tag_pool_fragment(request: Request, session, library_id: int) -> HTMLResponse:
     """合并完之后的标签池那一块（名字/篇数/颜色都变了）。
 
@@ -2534,7 +2862,7 @@ def _tag_pool_fragment(request: Request, session, library_id: int) -> HTMLRespon
         {
             "tag_library_id": library_id,
             "tags": tags,
-            "tag_counts": {tag.id: len(list_work_ids_for_tag(session, tag.id)) for tag in tags},
+            "tag_counts": count_works_by_tag(session, library_id=library_id),
             "tag_color_classes": {tag.id: tag_color_class(tag.name, tag.color) for tag in tags},
             "tag_palette": _tag_palette(),
             **_tag_group_context(session, library_id, tags),
@@ -2553,6 +2881,7 @@ def merge_tags_route(
     tag_ids: list[int] = Form([]),
     target_name: str = Form(""),
     fragment: bool = Form(False),
+    skip_render: bool = Form(False),
     account: AccountDTO | None = Depends(current_account),
     session=Depends(db),
 ):
@@ -2564,6 +2893,9 @@ def merge_tags_route(
 
     AI 提案确认合并走的也是这一条路由——模板里那几份表单只是预填了
     `tag_ids`/`target_name` 的同款表单。
+
+    `skip_render`：批量确认（`__batchConfirmProposals`）连续点好几十条时用——
+    见 `toggle_tag_route` 同名参数的docstring，道理一样。
     """
     if account is None:
         return RedirectResponse("/login", status_code=303)
@@ -2587,6 +2919,8 @@ def merge_tags_route(
         return failed(str(error_detail))
     session.commit()
     if fragment:
+        if skip_render:
+            return _SKIP_RENDER_ACK
         return _tag_pool_fragment(request, session, library_id)
     return _back_to_settings(
         notice=f"已合并成标签「{target_name.strip()}」", tag_library_id=library_id, anchor="tags"
@@ -2610,98 +2944,159 @@ def _proposal_labels(action: str, confirm: str, title: str, empty: str) -> dict:
     }
 
 
-def _propose_tag_clusters(
-    propose_fn,
-    kind_label: str,
+#: 三种提案各自的"卡片标题"+确认按钮指向哪条路由+文案。`run_propose_job`
+#: 存的 `result["kind"]`（`"groups"`/`"duplicates"`/`"simplify"`）就是这张
+#: 表的 key——结果路由靠它决定渲染哪个模板、填哪些文案，不用额外传参数。
+_PROPOSE_KIND_META = {
+    "groups": {
+        "label": "AI 分组提案",
+        "slot_id": "tag-groups-proposals",
+        "apply_action": "/settings/tag-groups/apply",
+        "confirm_label": "确认分组",
+        "confirm_title": "新建这个分组，把这几个标签放进去（标签本身不动，随时能改）",
+        "empty_text": (
+            f"没有提出分组方案——要么标签还太少（分组是为了让侧栏上百个标签能扫得过来，"
+            f"少于 {MIN_POOL_FOR_GROUPING} 个用不上，这种情况下压根不会去问 AI），"
+            f"要么 AI 觉得这些标签现在这样就挺好。"
+        ),
+    },
+    "duplicates": {
+        "label": "AI 重复标签",
+        "slot_id": "tag-duplicates-proposals",
+        "apply_action": "/settings/tags/merge",
+        "confirm_label": "确认合并",
+        "confirm_title": "把这几个标签合并成一个——不可逆",
+        "empty_text": "AI 没有找到写法重复的标签。",
+    },
+}
+
+#: 「精简」提案形状不一样（合并簇+停用列表混在一起，渲染用的是
+#: `_tag_simplify_proposals.html`），不在上面那张表里，槏位 id 单独记一个。
+_SIMPLIFY_SLOT_ID = "tag-simplify-proposals"
+
+#: 三种提案类型全集。`features.tag_grouping._PROPOSE_KINDS` 是那个模块的
+#: 私有常量，没有经 contract.py 导出，这里按 `_PROPOSE_KIND_META` 的两个
+#: 键加上 "simplify" 自己记一份——两边各自是"这个模块认哪些取值"，不是同
+#: 一份数据硬要拆成两处。
+_PROPOSE_KINDS = (*_PROPOSE_KIND_META.keys(), "simplify")
+
+
+def _slot_id_for(proposal_kind: str | None) -> str:
+    """三种提案各自的结果槏位 id——2026-12-03 从共用的 `tag-proposals` 拆成
+    三个独立槏位（`tag-groups-proposals`/`tag-duplicates-proposals`/
+    `tag-simplify-proposals`），这样三个提案能同时跑、互不覆盖，前端
+    (`index.html`) 把它们各自包成一个下拉，来回切换看结果。
+    """
+    if proposal_kind == "simplify":
+        return _SIMPLIFY_SLOT_ID
+    return _PROPOSE_KIND_META.get(proposal_kind, _PROPOSE_KIND_META["duplicates"])["slot_id"]
+
+
+#: 整页刷新时还要不要把"最近一次 AI 提案"捞出来重新接上——超过这个时间就
+#: 不找了，免得几天前随手点过一次、早忘了的提案每次开设置页都跳出来。
+_RECENT_PROPOSE_WINDOW = timedelta(hours=24)
+
+
+def _recent_propose_job_ids(session, *, account_id: int, library_id: int) -> dict[str, int]:
+    """这个库每种提案（分组/重复/精简）**最近一次**的 job id，整页渲染时用。
+
+    ★ 排队之后（2026-12-03 的改动）`data-pending-job-id` 只活在浏览器内存
+    的 DOM 属性里——`__onBackgroundWorkDone` 靠它才知道该去问哪条 job。
+    用户只要刷新一下这个页面、或者过一会儿才回来看，这个属性就没了：job
+    在数据库里早就跑完、结果也在，但页面上**没有任何东西知道该去问它**，
+    表现成"提交了却看不到结果"（不是真的慢，是页面把线索丢了）。
+
+    这里把线索在整页渲染时**重新接上**：找到每种 kind 最近一条 job，原样
+    标成"待解析"（`tag_proposal_pending.html` 的 `data-pending-job-id`），
+    不管它实际是 queued/running 还是早就 succeeded——页面加载时那段 JS
+    （见 `index.html` 的 `__resolvePendingProposals`）会立刻去问一次结果，
+    真的还没跑完的话就原样换回"正在后台算"，跑完的话立刻换成真结果，
+    两种情况不用在这里分别判断。
+    """
+    cutoff = datetime.now(UTC).replace(tzinfo=None) - _RECENT_PROPOSE_WINDOW
+    found: dict[str, int] = {}
+    for job in list_jobs(session, account_id=account_id, kind=JOB_KIND_PROPOSE):
+        if len(found) == len(_PROPOSE_KINDS):
+            break
+        if job.created_at < cutoff:
+            break  # list_jobs 按 created_at desc 排好，更早的只会更老
+        if job.library_id != library_id:
+            continue
+        kind = (job.payload or {}).get("proposal_kind")
+        if kind not in _PROPOSE_KINDS or kind in found:
+            continue
+        found[kind] = job.id
+    return found
+
+
+def _enqueue_tag_proposal(
+    proposal_kind: str,
     *,
-    apply_action: str,
-    confirm_label: str,
-    confirm_title: str,
-    empty_text: str,
     request: Request,
     library_id: int,
     account: AccountDTO | None,
     session,
-    transport,
-    resolve,
-    fragment: bool = False,
+    fragment: bool,
 ):
-    """跑一次 AI 提案。
+    """排队一次 AI 提案（建议分组/找重复/精简建议），**不再同步跑**。
 
-    **不能走"POST 后 303 重定向"那套惯例**：提案是无状态的（不落库，确认合并
-    才会真的改库——这是 features/tag_grouping 刻意的产品选择），重定向会把这次
-    算出来的提案丢掉。和「生成扩展令牌」那条路由同一个理由。
+    提示词是整个标签池，池子一大（几百条）要几十秒到接近两分钟——同步跑
+    的话这几个按钮点一下，发请求的那个 HTTP 连接就得一直攥着等那么久，
+    网页表现成"卡住了"。改成排队之后这条请求只做"配置对不对"这一道同步
+    校验（连接解析不出来当场报错，不排一条注定失败的 job），真正的 LLM
+    调用交给 worker，前端靠 `/activity` 那套通用轮询 + `__onBackgroundWorkDone`
+    发现跑完了再来 `/settings/tags/propose-result/{job_id}` 取结果——和
+    `features.ai_enrichment.enqueue_bulk_tag` 那条批量打标签路线同一个道理。
 
-    `fragment=True`（页面上的 JS 走这条）只渲染 `settings/_tag_proposals.html`
-    那一块。**原来是整页重渲染**，而 AI 那一下要几秒到几十秒，渲染完还会把
-    用户弹回页面顶部——标签卡片在中间。没有 JS 的时候仍然走整页那条路，
-    两条路由都保留。
+    `proposal_kind`："groups" | "duplicates" | "simplify"。三者的提案形状
+    不一样（前两个是一份 clusters 列表，精简是合并簇+停用列表混在一起），
+    但"排队"这一步对三者是同一件事，所以这里收口；渲染哪个模板留给结果
+    路由按 `result["kind"]` 分派。
     """
+    kind_label = "AI 精简建议" if proposal_kind == "simplify" else _PROPOSE_KIND_META[proposal_kind]["label"]
+    slot_id = _slot_id_for(proposal_kind)
+
     if account is None:
         return RedirectResponse("/login", status_code=303)
     _require_own_library(session, account.id, library_id)
 
     connection_id = default_ai_profile_id(session, account_id=account.id)
     error: str | None = None
-    proposals: tuple = ()
+    job_id: int | None = None
     if connection_id is None:
         error = NO_AI_PROFILE_ERROR
     else:
         try:
-            provider, model, base_url, api_key = resolve_ai_profile(session, connection_id)
-            proposals = tuple(
-                propose_fn(
-                    session, library_id=library_id, provider=provider, model=model,
-                    api_key=api_key, base_url=base_url,
-                    # 账号选的那个语言同时喂给两头：ai_enrichment 管"以后别再
-                    # 产出混着的"，这里管"已经混在库里的并到一起时留哪个名字"。
-                    prefer_language=tag_language(session, account.id),
-                    transport=transport, resolve=resolve,
-                )
-            )
+            resolve_ai_profile(session, connection_id)  # 配置错了立刻报，不排队
         except (ValueError, TagGroupingError) as error_detail:
             error = str(error_detail)
+        else:
+            job = enqueue_propose(
+                session, account_id=account.id, library_id=library_id,
+                proposal_kind=proposal_kind, connection_id=connection_id,
+                prefer_language=tag_language(session, account.id),
+            )
+            job_id = job.id
 
     if fragment:
-        # 片段这条路**要自己带上 tags_by_id**：模板里要按 id 显示标签名。
-        # 整页那条路由靠 `_settings_context` 提供，这里只渲染一个片段，
-        # 所以得把它用到的几个键都备齐。
         return templates.TemplateResponse(
             request,
-            "settings/_tag_proposals.html",
+            "settings/_tag_proposal_pending.html",
             {
-                "tag_library_id": library_id,
-                "tags_by_id": {
-                    tag.id: tag
-                    for tag in list_tags(
-                        session, library_id=library_id, include_disabled=True
-                    )
-                },
-                "tag_proposals": proposals,
+                "slot_id": slot_id,
                 "tag_proposal_kind": kind_label,
                 "tag_proposal_error": error,
-                **_proposal_labels(apply_action, confirm_label, confirm_title, empty_text),
+                "tag_proposal_job_id": job_id,
             },
         )
 
-    # 整页这条路（没有 JS）**把错误放回页面顶部那条全局横幅**：标签卡片里
-    # 那块提案区嵌在"有标签才渲染"的 if 里，而"没配 AI 连接"这种错误和有没有
-    # 标签无关——放进去的话，一个空标签池的库上点下来什么都看不到。
-    # 片段那条路没有这个问题（它渲染的就是那一块），所以错误留在块内。
+    # 没有 JS 的话排队之后没法轮询——没法做得比"告诉用户去哪儿看"更好，
+    # 老实说清楚就是了，不假装整页刷新能等到结果。
+    notice = None if error else f"{kind_label}已经提交到后台，跑完之后刷新这个页面就能看到结果"
     context = _settings_context(
-        session=session,
-        account=account,
-        error=error,
-        notice=None,
-        log_min_level=None,
-        log_search=None,
-        tag_library_id=library_id,
-        tag_proposals=proposals,
-        tag_proposal_kind=kind_label,
+        session=session, account=account, error=error, notice=notice,
+        log_min_level=None, log_search=None, tag_library_id=library_id,
     )
-    # `_settings_context` 的参数是"这一页有哪些块"，提案那几个文案是**这一次
-    # 提案**的属性，不该变成它的第 13 个关键字参数（加一种提案就加一个参数）。
-    context.update(_proposal_labels(apply_action, confirm_label, confirm_title, empty_text))
     return templates.TemplateResponse(request, "settings/index.html", context)
 
 
@@ -2712,21 +3107,9 @@ def propose_tag_groups_route(
     fragment: bool = Form(False),
     account: AccountDTO | None = Depends(current_account),
     session=Depends(db),
-    transport=Depends(ai_llm_transport),
-    resolve=Depends(ai_llm_resolve),
 ):
-    return _propose_tag_clusters(
-        propose_ai_groups, "AI 分组提案",
-        apply_action="/settings/tag-groups/apply",
-        confirm_label="确认分组",
-        confirm_title="新建这个分组，把这几个标签放进去（标签本身不动，随时能改）",
-        empty_text=(
-            f"没有提出分组方案——要么标签还太少（分组是为了让侧栏上百个标签能扫得过来，"
-            f"少于 {MIN_POOL_FOR_GROUPING} 个用不上，这种情况下压根不会去问 AI），"
-            f"要么 AI 觉得这些标签现在这样就挺好。"
-        ),
-        request=request, library_id=library_id, account=account, session=session,
-        transport=transport, resolve=resolve, fragment=fragment,
+    return _enqueue_tag_proposal(
+        "groups", request=request, library_id=library_id, account=account, session=session, fragment=fragment,
     )
 
 
@@ -2737,17 +3120,116 @@ def propose_tag_duplicates_route(
     fragment: bool = Form(False),
     account: AccountDTO | None = Depends(current_account),
     session=Depends(db),
-    transport=Depends(ai_llm_transport),
-    resolve=Depends(ai_llm_resolve),
 ):
-    return _propose_tag_clusters(
-        propose_ai_duplicates, "AI 重复标签",
-        apply_action="/settings/tags/merge",
-        confirm_label="确认合并",
-        confirm_title="把这几个标签合并成一个——不可逆",
-        empty_text="AI 没有找到写法重复的标签。",
-        request=request, library_id=library_id, account=account, session=session,
-        transport=transport, resolve=resolve, fragment=fragment,
+    return _enqueue_tag_proposal(
+        "duplicates", request=request, library_id=library_id, account=account, session=session, fragment=fragment,
+    )
+
+
+@router.post("/settings/tags/propose-simplify", response_class=HTMLResponse)
+def propose_tag_simplify_route(
+    request: Request,
+    library_id: int = Form(...),
+    fragment: bool = Form(False),
+    account: AccountDTO | None = Depends(current_account),
+    session=Depends(db),
+):
+    return _enqueue_tag_proposal(
+        "simplify", request=request, library_id=library_id, account=account, session=session, fragment=fragment,
+    )
+
+
+@router.get("/settings/tags/propose-result/{job_id}", response_class=HTMLResponse)
+def tag_proposal_result_route(
+    request: Request,
+    job_id: int,
+    account: AccountDTO | None = Depends(current_account),
+    session=Depends(db),
+):
+    """提案跑完了没——`__onBackgroundWorkDone` 发现 `/activity` 报过
+    `tag_grouping_propose` 之后，拿页面上记着的 `job_id` 来问这条路由。
+
+    **还在跑就原样再回一次"正在后台算"那块**：轮询可能提前问到（`/activity`
+    那条通用接口按账号扫全部活跃 job，不是按这一个 job 精确推送），这里是
+    幂等的，不会因为问早了就报错。
+    """
+    if account is None:
+        raise HTTPException(status_code=401, detail="请先登录")
+    try:
+        job = get_job(session, job_id)
+    except JobNotFound:
+        raise HTTPException(status_code=404, detail="任务不存在") from None
+    if job.account_id != account.id or job.kind != JOB_KIND_PROPOSE:
+        raise HTTPException(status_code=404, detail="任务不存在")
+
+    library_id = job.library_id
+    assert library_id is not None
+
+    if job.status not in {"succeeded", "failed"}:
+        pending_kind = (job.payload or {}).get("proposal_kind")
+        return templates.TemplateResponse(
+            request,
+            "settings/_tag_proposal_pending.html",
+            {
+                "slot_id": _slot_id_for(pending_kind),
+                "tag_proposal_kind": "AI 精简建议"
+                if pending_kind == "simplify"
+                else _PROPOSE_KIND_META.get(pending_kind, {}).get("label", "AI 提案"),
+                "tag_proposal_error": None,
+                "tag_proposal_job_id": job.id,
+            },
+        )
+
+    tags_by_id = {
+        tag.id: tag for tag in list_tags(session, library_id=library_id, include_disabled=True)
+    }
+
+    if job.status == "failed":
+        error = (job.counts or {}).get("error") or "AI 提案失败"
+        proposal_kind = (job.payload or {}).get("proposal_kind")
+        if proposal_kind == "simplify":
+            return templates.TemplateResponse(
+                request,
+                "settings/_tag_simplify_proposals.html",
+                {
+                    "tag_library_id": library_id, "tags_by_id": tags_by_id,
+                    "tag_simplify_proposal": None, "tag_simplify_error": error,
+                },
+            )
+        meta = _PROPOSE_KIND_META.get(proposal_kind, _PROPOSE_KIND_META["duplicates"])
+        return templates.TemplateResponse(
+            request,
+            "settings/_tag_proposals.html",
+            {
+                "tag_library_id": library_id, "tags_by_id": tags_by_id, "slot_id": meta["slot_id"],
+                "tag_proposals": (), "tag_proposal_kind": meta["label"], "tag_proposal_error": error,
+                **_proposal_labels(
+                    meta["apply_action"], meta["confirm_label"], meta["confirm_title"], meta["empty_text"]),
+            },
+        )
+
+    result = parse_propose_result(job) or {}
+    kind = result.get("kind")
+    if kind == "simplify":
+        return templates.TemplateResponse(
+            request,
+            "settings/_tag_simplify_proposals.html",
+            {
+                "tag_library_id": library_id, "tags_by_id": tags_by_id,
+                "tag_simplify_proposal": result, "tag_simplify_error": None,
+            },
+        )
+    meta = _PROPOSE_KIND_META.get(kind, _PROPOSE_KIND_META["duplicates"])
+    return templates.TemplateResponse(
+        request,
+        "settings/_tag_proposals.html",
+        {
+            "tag_library_id": library_id, "tags_by_id": tags_by_id, "slot_id": meta["slot_id"],
+            "tag_proposals": result.get("proposals", ()), "tag_proposal_kind": meta["label"],
+            "tag_proposal_error": None,
+            **_proposal_labels(
+                meta["apply_action"], meta["confirm_label"], meta["confirm_title"], meta["empty_text"]),
+        },
     )
 
 
@@ -3141,9 +3623,12 @@ def delete_tag_route(
 
 @router.post("/settings/tags/{tag_id}/toggle")
 def toggle_tag_route(
+    request: Request,
     tag_id: int,
     library_id: int = Form(...),
     enabled: bool = Form(...),
+    fragment: bool = Form(False),
+    skip_render: bool = Form(False),
     account: AccountDTO | None = Depends(current_account),
     session=Depends(db),
 ):
@@ -3160,20 +3645,39 @@ def toggle_tag_route(
     所以**正常路径上压根选不到它** = 打不上。后端那句拒绝（`add_tag_to_work`
     里的 `TagDisabled`）兜的是过期的表单和按名字打标签那条路，目的不是加一道
     功能，是别让"关联建了而 pill 藏着"表现成点了没反应。
+
+    `fragment=True`——AI「精简」提案里「确认停用」走的就是这条，和
+    `merge_tags_route` 同一个理由：只换标签池那一块，不整页重渲染丢掉
+    提案的其余条目。
+
+    `skip_render`：批量确认连续点几十条时，中间那些不需要真的渲染标签池
+    （马上就被下一条覆盖），见 `_SKIP_RENDER_ACK` 的docstring。
     """
     if account is None:
         return RedirectResponse("/login", status_code=303)
     _require_own_library(session, account.id, library_id)
 
-    tags = {tag.id: tag for tag in list_tags(session, library_id=library_id, include_disabled=True)}
-    if tag_id not in tags:
+    # 2026-12-04：这里原来靠 `list_tags(..., include_disabled=True)` 查全库
+    # 几百个标签只为确认 `tag_id` 存在——和 `_tag_pool_fragment` 同量级的
+    # 开销，`skip_render` 根本省不掉它，是批量停用"还是卡"的真正原因。
+    # `get_tag` 是主键单行查询，换掉这个全表扫描，语义不变（标签不存在/不
+    # 属于这个库都还是 404）。
+    try:
+        tag = get_tag(session, tag_id)
+    except TagNotFound:
+        raise HTTPException(status_code=404, detail="标签不存在或不属于这个库") from None
+    if tag.library_id != library_id:
         raise HTTPException(status_code=404, detail="标签不存在或不属于这个库")
 
     set_tag_enabled(session, tag_id, enabled=enabled)
     session.commit()
+    if fragment:
+        if skip_render:
+            return _SKIP_RENDER_ACK
+        return _tag_pool_fragment(request, session, library_id)
     word = "启用" if enabled else "停用"
     return _back_to_settings(
-        notice=f"标签「{tags[tag_id].name}」已{word}",
+        notice=f"标签「{tag.name}」已{word}",
         tag_library_id=library_id,
         anchor="tags",
     )

@@ -1,0 +1,43 @@
+# literature-digest-v2 的 Telegram 命令机器人（refs/telegram-bot-design.md）。
+#
+# 它是一个**独立进程**：只通过 REST（`/api/v1/exe`）操作文献库，所以和服务同机时走
+# 127.0.0.1，令牌不过公网。**功能可开关**：这个 unit 起着不等于机器人在干活——每个账号
+# 要在「设置 → Telegram 命令机器人」里打开开关并选了命令频道，它才会收那个账号的消息；
+# 一个账号都没开时进程空转（每 30 秒读一次配置）。不想要这个功能就别 enable 这个 unit。
+#
+# 装：
+#   cp <这个文件> /etc/systemd/system/literature-digest-bot.service
+#   systemctl daemon-reload && systemctl enable --now literature-digest-bot
+# 看：
+#   systemctl status literature-digest-bot
+#   journalctl -u literature-digest-bot -f
+#
+# 前提：literature-digest 服务本身在 127.0.0.1:18002 上（`BOT_API_BASE` 改地址）。
+# bot 自己的 API 令牌（名字 telegram-bot）首次启动时自动发，明文存 data/bot_state/（0600）。
+
+[Unit]
+Description=literature-digest-v2 Telegram 命令机器人
+After=network-online.target
+Wants=network-online.target
+# 和 worker 同一条理由（见 literature-digest-worker.service）：10 分钟内重启超过 5 次就停，
+# 那种情况是配置/代码坏了，不是偶发故障。★ 这两个键只在 [Unit] 里有效。
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+# 省不得：`.env` 和 `DATABASE_URL=sqlite:///./data/dev.sqlite3` 都是相对路径。
+WorkingDirectory=/root/myscript/config/vpsconfig/literature-digest-v2
+Environment=BOT_API_BASE=http://127.0.0.1:18002
+ExecStart=/root/myscript/config/vpsconfig/literature-digest-v2/.venv/bin/python -m app.bot
+Restart=always
+RestartSec=2
+# getUpdates 长轮询最长挂 25 秒；停的时候不等它，直接停（偏移量每处理一条就落盘，不会重放）。
+KillSignal=SIGTERM
+TimeoutStopSec=15
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ld-bot
+
+[Install]
+WantedBy=multi-user.target

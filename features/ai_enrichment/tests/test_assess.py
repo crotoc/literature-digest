@@ -607,6 +607,29 @@ def test_the_chinese_preference_keeps_english_proper_nouns(db, library_id):
     assert result.tags == ("单细胞", "CRISPR")
 
 
+def test_review_work_also_sends_existing_tags_and_the_new_tag_cap(db, library_id):
+    """`review_work` 顺带产出标签走的也是 `_align_tags` 这同一道闸
+    （见 `_REVIEW_TEMPLATE` 的说明）——这里只钉提示词确实带上了「库里已有的
+    标签」和新造上限这两句话，不是只有 `tag_work` 那条路才有。"""
+    from features.ai_enrichment import MAX_NEW_TAGS_PER_CALL
+
+    create_tag(db, library_id=library_id, name="single-cell")
+    work = create_work(db, library_id=library_id, title="T")
+    template = _template(db, "甲")
+    profile = _profile(db)
+    seen: dict = {}
+
+    _review(
+        db, library_id, work.id, profile,
+        _capture_transport(_payload({template.id: "x"}, tags=["x"]), seen),
+    )
+
+    prompt = "\n".join(m["content"] for m in seen["sent"]["messages"])
+    assert "single-cell" in prompt
+    assert "库里已经在用的标签" in prompt
+    assert f"最多 {MAX_NEW_TAGS_PER_CALL} 个" in prompt
+
+
 def test_a_tag_that_only_differs_in_case_or_spacing_reuses_the_existing_one(db, library_id):
     """同一个病的另一半：`CRISPR` 已经在用时，模型吐 `crispr` 不该再建一个
     （`domain/tags` 的标签名是大小写敏感的精确匹配）。"""
@@ -625,6 +648,29 @@ def test_a_tag_that_only_differs_in_case_or_spacing_reuses_the_existing_one(db, 
     assert result.tags == ("CRISPR", "single-cell", "brand-new")
     assert sorted(t.name for t in list_all_tags(db, library_id=library_id)) == [
         "CRISPR", "brand-new", "single-cell"
+    ]
+
+
+def test_a_tag_that_only_differs_in_plural_form_reuses_the_existing_one(db, library_id):
+    """用户 2026-12-03 反馈的那个：库里已经有 `biomarker`，批量打标签时模型
+    吐 `biomarkers`，不该新建一个只差单复数的重复标签——这条批量任务本身是
+    单线程顺序处理的（不是并发竞态，见 `run_bulk_tag_job` 的 docstring），
+    真正原因是对齐逻辑只认大小写/连字符，不认单复数，`canonical_tag_key_aliases`
+    补上了这一半。"""
+    from domain.tags import create_tag
+    from domain.tags import list_tags as list_all_tags
+
+    create_tag(db, library_id=library_id, name="biomarker")
+    work = create_work(db, library_id=library_id, title="T")
+    template = _template(db, "甲")
+    profile = _profile(db)
+
+    result = _review(db, library_id, work.id, profile, _openai_transport(
+        _payload({template.id: "x"}, tags=["biomarkers", "brand-new"])))
+
+    assert result.tags == ("biomarker", "brand-new")
+    assert sorted(t.name for t in list_all_tags(db, library_id=library_id)) == [
+        "biomarker", "brand-new"
     ]
 
 

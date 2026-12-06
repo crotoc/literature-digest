@@ -34,6 +34,13 @@ class Settings(BaseSettings):
     log_file: Path = REPO_ROOT / "data" / "app.log"
     timezone: str = "UTC"
     allow_self_signup: bool = True
+    # 后台 job（worker 进程，没有 HTTP request 可以借 `request.base_url`）要
+    # 拼"点回文献库"这种绝对链接时用——`app/pages/library/routes_share.py`
+    # 的分享链接拿得到 request，故意不读这个配置，用的是 `request.base_url`
+    # 本身（更准，不怕这里配错/配漏）；只有真的没有 request 的场景才落到
+    # 这个配置，所以留空是合法状态（调用方自己决定没配的时候要不要省略
+    # 那条链接，不在这里报错）。
+    public_base_url: str | None = None
 
     @field_validator("app_secret_key")
     @classmethod

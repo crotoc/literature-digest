@@ -4,7 +4,13 @@ import httpx
 import pytest
 
 from domain.intents import create_intent, list_intent_versions, update_intent
-from features.query_planner import PROVIDERS, UnknownProvider, compile_intent_query
+from features.query_planner import (
+    PROVIDERS,
+    RelevanceJudgeFailed,
+    UnknownProvider,
+    compile_intent_query,
+    judge_relevance,
+)
 
 _FAKE_RESOLVE = lambda host: ["93.184.216.34"]  # noqa: E731
 
@@ -177,3 +183,71 @@ def test_second_intent_is_isolated_from_first(db):
     )
 
     assert list_intent_versions(db, other_intent.id)[0].query_json["query"] == "other query"
+
+
+# ── judge_relevance ───────────────────────────────────────────────────────
+
+
+def _relevance_transport(relevant: bool, reason: str = "摘要里提到了关注点的核心术语"):
+    content = json.dumps({"relevant": relevant, "reason": reason})
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    return httpx.MockTransport(handler)
+
+
+def test_judge_relevance_true(db, intent_id):
+    transport = _relevance_transport(True, "标题直接提到了 CRISPR 体内递送")
+
+    result = judge_relevance(
+        db, intent_id=intent_id, candidate_title="A new in vivo CRISPR delivery system",
+        candidate_abstract="...", provider="openai_compat", model="gpt-4o-mini", api_key="sk-test",
+        transport=transport, resolve=_FAKE_RESOLVE,
+    )
+
+    assert result.relevant is True
+    assert "CRISPR" in result.reason
+
+
+def test_judge_relevance_false(db, intent_id):
+    transport = _relevance_transport(False, "这篇讲的是完全不相关的植物育种")
+
+    result = judge_relevance(
+        db, intent_id=intent_id, candidate_title="Rice breeding in arid regions",
+        candidate_abstract=None, provider="openai_compat", model="gpt-4o-mini", api_key="sk-test",
+        transport=transport, resolve=_FAKE_RESOLVE,
+    )
+
+    assert result.relevant is False
+
+
+def test_judge_relevance_empty_reason_gets_placeholder(db, intent_id):
+    transport = _relevance_transport(True, reason="  ")
+
+    result = judge_relevance(
+        db, intent_id=intent_id, candidate_title="x", candidate_abstract="y",
+        provider="openai_compat", model="gpt-4o-mini", api_key="sk-test",
+        transport=transport, resolve=_FAKE_RESOLVE,
+    )
+
+    assert result.reason == "（模型没给理由）"
+
+
+def test_judge_relevance_llm_error_raises_not_swallowed(db, intent_id):
+    transport = _error_transport(500)
+
+    with pytest.raises(RelevanceJudgeFailed):
+        judge_relevance(
+            db, intent_id=intent_id, candidate_title="x", candidate_abstract="y",
+            provider="openai_compat", model="gpt-4o-mini", api_key="sk-test",
+            transport=transport, resolve=_FAKE_RESOLVE,
+        )
+
+
+def test_judge_relevance_unknown_provider_raises(db, intent_id):
+    with pytest.raises(UnknownProvider):
+        judge_relevance(
+            db, intent_id=intent_id, candidate_title="x", candidate_abstract="y",
+            provider="not-a-provider", model="gpt-4o-mini", api_key="sk-test",
+        )

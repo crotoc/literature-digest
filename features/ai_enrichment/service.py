@@ -114,7 +114,14 @@ from domain.connections import (
 from domain.connections import record_check_result as _record_check_result
 from domain.jobs import JobDTO, create_job, transition, update_counts
 from domain.settings import resolve_setting, set_account_setting
-from domain.tags import add_tag_to_work, canonical_tag_key, create_tag, list_tags
+from domain.tags import (
+    add_tag_to_work,
+    canonical_tag_key,
+    canonical_tag_key_aliases,
+    count_works_by_tag,
+    create_tag,
+    list_tags,
+)
 from domain.usage import increment_usage
 from domain.works import WorkDTO, get_work, record_provenance
 from infra.config import settings
@@ -161,6 +168,12 @@ _REVIEW_SYSTEM_PROMPT = (
 #: （现在 12，那个常量上面记了它来回改过几次以及为什么）。
 #: 真撞上截断（后面几段缺）就该改成每个模板一次请求——那时这里和
 #: `_review_with_profile` 的循环一起改，别在两处各留一条路。
+#:
+#: `existing_tags`/`max_new_tags` 这两个变量和 `_TAG_WORK_TEMPLATE` 共用同一套
+#: 道理（见那边的说明）——`review_work` 顺带产出的标签走的也是 `_align_tags`
+#: 这同一道闸，提示词不给同样的"优先复用"信息的话，这条路等于绕过了闸的软
+#: 提示那一半（硬上限 `MAX_NEW_TAGS_PER_CALL` 两条路都管得到，但没有
+#: `existing_tags` 的话模型连去哪儿找可复用的标签都不知道）。
 _REVIEW_TEMPLATE = (
     "下面这篇文献，请按后面列出的每一个模板各写一段。\n\n"
     "通用要求：\n"
@@ -169,7 +182,14 @@ _REVIEW_TEMPLATE = (
     "“摘要里没给”。\n"
     "- 正文里不要重复模板的标题，也不要写 Markdown 标题或者列表符号。\n"
     "- 各段之间不要互相重复：一个角度已经说过的，别的段不用再说一遍。\n"
+    "{% if existing_tags %}"
+    "- 下面给的标签**优先从「库里已有的标签」列表里选**，写法要跟列表里完全"
+    "一样；只有列表里确实没有能表达这个意思的标签时，才新造一个。\n"
+    "{% endif %}"
+    "- **新造的标签最多 {{ max_new_tags }} 个**（复用上面已有的不算在这个数"
+    "里面，不限数量）。\n"
     "{{ tag_instruction }}\n\n"
+    "{{ existing_tags }}"
     "文献：\n"
     "标题：{{ title }}\n"
     "作者：{{ authors }}\n"
@@ -209,6 +229,7 @@ _TAG_WORK_TEMPLATE = (
     "- **优先从下面「库里已有的标签」列表里选**，写法要跟列表里完全一样；"
     "只有列表里确实没有能表达这个意思的标签时，才新造一个。\n"
     "{% endif %}"
+    "- **新造的标签最多 {{ max_new_tags }} 个**（复用上面已有的不算在这个数里面，不限数量）。\n"
     "{{ tag_instruction }}\n\n"
     "{{ existing_tags }}"
     "文献：\n"
@@ -364,31 +385,53 @@ def set_tag_language(db: Session, *, account_id: int, language: str) -> str:
     return value
 
 
+MAX_NEW_TAGS_PER_CALL = 3
+"""一次打标签最多新造这么多个标签——复用库里已有的不限数量。
+
+没有这道闸之前实测撞到的真实情况：539 个标签里 397 个（74%）只挂过 1 篇
+文献，中位数是 1——AI 每篇都会按好几个角度各自新造一个专用词，库里已有
+标签的提示词虽然鼓励复用，但不是强制，长期下来标签池随文献数量线性膨胀
+成一堆一次性标签，设置页/文献库页侧栏渲染也跟着变慢（见
+`domain.tags.count_works_by_tag` 的 docstring）。复用已有标签不占这个
+配额——这道闸管的是"造多少新词"，不是"打多少标签"。
+"""
+
+
 def _align_tags(
     db: Session, *, library_id: int, names: Sequence[str], language: str
 ) -> tuple[str, ...]:
     """把 LLM 吐回来的标签名对齐到"库里已经在用的那个写法"，并按语言过一遍。
 
-    **提示词只是请求，所以这里还有两条执行**（和 `features/tag_grouping` 的
+    **提示词只是请求，所以这里还有几条执行**（和 `features/tag_grouping` 的
     `MAX_CLUSTER_SIZE` 同一个道理）：
 
     1. 语言：选英文时，含 CJK 的标签直接丢掉——这正是用户反馈的那个病，而本地
        翻译不了，所以是丢不是改。选中文时**不**丢纯英文的：CRISPR/GWAS 这类
        没有通行中文译名，丢掉等于把有用的标签删了。两边刻意不对称。
-    2. 写法：库里已经有一个只差大小写/空格/连字符的标签时，用**已有那个**
-       （`CRISPR` 已经在用，模型吐 `crispr` 就还打 `CRISPR`，不新建一个）。
+    2. 写法：库里已经有一个只差大小写/空格/连字符/单复数（结尾 s/es）的标签时，
+       用**已有那个**（`CRISPR` 已经在用，模型吐 `crispr` 就还打 `CRISPR`；
+       `biomarker` 已经在用，模型吐 `biomarkers` 也对齐回去，不新建一个）。
        这一条不分语言——它治的是同一个病的另一半。
     3. 停用：对齐到一个**已停用**的标签时，这个名字整个丢掉。停用就是用户说过
        "别用它"，所以 AI 既不该打上它、也不该换个写法把它新建回来。
+    4. 新词数量：对不上任何已有标签的，最多留 `MAX_NEW_TAGS_PER_CALL` 个，
+       超额的按模型给的顺序丢弃——复用已有标签的那些不受这条限制。
     """
     # `include_disabled=True` 是**故意**的，配合下面那条"停用的丢掉"：
     # 用户说过"别用 CRISPR"，那 AI 就不该换个写法（`crispr`）把它新建回来——
     # 不看停用的那些，对齐这一步就看不见 `CRISPR`，于是正好新建一个重复写法。
-    existing = {
-        canonical_tag_key(tag.name): tag
-        for tag in list_tags(db, library_id=library_id, include_disabled=True)
-    }
+    #
+    # 每个已有标签按它的**全部** alias（`canonical_tag_key_aliases`，含单复数
+    # 变体）存进索引，而不是只存它自己的那一个键——这样候选名字不管是单数
+    # 还是复数，只要库里已经有另一种写法，查它自己的 `canonical_tag_key` 都能
+    # 命中。两个标签的 alias 真的撞上时（比如库里 `gas`/`gases` 都是正式标签）
+    # 谁先处理谁占那个 alias，双方各自的精确键不受影响。
+    existing = {}
+    for tag in list_tags(db, library_id=library_id, include_disabled=True):
+        for alias in canonical_tag_key_aliases(tag.name):
+            existing.setdefault(alias, tag)
     aligned: list[str] = []
+    new_count = 0
     for raw in names:
         name = raw.strip()
         if not name:
@@ -404,8 +447,16 @@ def _align_tags(
             if not match.enabled:
                 continue
             name = match.name
-        if name not in aligned:
-            aligned.append(name)
+            if name not in aligned:
+                aligned.append(name)
+            continue
+        # 4. 没对上任何已有标签——真正的新词，收着这道闸。
+        if name in aligned:
+            continue
+        if new_count >= MAX_NEW_TAGS_PER_CALL:
+            continue
+        new_count += 1
+        aligned.append(name)
     return tuple(aligned)
 
 
@@ -758,13 +809,28 @@ def _template_key(template) -> str:
     return f"t{template.id}"
 
 
+MAX_EXISTING_TAGS_IN_PROMPT = 30
+"""「库里已有的标签」提示词那一段最多列这么多个，按挂文献数从高到低——不是
+全列。标签池会随账号使用时间线性变大（本模块自己就是那个增长的来源），全列
+的话这段提示词跟着库一起无限变长（成本、延迟都涨），而且让模型从几百个平铺
+的名字里自己挑"真正该复用的那个"，效果反而不如先只给一份压缩过的高频表：
+这些是库里**已经验证过值得复用**的标签，新词如果和它们里的某一个同义，模型
+更容易注意到；用得少的尾部标签给不给看，对"要不要复用"这个判断贡献很小。
+"""
+
+
 def _existing_tags_block(db: Session, *, library_id: int) -> str:
-    """「库里已有的标签」那一段，拼给 `tag_work` 的提示词用——和
+    """「库里已有的标签」那一段，拼给 `tag_work`/`review_work` 的提示词用——和
     `features/tag_grouping._existing_groups_block` 同一个道理："已经建好的
     东西连名字一起发过去，不然模型永远另起一批近义新名字"。
 
     只列启用的标签（`list_tags` 默认就不含停用的）：停用就是用户说过"别用它"，
     不该被打标签这条路又建议回来——`_align_tags` 对齐那一步也是同一条规则。
+
+    只列最常用的前 `MAX_EXISTING_TAGS_IN_PROMPT` 个（按挂文献数降序，同数再按
+    名字排序保证确定性），不是全列——见 `MAX_EXISTING_TAGS_IN_PROMPT` 的说明。
+    这意味着一个只被用过一次的冷门标签不会被当成"可复用对象"推给模型，但那
+    正是目的：被用过一次的标签本来就不是"大家在复用的那个"。
 
     一个标签都没有时返回空串，而不是"（库里还没有标签）"：那只是多一句模型要
     读的话，而它本来就在做从零打标签。
@@ -772,8 +838,10 @@ def _existing_tags_block(db: Session, *, library_id: int) -> str:
     tags = list_tags(db, library_id=library_id)
     if not tags:
         return ""
-    names = "、".join(tag.name for tag in tags)
-    return f"库里已经在用的标签：\n{names}\n\n"
+    counts = count_works_by_tag(db, library_id=library_id)
+    ranked = sorted(tags, key=lambda tag: (-counts.get(tag.id, 0), tag.name))
+    names = "、".join(tag.name for tag in ranked[:MAX_EXISTING_TAGS_IN_PROMPT])
+    return f"库里已经在用的标签（按常用程度列前 {MAX_EXISTING_TAGS_IN_PROMPT} 个）：\n{names}\n\n"
 
 
 def compile_review_template(
@@ -947,7 +1015,13 @@ def _review_with_profile(
     instruction = _TAG_INSTRUCTIONS.get(language, _TAG_INSTRUCTIONS[DEFAULT_TAG_LANGUAGE])
     prompt = render_jinja(
         _REVIEW_TEMPLATE,
-        {**_describe_work(work), "tag_instruction": instruction, "sections": listing},
+        {
+            **_describe_work(work),
+            "tag_instruction": instruction,
+            "sections": listing,
+            "existing_tags": _existing_tags_block(db, library_id=library_id),
+            "max_new_tags": MAX_NEW_TAGS_PER_CALL,
+        },
     )
     prompt = redact_text(prompt, policy=with_known_values([api_key]))
 
@@ -1113,6 +1187,7 @@ def _tag_with_profile(
         {
             **_describe_work(work), "tag_instruction": instruction, "angles": angles,
             "existing_tags": _existing_tags_block(db, library_id=library_id),
+            "max_new_tags": MAX_NEW_TAGS_PER_CALL,
         },
     )
     prompt = redact_text(prompt, policy=with_known_values([api_key]))

@@ -180,3 +180,40 @@ def test_next_command_surfaces_watch_pattern_to_the_wire(client):
     ).json()
     assert command["op"] == "open_visible"
     assert command["watch_pattern"] == PROXY_PROBE_HOST_PATTERN
+
+
+def test_start_triggers_the_same_download_path_as_the_card_button(client):
+    """面板「下载全文」= `initiate_fulltext_download`，和卡片上「在线查找 PDF」
+    同一条调用。这里用一篇没有 DOI/PMID 的文献，确定性地落到"没有标识符"
+    那条失败分支，不用打桩网络请求就能钉住"扩展这条入口接得对"。"""
+    _register(client, username="extapi3", email="extapi3@example.org")
+    token = _api_token(client)
+    library_url, work_id = _import_one(client, title="No Identifier Here", year=2023)
+
+    response = client.post(
+        "/api/extension/fulltext/start",
+        params={"work_id": work_id},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "failed"
+    assert "DOI/PMID" in body["reason"]
+
+
+def test_start_rejects_work_from_another_account(client):
+    _register(client, username="extapi4", email="extapi4@example.org")
+    _library_url, other_work_id = _import_one(client, title="Not Yours", year=2023)
+    client.post("/logout")
+
+    _register(client, username="extapi5", email="extapi5@example.org")
+    token = _api_token(client)
+
+    response = client.post(
+        "/api/extension/fulltext/start",
+        params={"work_id": other_work_id},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 404

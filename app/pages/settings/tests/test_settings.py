@@ -15,7 +15,10 @@ from caps.bibformats import NAMING_KEYS
 from domain.accounts import verify_password
 from domain.ai_tag_templates import effective_instruction as tag_effective_instruction
 from domain.ai_tag_templates import list_templates as list_tag_templates
+from domain.jobs import claim_next_job
+from features.ai_enrichment import resolve_ai_profile
 from features.mail_delivery import SECURITY_MODES
+from features.tag_grouping import JOB_KIND_PROPOSE, run_propose_job
 
 PASSWORD = "correct-horse-battery-staple"
 
@@ -437,28 +440,42 @@ def test_create_crossref_credential_then_it_shows_in_the_list(client):
 
     response = client.post(
         "/settings/connections/create",
-        data={"source": "crossref", "name": "my-crossref", "mailto": "finn7@example.org"},
+        data={"source": "crossref", "name": "my-crossref", "plain_value": "finn7@example.org"},
     )
     assert response.status_code == 200
     assert "my-crossref" in response.text
-    assert "crossref" in response.text
+    assert "Crossref" in response.text
 
 
-def test_create_pubmed_credential_rejects_mailto(client):
+def test_create_pubmed_credential_rejects_plain_value(client):
     _register(client, username="greta7", email="greta7@example.org")
 
     response = client.post(
         "/settings/connections/create",
-        data={"source": "pubmed", "name": "my-pubmed", "mailto": "nope@example.org"},
+        data={"source": "pubmed", "name": "my-pubmed", "plain_value": "nope@example.org"},
     )
     assert response.status_code == 200
-    assert "不接受 mailto" in response.text
+    assert "没有明文配置项" in response.text
+
+
+def test_create_nih_reporter_credential_needs_no_fields(client):
+    """NIH RePORTER 不需要任何凭据——登记一条只是为了能在同一张卡片上
+    看到/启停它，和 crossref/pubmed 共用同一套管理界面。"""
+    _register(client, username="greta7b", email="greta7b@example.org")
+
+    response = client.post(
+        "/settings/connections/create",
+        data={"source": "nih_reporter", "name": "my-nih-reporter"},
+    )
+    assert response.status_code == 200
+    assert "my-nih-reporter" in response.text
+    assert "NIH RePORTER" in response.text
 
 
 def test_toggle_then_set_default_then_delete(client):
     _register(client, username="hank7", email="hank7@example.org")
     client.post(
-        "/settings/connections/create", data={"source": "crossref", "name": "toggle-me", "mailto": ""}
+        "/settings/connections/create", data={"source": "crossref", "name": "toggle-me", "plain_value": ""}
     )
     index = client.get("/settings")
     connection_id = _connection_id_from_settings(index.text, "toggle-me")
@@ -479,20 +496,20 @@ def test_rotate_pubmed_api_key(client):
     _register(client, username="ivy7", email="ivy7@example.org")
     client.post(
         "/settings/connections/create",
-        data={"source": "pubmed", "name": "rotate-me", "api_key": "first-key"},
+        data={"source": "pubmed", "name": "rotate-me", "secret_value": "first-key"},
     )
     index = client.get("/settings")
     connection_id = _connection_id_from_settings(index.text, "rotate-me")
 
     response = client.post(
         f"/settings/connections/{connection_id}/update",
-        data={"name": "rotate-me", "api_key": "second-key"},
+        data={"name": "rotate-me", "secret_value": "second-key"},
     )
     assert response.status_code == 200
     assert "rotate-me" in response.text
 
 
-def test_updating_a_crossref_credential_rejects_an_api_key(client):
+def test_updating_a_crossref_credential_rejects_a_secret_value(client):
     """★ 填了不属于这个 source 的字段要**照实拒掉**，不能默默忽略。
 
     页面上渲染不出这种组合（编辑面板按 source 只给一个框），所以走到这儿的
@@ -506,28 +523,28 @@ def test_updating_a_crossref_credential_rejects_an_api_key(client):
 
     response = client.post(
         f"/settings/connections/{connection_id}/update",
-        data={"name": "cr-only", "api_key": "whatever"},
+        data={"name": "cr-only", "secret_value": "whatever"},
     )
     assert response.status_code == 200
-    assert "没有 api_key" in response.text
+    assert "没有凭据字段" in response.text
 
 
-def test_updating_a_pubmed_credential_rejects_a_mailto(client):
-    """反过来那一边同理（pubmed 没有 mailto）。"""
+def test_updating_a_pubmed_credential_rejects_a_plain_value(client):
+    """反过来那一边同理（pubmed 没有明文配置项）。"""
     _register(client, username="jett7b", email="jett7b@example.org")
     client.post(
         "/settings/connections/create",
-        data={"source": "pubmed", "name": "pm-only", "api_key": "k"},
+        data={"source": "pubmed", "name": "pm-only", "secret_value": "k"},
     )
     index = client.get("/settings")
     connection_id = _connection_id_from_settings(index.text, "pm-only")
 
     response = client.post(
         f"/settings/connections/{connection_id}/update",
-        data={"name": "pm-only", "mailto": "nope@example.org"},
+        data={"name": "pm-only", "plain_value": "nope@example.org"},
     )
     assert response.status_code == 200
-    assert "没有 mailto" in response.text
+    assert "没有明文配置项" in response.text
 
 
 def _mutation_body(path):
@@ -599,7 +616,7 @@ def _make_source(client, source, name, **extra):
 def test_the_sources_card_is_a_list_with_the_prose_in_the_help_bubble(client):
     """★ §39.A1/A2/F4：一行一条凭据，说明全在 `?` 里，正文里没有 prose。"""
     _register(client, username="src39a", email="src39a@example.org")
-    _make_source(client, "crossref", "甲", mailto="a@example.org")
+    _make_source(client, "crossref", "甲", plain_value="a@example.org")
 
     card = _sources_card(client.get("/settings").text)
 
@@ -638,7 +655,7 @@ def test_only_the_default_source_row_gets_a_star_and_it_reserves_the_button_slot
     """
     _register(client, username="src39c", email="src39c@example.org")
     first = _make_source(client, "crossref", "甲")
-    second = _make_source(client, "pubmed", "乙", api_key="k")
+    second = _make_source(client, "pubmed", "乙", secret_value="k")
     client.post(f"/settings/connections/{first}/set-default")
 
     card = _sources_card(client.get("/settings").text)
@@ -679,7 +696,7 @@ def test_setting_a_crossref_default_does_not_touch_the_pubmed_row(client):
     pubmed 那一行既没有 `★`、也没被动过。"""
     _register(client, username="src39e", email="src39e@example.org")
     cross = _make_source(client, "crossref", "甲")
-    pub = _make_source(client, "pubmed", "乙", api_key="k")
+    pub = _make_source(client, "pubmed", "乙", secret_value="k")
 
     client.post(f"/settings/connections/{cross}/set-default")
     card = _sources_card(client.get("/settings").text)
@@ -697,26 +714,27 @@ def test_setting_a_crossref_default_does_not_touch_the_pubmed_row(client):
 
 
 def test_the_edit_panel_shows_mailto_for_crossref_and_a_key_box_for_pubmed(client):
-    """★ 两个 source 的编辑面板**只渲染属于自己的那个字段**。
+    """★ 每个 source 的编辑面板**只渲染它自己 `SourceSpec` 里真的有的那个
+    字段**。
 
     两个框都摆出来的话，用户会去填不属于这个来源的那一个，然后拿到一句
-    "source='crossref' 没有 api_key"——而那是我们自己引他填的。
+    "source='crossref' 没有凭据字段"——而那是我们自己引他填的。
     """
     _register(client, username="src39f", email="src39f@example.org")
-    cross = _make_source(client, "crossref", "甲", mailto="a@example.org")
-    pub = _make_source(client, "pubmed", "乙", api_key="k")
+    cross = _make_source(client, "crossref", "甲", plain_value="a@example.org")
+    pub = _make_source(client, "pubmed", "乙", secret_value="k")
 
     card = _sources_card(client.get("/settings").text)
     cross_form = _row_of(card, cross).split('class="settings-edit"', 1)[1].split("</form>", 1)[0]
     pub_form = _row_of(card, pub).split('class="settings-edit"', 1)[1].split("</form>", 1)[0]
 
-    assert 'name="mailto"' in cross_form and 'name="api_key"' not in cross_form
-    assert 'name="api_key"' in pub_form and 'name="mailto"' not in pub_form
+    assert 'name="plain_value"' in cross_form and 'name="secret_value"' not in cross_form
+    assert 'name="secret_value"' in pub_form and 'name="plain_value"' not in pub_form
     # source 不给改（换 source = 换一条凭据）
     assert 'name="source"' not in cross_form
-    # mailto 是明文、看得见，所以要回填；key 永远不回填（那个框连 value= 都没有）
+    # 明文字段看得见，所以要回填；凭据字段永远不回填（那个框连 value= 都没有）
     assert "a@example.org" in cross_form
-    key_input = pub_form.split('name="api_key"', 1)[1].split(">", 1)[0]
+    key_input = pub_form.split('name="secret_value"', 1)[1].split(">", 1)[0]
     assert "value=" not in key_input, key_input
 
 
@@ -736,28 +754,28 @@ def test_the_edit_panel_is_collapsed_until_the_url_names_it(client):
     assert "hidden" in opened.split('id="src-new"')[1][:200]
 
 
-def test_a_blank_mailto_clears_it_but_a_blank_key_leaves_it_alone(client):
+def test_a_blank_plain_value_clears_it_but_a_blank_secret_leaves_it_alone(client):
     """★★ 这张卡片的核心不对称，**一条测试同时钉住两边**。
 
-    规则跟着"这个字段回填得回来吗"走：mailto 在页面上看得见，所以把框清空就是
-    "我要去掉它"；api_key 永远看不见，所以框是空的只能是"我没打算改"——否则改
-    一下名字就把 key 弄丢了，而且一点提示都没有。
+    规则跟着"这个字段回填得回来吗"走：明文字段在页面上看得见，所以把框清空就是
+    "我要去掉它"；凭据字段永远看不见，所以框是空的只能是"我没打算改"——否则改
+    一下名字就把凭据弄丢了，而且一点提示都没有。
     """
     _register(client, username="src39h", email="src39h@example.org")
-    cross = _make_source(client, "crossref", "甲", mailto="a@example.org")
-    pub = _make_source(client, "pubmed", "乙", api_key="first-key")
+    cross = _make_source(client, "crossref", "甲", plain_value="a@example.org")
+    pub = _make_source(client, "pubmed", "乙", secret_value="first-key")
 
     # crossref：清空 = 去掉它
-    client.post(f"/settings/connections/{cross}/update", data={"name": "甲", "mailto": ""})
+    client.post(f"/settings/connections/{cross}/update", data={"name": "甲", "plain_value": ""})
     row = _row_of(_sources_card(client.get("/settings").text), cross)
     assert "a@example.org" not in row
     assert "没填" in row
 
-    # pubmed：改名、key 留空 → key 还在（"配好了"是 has_secret 渲染出来的）
-    client.post(f"/settings/connections/{pub}/update", data={"name": "乙改名", "api_key": ""})
+    # pubmed：改名、凭据留空 → 凭据还在（"配好了"是 has_secret 渲染出来的）
+    client.post(f"/settings/connections/{pub}/update", data={"name": "乙改名", "secret_value": ""})
     row = _row_of(_sources_card(client.get("/settings").text), pub)
     assert "乙改名" in row
-    assert "配好了" in row, "key 留空把它弄丢了"
+    assert "配好了" in row, "凭据留空把它弄丢了"
 
 
 def test_saving_an_edit_without_a_name_is_rejected_and_keeps_the_panel_open(client):
@@ -771,7 +789,7 @@ def test_saving_an_edit_without_a_name_is_rejected_and_keeps_the_panel_open(clie
 
     response = client.post(
         f"/settings/connections/{cross}/update",
-        data={"name": "   ", "mailto": ""},
+        data={"name": "   ", "plain_value": ""},
         follow_redirects=False,
     )
 
@@ -785,7 +803,8 @@ def test_saving_an_edit_without_a_name_is_rejected_and_keeps_the_panel_open(clie
 
 def test_the_new_credential_form_is_a_panel_behind_the_plus_button(client):
     """★ §39.E1。新建这一块**两个字段都摆**——source 是在同一个表单里选的，
-    服务端渲染时还不知道选哪个，没法条件渲染。所以标签里写清楚哪个对哪个。"""
+    服务端渲染时还不知道选哪个，没法条件渲染。所以标签里写清楚哪个对哪个
+    （标签文字由 `SourceSpec.label` 动态拼出来，不是硬编码的来源名）。"""
     _register(client, username="src39j", email="src39j@example.org")
 
     card = _sources_card(client.get("/settings").text)
@@ -794,7 +813,8 @@ def test_the_new_credential_form_is_a_panel_behind_the_plus_button(client):
     assert "hidden" in card.split('id="src-new"')[1][:200]
     new_form = card.split('id="src-new"', 1)[1].split("</form>", 1)[0]
     assert 'name="source"' in new_form
-    assert "只有 Crossref" in new_form and "只有 PubMed" in new_form
+    assert 'name="plain_value"' in new_form and 'name="secret_value"' in new_form
+    assert "Crossref" in new_form and "PubMed" in new_form
 
 
 def test_updating_a_credential_rejects_one_from_another_account(client):
@@ -804,7 +824,7 @@ def test_updating_a_credential_rejects_one_from_another_account(client):
 
     _register(client, username="src39l", email="src39l@example.org")
     response = client.post(
-        f"/settings/connections/{cross}/update", data={"name": "抢过来", "mailto": ""}
+        f"/settings/connections/{cross}/update", data={"name": "抢过来", "plain_value": ""}
     )
     assert response.status_code == 404
 
@@ -826,10 +846,13 @@ def _tags_card(html):
 
 
 def _tag_row(card, tag_id):
+    # ★ 匹配到 `class="list-group-item"` 那个引号就停，不取到 `>`：标签这张
+    # 卡片的每一行现在多挂了 `data-tag-*`（供 JS 现场拼「合并到…」下拉用，
+    # 见 `_tag_pool.html`），精确匹配 `...">` 的话这一行永远找不到。
     anchor = f"/settings/tags/{tag_id}/"
     i = card.index(anchor)
-    start = card.rfind('<div class="list-group-item">', 0, i)
-    nxt = card.find('<div class="list-group-item">', i)
+    start = card.rfind('<div class="list-group-item"', 0, i)
+    nxt = card.find('<div class="list-group-item"', i)
     return card[start : nxt if nxt != -1 else len(card)]
 
 
@@ -925,13 +948,18 @@ def test_the_library_picker_is_in_the_card_header_not_on_a_row(client):
 
 
 def test_the_ai_buttons_stay_outside_the_list(client):
-    """★ §39.H4：那两个按钮是对**整个标签池**的动作，不属于任何一行。"""
+    """★ §39.H4：三个 AI 提案按钮是对**整个标签池**的动作，不属于任何一行。
+
+    2026-12-03 从卡片底部挪进标题栏（标签池几百条时翻到最后才点得到），
+    现在排在 `list-group` **之前**，比原来"排在列表后面"更直接地满足
+    "不属于任何一行"——不会被夹在某一行标签的 HTML 里。
+    """
     _register(client, username="tag39d", email="tag39d@example.org")
     _seed_tags(client, "甲")
 
     card = _tags_card(client.get("/settings").text)
 
-    assert card.index("/settings/tags/propose-groups") > card.rindex(
+    assert card.index("/settings/tags/propose-groups") < card.index(
         "list-group list-group-flush"
     )
 
@@ -1155,7 +1183,7 @@ def test_the_tags_card_has_a_bulk_disable_and_delete_toolbar(client):
     assert 'id="tag-bulk-form"' in card
     assert 'action="/settings/tags/bulk"' in card
     row = _tag_row(card, tag_id)
-    assert f'name="tag_ids"' in row
+    assert 'name="tag_ids"' in row
     assert f'value="{tag_id}"' in row
     assert 'form="tag-bulk-form"' in row
 
@@ -1881,11 +1909,39 @@ def test_update_intent_changes_candidate_limit_and_lookback(client):
 
     response = client.post(
         f"/settings/intents/{intent_id}/update",
-        data={"name": "update-me", "question_text": "q2", "candidate_limit": "10", "lookback_days": "3"},
+        data={
+            "name": "update-me", "question_text": "q2", "candidate_limit": "10", "lookback_days": "3",
+            "search_kinds": ["literature"],
+        },
     )
     assert response.status_code == 200
     assert "候选上限 10" in response.text
     assert "回溯 3 天" in response.text
+
+
+def test_update_intent_without_any_search_kind_is_rejected_and_changes_nothing(client):
+    """★ 回归测试：`search_kinds` 校验排在 `candidate_limit`/`lookback_days`
+    后面，之前的实现是"校验一个字段就顺手赋值"，`search_kinds` 校验失败
+    时前面已经校验通过的字段已经写进了 ORM 对象——哪怕整条更新因为异常
+    被拒绝，这次请求后续渲染报错页面时的查询仍然会把那半条更新带进库。
+    `update_intent` 现在先把全部字段校验完才一次性赋值，这里钉住"一个
+    字段没通过，所有字段都不改"。"""
+    _register(client, username="hank11", email="hank11@example.org")
+    client.post("/settings/intents/create", data={"name": "no-kind", "question_text": "q"})
+    index = client.get("/settings")
+    intent_id = _intent_id_from_settings(index.text, "no-kind")
+
+    response = client.post(
+        f"/settings/intents/{intent_id}/update",
+        data={"name": "no-kind", "question_text": "q2", "candidate_limit": "10", "lookback_days": "3"},
+    )
+    assert response.status_code == 200
+    assert "不能是空的" in response.text
+
+    after = client.get("/settings")
+    assert "候选上限 10" not in after.text
+    assert "回溯 3 天" not in after.text
+    assert "q2" not in after.text
 
 
 def test_toggle_then_delete_intent(client):
@@ -2322,7 +2378,11 @@ def test_propose_groups_without_ai_profile_shows_error(client):
 
 
 def test_propose_groups_shows_proposed_cluster(client):
-    """提案**原地渲染**，不重定向——提案不落库，重定向会把它丢掉。"""
+    """提案跑完之后**原地渲染**，不重定向——提案不落库，重定向会把它丢掉。
+
+    路由本身只负责排队（同步校验通过就 303 不了，立刻回一个"排上队了"的
+    占位），真正的提案内容要等 worker（这里手动代跑）跑完之后去
+    `/settings/tags/propose-result/{job_id}` 才能看到。"""
     _register(client, username="sprop2", email="sprop2@example.org")
     work_id = _import_one(client)
     library_url = _library_url(client)
@@ -2332,11 +2392,15 @@ def test_propose_groups_shows_proposed_cluster(client):
     library_id = _tag_library_id_from_settings(client.get("/settings").text)
     _create_ai_profile(client)
 
-    client.app.dependency_overrides[ai_llm_transport_dependency] = lambda: _openai_transport(
-        {"clusters": [{"name": "grouped-tag", "tag_ids": [tag_a, tag_b]}]}
-    )
+    transport = _openai_transport({"clusters": [{"name": "grouped-tag", "tag_ids": [tag_a, tag_b]}]})
 
-    response = client.post("/settings/tags/propose-groups", data={"library_id": library_id})
+    enqueue_response = client.post(
+        "/settings/tags/propose-groups", data={"library_id": library_id, "fragment": "true"}
+    )
+    assert enqueue_response.status_code == 200
+    job_id = _run_queued_propose_job(client, enqueue_response.text, transport=transport)
+
+    response = client.get(f"/settings/tags/propose-result/{job_id}")
 
     assert response.status_code == 200
     assert "AI 分组提案" in response.text
@@ -2364,6 +2428,127 @@ def test_propose_duplicates_shows_proposed_cluster(client):
     assert "AI 重复标签" in response.text
 
 
+def test_propose_simplify_without_ai_profile_shows_error(client):
+    _register(client, username="sprop10", email="sprop10@example.org")
+    _import_one(client)
+    library_id = _tag_library_id_from_settings(client.get("/settings").text)
+
+    response = client.post("/settings/tags/propose-simplify", data={"library_id": library_id})
+
+    assert response.status_code == 200
+    assert "还没有配置可用的 AI 模型连接" in response.text
+
+
+def test_propose_simplify_shows_merge_and_disable_proposals(client):
+    """一次提案里两种东西都要能渲染出来：建议合并的簇 + 建议停用的单条。"""
+    _register(client, username="sprop11", email="sprop11@example.org")
+    work_id = _import_one(client)
+    library_url = _library_url(client)
+    _pad_tag_pool(client, library_url, work_id, "simp")
+    specific_a = _add_tag(client, library_url, work_id, "iranian-patients")
+    specific_b = _add_tag(client, library_url, work_id, "patient-population")
+    vague = _add_tag(client, library_url, work_id, "screening")
+    library_id = _tag_library_id_from_settings(client.get("/settings").text)
+    _create_ai_profile(client)
+
+    transport = _openai_transport(
+        {
+            "merges": [{"name": "patient-population", "tag_ids": [specific_a, specific_b]}],
+            "disables": [{"tag_id": vague, "reason": "太泛，没区分度"}],
+        }
+    )
+
+    enqueue_response = client.post(
+        "/settings/tags/propose-simplify", data={"library_id": library_id, "fragment": "true"}
+    )
+    assert enqueue_response.status_code == 200
+    job_id = _run_queued_propose_job(client, enqueue_response.text, transport=transport)
+
+    response = client.get(f"/settings/tags/propose-result/{job_id}")
+
+    assert response.status_code == 200
+    assert "AI 精简建议" in response.text
+    assert "iranian-patients" in response.text
+    assert "patient-population" in response.text
+    assert "screening" in response.text
+    assert "太泛，没区分度" in response.text
+    assert "确认合并" in response.text
+    assert "确认停用" in response.text
+
+
+def test_propose_simplify_with_nothing_to_simplify_says_so(client):
+    _register(client, username="sprop12", email="sprop12@example.org")
+    work_id = _import_one(client)
+    library_url = _library_url(client)
+    _pad_tag_pool(client, library_url, work_id, "simpempty")
+    library_id = _tag_library_id_from_settings(client.get("/settings").text)
+    _create_ai_profile(client)
+
+    transport = _openai_transport({"merges": [], "disables": []})
+
+    enqueue_response = client.post(
+        "/settings/tags/propose-simplify", data={"library_id": library_id, "fragment": "true"}
+    )
+    assert enqueue_response.status_code == 200
+    job_id = _run_queued_propose_job(client, enqueue_response.text, transport=transport)
+
+    response = client.get(f"/settings/tags/propose-result/{job_id}")
+
+    assert response.status_code == 200
+    assert "没有找到需要精简的标签" in response.text
+
+
+def test_propose_simplify_fragment_returns_only_that_block(client):
+    _register(client, username="sprop13", email="sprop13@example.org")
+    work_id = _import_one(client)
+    library_url = _library_url(client)
+    _pad_tag_pool(client, library_url, work_id, "simpfrag")
+    specific_a = _add_tag(client, library_url, work_id, "iranian-patients")
+    specific_b = _add_tag(client, library_url, work_id, "patient-population")
+    library_id = _tag_library_id_from_settings(client.get("/settings").text)
+    _create_ai_profile(client)
+
+    client.app.dependency_overrides[ai_llm_transport_dependency] = lambda: _openai_transport(
+        {"merges": [{"name": "patient-population", "tag_ids": [specific_a, specific_b]}], "disables": []}
+    )
+
+    response = client.post(
+        "/settings/tags/propose-simplify", data={"library_id": library_id, "fragment": "true"}
+    )
+
+    assert response.status_code == 200
+    assert 'id="tag-simplify-proposals"' in response.text
+    assert '<option value="' not in response.text, "fragment 不该把整页带出来"
+
+
+def test_confirming_a_simplify_disable_proposal_disables_the_tag(client):
+    """提案里「确认停用」按钮指向的那条路由（`toggle_tag_route` 的
+    `fragment=true` 分支）要是真的能停用、而且回的是标签池片段。"""
+    _register(client, username="sprop14", email="sprop14@example.org")
+    work_id = _import_one(client)
+    library_url = _library_url(client)
+    tag_id = _add_tag(client, library_url, work_id, "screening")
+    library_id = _tag_library_id_from_settings(client.get("/settings").text)
+
+    response = client.post(
+        f"/settings/tags/{tag_id}/toggle",
+        data={"library_id": library_id, "enabled": "false", "fragment": "true"},
+    )
+
+    assert response.status_code == 200
+    assert 'id="tag-pool"' in response.text
+    card = _tags_card(client.get("/settings").text)
+    assert "is-off" in _tag_row(card, tag_id)
+
+
+def test_propose_simplify_requires_login(client):
+    response = client.post(
+        "/settings/tags/propose-simplify", data={"library_id": 1}, follow_redirects=False
+    )
+    assert response.status_code == 303
+    assert response.headers["location"] == "/login"
+
+
 def test_propose_groups_fragment_returns_only_that_block(client):
     """★ 页面上的按钮走这条路（`fragment=true`）：只回提案那一块，不整页重渲染。
 
@@ -2379,18 +2564,22 @@ def test_propose_groups_fragment_returns_only_that_block(client):
     library_id = _tag_library_id_from_settings(client.get("/settings").text)
     _create_ai_profile(client)
 
-    client.app.dependency_overrides[ai_llm_transport_dependency] = lambda: _openai_transport(
-        {"clusters": [{"name": "frag-a", "tag_ids": [tag_a, tag_b]}]}
-    )
+    transport = _openai_transport({"clusters": [{"name": "frag-a", "tag_ids": [tag_a, tag_b]}]})
 
-    response = client.post(
+    enqueue_response = client.post(
         "/settings/tags/propose-groups", data={"library_id": library_id, "fragment": "true"}
     )
+    assert enqueue_response.status_code == 200
+    assert 'id="tag-groups-proposals"' in enqueue_response.text
+    # 排队那一刻的占位也不是整页：没有 <html>，也没有别的卡片
+    assert "<html" not in enqueue_response.text
+    assert "浏览器扩展" not in enqueue_response.text
+
+    job_id = _run_queued_propose_job(client, enqueue_response.text, transport=transport)
+    response = client.get(f"/settings/tags/propose-result/{job_id}")
 
     assert response.status_code == 200
-    assert '<div id="tag-proposals">' in response.text
     assert "frag-a" in response.text and "frag-b" in response.text
-    # 不是整页：没有 <html>，也没有别的卡片
     assert "<html" not in response.text
     assert "浏览器扩展" not in response.text
 
@@ -3088,6 +3277,38 @@ def _tag_account_id(client, username: str) -> int:
         gen.close()
 
 
+def _run_queued_propose_job(client, response_text, *, transport):
+    """手动把 propose 路由刚排进队列的那条 job 跑完。
+
+    测试环境没有真的 worker 进程在转，这里代它做 `app/worker/loop.py` +
+    `app/worker/registry.py` 的 `_run_tag_grouping_propose` 做的事：从响应
+    （带 `data-pending-job-id` 的那个片段）里挖出 job_id，用
+    `claim_next_job` 把它从 `queued` 抢成 `running`（`run_propose_job` 结尾
+    会切到 `succeeded`/`failed`，这条边只在 `running` 下合法，跳过抢占这
+    一步会在那里炸 `InvalidTransition`），解析 `connection_id` 对应的 AI
+    连接，再调 `run_propose_job`。调用方随后应该去
+    `/settings/tags/propose-result/{job_id}` 取真正的结果，不是看这次
+    enqueue 的响应——enqueue 的响应只是"排上队了"那一刻的占位。"""
+    match = re.search(r'data-pending-job-id="(\d+)"', response_text)
+    assert match is not None, f"响应里没有排队中的 job id：{response_text}"
+    job_id = int(match.group(1))
+
+    gen = _tag_session(client)
+    session = next(gen)
+    try:
+        job = claim_next_job(session, kinds=[JOB_KIND_PROPOSE], worker_id="test", lease_seconds=3600)
+        assert job is not None and job.id == job_id, f"没抢到预期的 job（抢到的是 {job!r}）"
+        provider, model, base_url, api_key = resolve_ai_profile(session, job.payload["connection_id"])
+        run_propose_job(
+            session, job, provider=provider, model=model, api_key=api_key, base_url=base_url,
+            transport=transport, resolve=lambda host: ["93.184.216.34"],
+        )
+        session.commit()
+    finally:
+        gen.close()
+    return job_id
+
+
 def _tag_template_ids(client, username: str) -> list[int]:
     gen = _tag_session(client)
     session = next(gen)
@@ -3506,7 +3727,7 @@ def test_saving_something_comes_back_to_the_same_tab(client):
     ).headers["location"].endswith("#naming")
     assert client.post(
         "/settings/connections/create",
-        data={"source": "crossref", "name": "甲", "mailto": "a@b.c"},
+        data={"source": "crossref", "name": "甲", "plain_value": "a@b.c"},
         follow_redirects=False,
     ).headers["location"].endswith("#sources")
     assert client.post(
@@ -3760,7 +3981,7 @@ def test_a_handwritten_query_shows_as_the_one_in_use(client):
         f"/settings/intents/{intent_id}/update",
         data={
             "name": "覆盖", "question_text": "q", "candidate_limit": "40",
-            "lookback_days": "7", "query_override": "title:foo",
+            "lookback_days": "7", "query_override": "title:foo", "search_kinds": ["literature"],
         },
     )
     card = _intents_card(client.get("/settings").text)
@@ -4292,21 +4513,23 @@ def test_the_two_kinds_of_proposal_post_to_different_routes(client):
     library_id = _tag_library_id_from_settings(client.get("/settings").text)
     _create_ai_profile(client)
 
-    client.app.dependency_overrides[ai_llm_transport_dependency] = lambda: _openai_transport(
-        {"clusters": [{"name": "一组", "tag_ids": [tag_a, tag_b]}]}
-    )
+    transport = _openai_transport({"clusters": [{"name": "一组", "tag_ids": [tag_a, tag_b]}]})
 
-    groups = client.post(
+    groups_enqueue = client.post(
         "/settings/tags/propose-groups", data={"library_id": library_id, "fragment": "true"}
-    ).text
+    )
+    groups_job_id = _run_queued_propose_job(client, groups_enqueue.text, transport=transport)
+    groups = client.get(f"/settings/tags/propose-result/{groups_job_id}").text
     assert 'action="/settings/tag-groups/apply"' in groups
     assert "确认分组" in groups
     assert "不可逆" not in groups            # 分组不毁任何东西，别拿合并那套话吓人
     assert "/settings/tags/merge" not in groups
 
-    dups = client.post(
+    dups_enqueue = client.post(
         "/settings/tags/propose-duplicates", data={"library_id": library_id, "fragment": "true"}
-    ).text
+    )
+    dups_job_id = _run_queued_propose_job(client, dups_enqueue.text, transport=transport)
+    dups = client.get(f"/settings/tags/propose-result/{dups_job_id}").text
     assert 'action="/settings/tags/merge"' in dups
     assert "确认合并" in dups
     assert "不可逆" in dups
@@ -4936,7 +5159,8 @@ def test_every_settings_card_has_a_help_bubble_in_its_header(client):
 
     starts = [m.start() for m in re.finditer(r'<div class="card[^"]*" id="[-a-z]+" data-tab=', page)]
     # 2026-11-10：加了「AI 标签模板」那张卡片（⑧.6），12 → 13。
-    assert len(starts) == 13, f"卡片数变了（{len(starts)}）——这条测试要跟着改"
+    # 2026-12-04：加了「Telegram 目的地」「Telegram 命令机器人」两张卡片（⑩.⑥.1），13 → 15。
+    assert len(starts) == 15, f"卡片数变了（{len(starts)}）——这条测试要跟着改"
     bounds = starts[1:] + [page.index("<script>", starts[-1])]
     for start, end in zip(starts, bounds, strict=True):
         card = page[start:end]

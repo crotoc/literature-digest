@@ -1,7 +1,9 @@
 # adapters/sources
 
-按标识符（DOI / PMID）查文献元数据的可插拔适配器：`crossref.py`（Crossref
-REST API）、`pubmed.py`（NCBI E-utilities `esummary`）。v1 只做这两个。
+按标识符（DOI / PMID）查文献元数据、或按关键词搜索候选的可插拔适配器：
+`crossref.py`（Crossref REST API）、`pubmed.py`（NCBI E-utilities
+`esummary`）、`nih_reporter.py`（NIH RePORTER，查的不是文献，是 NIH 资助
+项目——2026-11-29 补的，见下面单独一节）。
 
 ## 为什么返回 `caps.bibformats.Record`，不是自己发明的 DTO
 
@@ -20,13 +22,13 @@ REST API）、`pubmed.py`（NCBI E-utilities `esummary`）。v1 只做这两个�
 这两类情况调用方需要能区分："没查到"可以直接告诉用户"没找到"，"查询失败"
 应该重试或者报错给用户"稍后再试"。
 
-## 两个适配器彼此独立、互不知道对方存在
+## 三个适配器彼此独立、互不知道对方存在
 
-按三层判定标准（"可插拔、同类多实现、删一个其余全绿"），`crossref.py` 和
-`pubmed.py` 是同一类（`adapters/sources/`）下的两个独立实现，互不 import，
-各自定义自己的异常类型（`CrossrefError`/`PubMedError`，不共享基类）——删掉
-任意一个，另一个和它自己的测试完全不受影响（`scripts/lint.sh` 规则 7 会
-验证这一点）。
+按三层判定标准（"可插拔、同类多实现、删一个其余全绿"），`crossref.py`/
+`pubmed.py`/`nih_reporter.py` 是同一类（`adapters/sources/`）下的三个独立
+实现，互不 import，各自定义自己的异常类型（`CrossrefError`/`PubMedError`/
+`NihReporterError`，不共享基类）——删掉任意一个，其余和它们自己的测试
+完全不受影响（`scripts/lint.sh` 规则 7 会验证这一点）。
 
 ## 真正的 HTTP 请求全部走 `caps/httpfetch.fetch()`
 
@@ -41,7 +43,29 @@ REST API）、`pubmed.py`（NCBI E-utilities `esummary`）。v1 只做这两个�
 "带上身份信息换更宽松限速"约定，来自调用方从 `domain/connections` 的
 `source_credential` 连接读出来的配置——本模块不知道、也不关心这些值从哪来。
 
-## 两个数据源各自的取舍
+## NIH RePORTER 是另一种东西，不是"第三个文献数据源"
+
+`nih_reporter.py` 查的是 NIH **资助项目**，不是能引用的出版物——没有
+DOI/PMID，`Record.item_type` 固定是 `"grant"`（`ITEM_TYPES` 2026-11-29
+新增）。之所以仍然放进 `adapters/sources/`、复用同一个 `Record` 返回类型
+和 `search()` 签名形状，是因为调用方（`features/discovery`）要的就是
+"给一段关键词、吐一批候选"这件事，候选是论文还是项目对那一层的编排逻辑
+没有区别——区别只在 `Record.item_type`，下游 `import_parsed_records` 已经
+认这个字段，不需要给"项目候选"单独开一条处理路径。
+
+- 不需要凭据/API key（公开政府数据），`search()`/`check()` 都不收身份
+  信息参数，和 crossref 的 `mailto`/pubmed 的 `api_key` 不是同一类可选项。
+- `query` 直接复用 `features/query_planner` 给 crossref/pubmed 编译出来的
+  同一条布尔检索式（RePORTER 的 `advanced_text_search` 认的写法和
+  `query.bibliographic` 够接近），不单独编译一条"RePORTER 专用"检索式。
+- 日期过滤用的是 `award_notice_date`（批文日期），不是"发表日期"——项目
+  本来就没有发表日期，这是概念上最接近的字段。
+- `principal_investigators` 整段存进 `Person.literal`（机构/多人署名同一
+  处理方式），不拆 family/given——PI 姓名没有"论文作者"那种规范拆分惯例。
+- 承接机构名（`organization.org_name`）借 `Record.publisher` 字段放，不是
+  真的"出版方"，只是这个字段语义上最接近"这是谁的项目"。
+
+## 两个文献数据源各自的取舍
 
 ### crossref.py
 
@@ -80,8 +104,8 @@ REST API）、`pubmed.py`（NCBI E-utilities `esummary`）。v1 只做这两个�
 
 | 没做的事 | 原因 |
 |---|---|
-| `adapters/sources/nih_reporter.py` | 计划里是 E3 阶段才做，不在 v1 范围 |
 | PubMed 用 `efetch` 拿完整 XML（含拆分好的作者 given/family、完整摘要） | v1 用 `esummary` 够用；真要换成 `efetch`，这是整个 `pubmed.py` 内部实现的事，不影响 `Record` 这个对外契约 |
 | Crossref 完整 JATS abstract 解析（保留格式、处理嵌套标签） | 简单正则剥离够用；真要做，属于可以后续加强的内部实现细节，不影响对外签名 |
 | 批量查询（一次查多个 DOI/PMID） | 两边 API 都支持批量接口，但 v1 的 `features/metadata_lookup` 调用量级不需要；要加是新增一个函数，不改现有签名 |
 | 对结果做缓存 | 缓存策略属于 `features/metadata_lookup` 的职责，不下沉到这层 |
+| NIH RePORTER 翻页 / 按 PI 姓名精确检索（而不是整段关键词） | 和 crossref/pubmed 的 `search()` 一样只取第一页；按姓名精确检索要用 RePORTER 的 `pi_names` 字段级查询，这次只用 `advanced_text_search` 整段关键词，足够支撑"按研究主题找项目" |

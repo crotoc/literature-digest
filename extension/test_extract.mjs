@@ -25,7 +25,6 @@ import {
   deproxifiedUrl,
   publisherRulesFor,
   canSolveChallenge,
-  clearanceUsableInBackground,
   shouldSolveInBackground,
   looksLikeTransientInterstitial,
   elsevierPdfUrl,
@@ -79,6 +78,36 @@ test("Wiley：/doi/pdf/ 要在候选里补一条 /doi/pdfdirect/ 并排在前面
   );
 });
 
+test("found_pdf_links：正文里提到的无关第三方 PDF 链接要靠域名挡住", () => {
+  // 真实撞到的 bug（work 1530，Pushpakom 那篇药物重定位综述）：文章正文讨论的
+  // 某个药物，引了药监局产品说明书 PDF，单看"以 .pdf 结尾"完全合法，跟文章
+  // 本身毫无关系——文件名上也看不出"补充材料"这类信号，只有域名能拦住它。
+  const got = extractFromHtml(
+    thickPage(
+      '<a href="https://example.org/real.pdf">Download PDF</a>' +
+      '<a href="https://www.ema.europa.eu/documents/product-information/' +
+      'ketoconazole-hra-epar-product-information_en.pdf">product label</a>'
+    ),
+    BASE
+  );
+  assert.ok(got.found_pdf_links.includes("https://example.org/real.pdf"));
+  assert.ok(!got.found_pdf_links.some((u) => u.includes("ema.europa.eu")));
+});
+
+test("found_pdf_links：href 里带补充材料命名约定（mmc/moesm/supplement）的候选不收", () => {
+  const got = extractFromHtml(
+    thickPage(
+      '<a href="https://example.org/real.pdf">Download PDF</a>' +
+      '<a href="https://example.org/mmc1.pdf">Download</a>' +
+      '<a href="https://example.org/NIHMS123456-supplement-supp_table1.pdf">Download</a>'
+    ),
+    BASE
+  );
+  assert.ok(got.found_pdf_links.includes("https://example.org/real.pdf"));
+  assert.ok(!got.found_pdf_links.some((u) => u.includes("mmc1")));
+  assert.ok(!got.found_pdf_links.some((u) => u.includes("supplement")));
+});
+
 test("验证码：标题是那句话就算，不管页面厚不厚", () => {
   const got = extractFromHtml(
     thickPage("<p>whatever</p>").replace("<title>An Article</title>", "<title>Just a moment...</title>"),
@@ -111,6 +140,26 @@ test("验证码：薄页面 + 挑战词 = 算", () => {
 test("验证码：挑战页的标志性标记（challenge-form / turnstile iframe）", () => {
   const got = extractFromHtml(thickPage('<form id="challenge-form"></form>'), BASE);
   assert.equal(got.has_captcha, true, "标记命中不受页面厚薄影响");
+});
+
+test("★★ Cloudflare Turnstile 真渲染出来才算——不是整页随便哪儿提过那个域名就算（work 964 实跑撞过的反例）", () => {
+  // 真实案例：Ovid 一篇正常长文章（Cdk5 and aberrant cell cycle activation...），
+  // 页面某个和这篇文章无关的分析/表单组件把 Turnstile 的加载脚本地址写进了一段
+  // JSON 配置里，域名字符串确实出现了，但没有任何验证码挂件真的渲染在页面上。
+  // 旧写法（整页扫 `challenges.cloudflare.com` 子串）会把这个 JSON 配置误判成
+  // "有验证码在挡路"，PDF 候选链接都没抽就放弃了。
+  const jsonConfigOnly = thickPage(
+    '<script>var cfg={"captchaProps":{"cfTurnstileCaptchaScript":' +
+      '"https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit"}};</script>'
+  );
+  const got = extractFromHtml(jsonConfigOnly, BASE);
+  assert.equal(got.has_captcha, false, "域名只是在某段配置字符串里被提到过，不该判成有验证码");
+});
+
+test("★ Cloudflare Turnstile 挂件真渲染出来时仍然要认得出（不是厚页面就放过）", () => {
+  const realWidget = thickPage('<div class="cf-turnstile" data-sitekey="x"></div>');
+  const got = extractFromHtml(realWidget, BASE);
+  assert.equal(got.has_captcha, true, "挂件容器真的渲染出来，哪怕页面很厚也要认得出");
 });
 
 test("★★ 页头那个常驻的登录链接**不算**要机构登录（2026-11-03 翻过来的）", () => {
@@ -892,23 +941,22 @@ test("★★ ⑨.a：cra 报 interactive，于是后台一次都不试（检测�
   );
 });
 
-test("★★ ⑨.b：清关 cookie 已经有效也不该替 ElsevierCra 再试一次（同一条 §96 事实，另一个闸）", () => {
-  // `shouldSolveInBackground` 挡的是"非交互式自动解"那条路；"清关 cookie 早就
-  // 有效，隐形标签页去赌一把"是另一条路（`trySolveInteractiveWithExistingClearance`），
-  // 闸换了但事实是同一条——两处都不该为 ElsevierCra 去等那趟注定落空的尝试。
-  assert.equal(clearanceUsableInBackground("ElsevierCra"), false,
-               "§96：哪怕 cookie 已经有效，SW 发的 fetch 一样读不到它的放行");
-  assert.equal(clearanceUsableInBackground("Cloudflare"), true, "对照：没有这条限制的家照旧可以试");
-  assert.equal(clearanceUsableInBackground(null), false);
-  assert.equal(clearanceUsableInBackground("BotCheck"), false, "表里没有的家名一律当作不可用");
+test('★★ ⑨.b：ElsevierCra 不该被单独挡住"清关 cookie 已经有效，试一次隐形标签页"这条路（2026-11-24 撤回）', () => {
+  // 一度对这一家加过 `swFetchIgnoresClearance` 之类的标记，单独禁用了
+  // `trySolveInteractiveWithExistingClearance` 这条路——理由（§96）测的是"原地
+  // 重取同一个还没跳转的挑战入口地址"，但 `trySolveInteractiveWithExistingClearance`
+  // 实际做的是"等标签页自己跳转、取跳转后的新地址"，不是同一件事。用户实测过
+  // 这家在清关 cookie 有效期内本来就能这样自动成功，禁用是错的，已撤回：
+  // 这家和其它家一样，只要在 `CHALLENGE_COOKIES` 表里就值得试，没有第二道闸。
+  assert.ok(canSolveChallenge("ElsevierCra"), "还在表里，没被摘掉");
 });
 
-test("★ ⑨.b：background.js 真的在用这道闸，不是用回了 canSolveChallenge（结构断言）", async () => {
+test("★ ⑨.b：background.js 走的是 canSolveChallenge，不是某个只对 ElsevierCra 收紧过的闸（结构断言）", async () => {
   const { readFile } = await import("node:fs/promises");
   const src = await readFile(new URL("./background.js", import.meta.url), "utf-8");
   const flat = src.replace(/\s+/g, " ");
-  assert.ok(flat.includes("challenge_mode === CHALLENGE_MODES.INTERACTIVE && clearanceUsableInBackground(observation.challenge_type)"),
-            "清关 cookie 已经有效这条路没有换成按 §96 事实收紧的闸，ElsevierCra 会白等 7.5 秒");
+  assert.ok(flat.includes("challenge_mode === CHALLENGE_MODES.INTERACTIVE && canSolveChallenge(observation.challenge_type)"),
+            "清关 cookie 已经有效这条路没有用 canSolveChallenge，可能又把 ElsevierCra 单独挡住了");
 });
 
 test("别家确认非交互式的关照旧后台解——这道闸按住的是要人点的和说不准的那两种", () => {

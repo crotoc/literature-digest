@@ -27,6 +27,17 @@ reports`（E4）展示结果后用户的显式选择，不是 intent 定义时�
 编译，直接拿它当查询——`features/query_planner` 自己决定什么时候读这个
 字段、什么时候调 LLM，这个模块只负责存。
 
+## `search_kinds`：这个意图要跑哪些"搜索类型"
+
+`intents.search_kinds`（逗号分隔字符串，比如 `"literature,grant"`，默认
+`"literature"`）决定这个意图跑哪些数据源——`literature` 对应
+Crossref+PubMed（查论文），`grant` 对应 NIH RePORTER（查资助项目）。
+`SEARCH_KINDS` 这个 frozenset 只是"合法取值有哪些"，`domain/intents`
+**不知道**每个值具体对应哪几个 adapter、产出什么 `item_type`——那张
+展开表在 `features/discovery/service.py` 的 `_SEARCH_KIND_SOURCES`，和
+`IntentSeen.source` 的"这个模块不认识具体来源的含义"是同一条刻意无知
+的纪律。
+
 ## 为什么发现运行记录（`discovery_runs`）单独一张表
 
 一次"发现"是对多个数据源（Crossref/PubMed/…）各查一遍、算出"这次新发现
@@ -59,7 +70,7 @@ source_id)` 唯一）。`features/discovery` 每次查完数据源，先用
 
 ```python
 # 研究意图
-create_intent(db, *, account_id, name, question_text, candidate_limit=40, lookback_days=7, query_override=None) -> IntentDTO
+create_intent(db, *, account_id, name, question_text, candidate_limit=40, lookback_days=7, query_override=None, search_kinds=("literature",)) -> IntentDTO
 get_intent(db, intent_id) -> IntentDTO                              # 不存在抛 IntentNotFound
 update_intent(db, intent_id, **fields) -> IntentDTO                 # 部分更新，未传的字段不变
 delete_intent(db, intent_id) -> None                                 # 级联删版本/运行记录/候选/去重标记

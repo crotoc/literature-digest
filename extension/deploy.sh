@@ -22,7 +22,7 @@ VPS_EXT=/root/myscript/config/vpsconfig/literature-digest-v2/extension
 SRC=${LD_EXT_SRC:-$VPS_EXT}
 # 推到 VPS 的 extension/ 的全部文件（含开发期的生成器/单测/部署脚本——用户下载的
 # ZIP 里不会有它们，features/extension_dist 自己会按同样的前缀规则排掉）。
-FILES="background.js cs-wakeup.js extract.js publisher_rules.js gen_publisher_rules.py test_extract.mjs test_publisher_rules.mjs manifest.json options.html options.js icon.png README.md deploy.sh deploy_permissions.py deploy_reload_logged_in_chrome.py"
+FILES="background.js cs-panel.js cs-wakeup.js extract.js publisher_rules.js gen_publisher_rules.py test_extract.mjs test_publisher_rules.mjs manifest.json options.html options.js popup.html popup.js icon.png README.md deploy.sh deploy_permissions.py deploy_reload_logged_in_chrome.py"
 
 # 装进容器 /tmp/ld-extension 的只是运行时那几个。
 # ★ 从 FILES **减**出来，不再手抄第二份清单：以前这里是一份独立的硬编码列表，

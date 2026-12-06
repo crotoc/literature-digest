@@ -19,6 +19,7 @@
 | `routes_import.py` | 导入（工具栏 ＋Add 弹层提交，回片段） |
 | `routes_batch.py` | 批量操作分发 |
 | `routes_share.py` | 公开分享链接：从选中铸一条、撤销 |
+| `routes_chat.py` | AI 聊文献：单篇独立页面，历史/当前/新建会话 + 发消息 |
 
 拆之前这些全在一个 2060 行的 `page.py` 里（32 条路由、52 个顶层函数）。
 
@@ -139,6 +140,12 @@ docstring）。
 
 URL 用 `/l/<name-slug>-<id>/`——只认尾部数字 id，slug 前缀纯装饰，不校验
 是否和库名匹配（库改名后旧链接依然能打开，不需要重定向）。
+
+本增量加了"AI 聊文献"（E6 第二期，`routes_chat.py`）：卡片 AI 区新按钮是
+普通链接，跳到独立页面（不是卡片内嵌面板）——这个项目没有 modal 组件，
+而聊天需要的历史会话列表+长对话+输入框的空间需求和卡片网格固定宽度不一样。
+会话按账号私有。这个模块组合了 `features.pdf_index`（建索引）和
+`features.ai_chat`（问答），两个 feature 互不认识，组合只能发生在这一层。
 """
 from fastapi import APIRouter
 
@@ -146,6 +153,7 @@ from app.pages.library import (
     page,
     routes_attachments,
     routes_batch,
+    routes_chat,
     routes_export,
     routes_folders,
     routes_fulltext,
@@ -172,6 +180,7 @@ for _module in (
     routes_import,
     routes_batch,
     routes_share,
+    routes_chat,
 ):
     router.include_router(_module.router)
 

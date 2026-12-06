@@ -6,7 +6,6 @@ from features.discovery.contract import (
     IntentDisabled,
     NoReadyQuery,
     run_discovery,
-    run_due_intents,
 )
 
 __all__ = [
@@ -15,5 +14,4 @@ __all__ = [
     "IntentDisabled",
     "NoReadyQuery",
     "run_discovery",
-    "run_due_intents",
 ]

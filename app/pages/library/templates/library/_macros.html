@@ -34,6 +34,14 @@
     <span>{{ count }}</span>
   </div>
 {% endmacro %}
+{#- 卡片上贴的标签名字——点一下 = 在**当前筛选基础上再加**这一个标签
+    （和侧栏那个点标签不一样：侧栏是 `?view=all&tag_ids=X` 整个重置，这里
+    是 2026-11-24 用户明确要的"追加"，所以借 `filter_qs()` 把 view/排序/
+    已有筛选原样带上，只在末尾多挂一个 `tag_ids`）。已经在筛选里的标签再点
+    一次是无害的重复 query 参数，AND 交集不受重复项影响
+    （`_compile_filter_work_ids` 按 set 取交集），不值得为这个加一条分支。 -#}
+{% macro tag_filter_link(tag) %}<a href="?view={{ view }}&sort_by={{ sort_by }}&sort_dir={{ sort_dir }}{{ filter_qs() }}&tag_ids={{ tag.id }}{% if facet %}&facet={{ facet }}{% endif %}{% if item_type %}&item_type={{ item_type }}{% endif %}"
+   title="只看带「{{ tag.name }}」这个标签的文献（在当前筛选基础上再加一条）">{{ tag.name }}</a>{% endmacro %}
 {#- 规则本体在 `app/shell/people.display_name`，在 `app/main.py` 里注册成
     `author_name` 过滤器。宏保留是因为调用点都在用它（签名不变），但**规则只有
     一个住处**——待处理栈那个 popup 要在服务端拼同一行字，拿不到 Jinja 宏。 -#}

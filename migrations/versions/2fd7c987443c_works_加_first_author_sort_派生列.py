@@ -19,11 +19,10 @@ Create Date: 2026-10-19 11:00:33.414708
 """
 import json
 
-from alembic import op
 import sqlalchemy as sa
+from alembic import op
 
 from caps.bibformats import Person, first_author_sort_key
-
 
 revision = '2fd7c987443c'
 down_revision = '5fff76785273'

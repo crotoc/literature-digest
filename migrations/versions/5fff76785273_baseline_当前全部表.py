@@ -30,9 +30,8 @@ Create Date: 2026-10-17
 `init_db()`（create_all）**仍然留着**给测试和全新的开发库用——它和迁移是
 两条路通向同一个 schema，上面那个比对脚本就是防止这两条路漂移的。
 """
-from alembic import op
 import sqlalchemy as sa
-
+from alembic import op
 
 revision = '5fff76785273'
 down_revision = None

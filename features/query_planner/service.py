@@ -40,6 +40,8 @@ crossref.search`/`adapters.sources.pubmed.search` 的 `query`/`term`
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -141,3 +143,102 @@ def compile_intent_query(
         db, intent_id=intent_id, query_json={"query": query, "rationale": result.rationale},
         source="ai", model=model, status="ready",
     )
+
+
+# ── 候选相关性判断（intent-pipeline-rebuild 新增）──────────────────────────
+#
+# `features/ai_enrichment.review_work` 是模板驱动的自由文本点评，没有结构化
+# 的"该不该导入"信号——老设计里 `ReportItem.recommend` 那套结构化分数挂在
+# 从没接线的 `domain/reports` 上，不能直接复用。这里单独加一次**结构化**的
+# 判断，只回答"这篇候选和这条 intent 相关吗"，和 `review_work` 的点评内容
+# 是两件事：候选先过这一道闸才会被导入成 work，导入之后库里展示的点评仍然
+# 走 `review_work`（用户自己配的模板），不受这里影响。
+
+
+class RelevanceJudgeFailed(RuntimeError):
+    """判相关性这次 LLM 调用失败了（网络/额度/返回格式）。
+
+    不像 `compile_intent_query` 把失败落成一条 `status="failed"` 的历史
+    记录——相关性判断没有自己的持久化实体，调用方是 `app/worker` 里跑
+    这条流水线的 job handler，捞到这个异常就该让**这一条候选**留在
+    `candidates` 表里不删（下一轮/重试再判），不能当成"判定不相关"悄悄
+    吞掉：那样会把一次临时的 API 故障变成一次永久丢失的候选。
+    """
+
+
+@dataclass(frozen=True)
+class RelevanceResult:
+    relevant: bool
+    reason: str
+
+
+class _RelevanceModel(BaseModel):
+    relevant: bool
+    reason: str
+
+
+_RELEVANCE_SYSTEM_PROMPT = (
+    "你是一个帮研究者判断一篇文献是否值得关注的助手。"
+    "给定一条研究关注点和一篇候选文献的标题/摘要，判断这篇文献和这条关注点"
+    "是否足够相关、值得收进文献库。只回答 relevant（true/false）和一句简短"
+    "的中文理由，不要输出任何解释性文字之外的内容。摘要缺失时只凭标题判断，"
+    "判断不确定时倾向 relevant=false（宁可漏掉，不要把不相关的也收进来）。"
+)
+_RELEVANCE_PROMPT_TEMPLATE = (
+    "研究关注点：{{ question }}\n\n"
+    "候选文献标题：{{ title }}\n"
+    "候选文献摘要：{{ abstract }}"
+)
+
+
+def judge_relevance(
+    db: Session,
+    *,
+    intent_id: int,
+    candidate_title: str | None,
+    candidate_abstract: str | None,
+    provider: str,
+    model: str,
+    api_key: str,
+    base_url: str | None = None,
+    transport=None,
+    resolve=None,
+) -> RelevanceResult:
+    """判一条候选和某个 intent 相不相关。`provider`/`model`/`api_key`/
+    `base_url` 由调用方解析好再传入，理由同 `compile_intent_query`。
+
+    结构化输出，不解析自由文本；LLM 调用失败直接抛 `RelevanceJudgeFailed`，
+    不像 `compile_intent_query` 那样落一条"失败"记录——见该异常的 docstring。
+    """
+    _validate_provider(provider)
+    intent = get_intent(db, intent_id)
+
+    prompt = render_jinja(
+        _RELEVANCE_PROMPT_TEMPLATE,
+        {
+            "question": intent.question_text,
+            "title": candidate_title or "（无标题）",
+            "abstract": candidate_abstract or "（无摘要）",
+        },
+    )
+    kwargs: dict[str, object] = {
+        "response_model": _RelevanceModel,
+        "messages": [{"role": "user", "content": prompt}],
+        "model": model,
+        "api_key": api_key,
+        "system": _RELEVANCE_SYSTEM_PROMPT,
+    }
+    if base_url:
+        kwargs["base_url"] = base_url
+    if transport is not None:
+        kwargs["transport"] = transport
+    if resolve is not None:
+        kwargs["resolve"] = resolve
+
+    try:
+        result = _PROVIDER_FNS[provider](**kwargs)
+    except _PROVIDER_ERRORS as exc:
+        raise RelevanceJudgeFailed(str(exc)) from exc
+
+    reason = result.reason.strip() or "（模型没给理由）"
+    return RelevanceResult(relevant=result.relevant, reason=reason)

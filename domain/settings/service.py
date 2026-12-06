@@ -199,3 +199,14 @@ def list_account_settings(
         stmt = stmt.where(AccountSetting.module == module)
     stmt = stmt.order_by(AccountSetting.module, AccountSetting.key)
     return [_account_dto(row) for row in db.scalars(stmt)]
+
+
+def list_account_ids_with_setting(db: Session, *, module: str, key: str) -> list[int]:
+    """哪些账号在账号级设过 `module.key`（不论值是什么）。给后台进程（命令机器人）
+    枚举「有谁配过我」用——账号级设置本来只能按账号查，进程没有"当前账号"。"""
+    stmt = (
+        select(AccountSetting.account_id)
+        .where(AccountSetting.module == module, AccountSetting.key == key)
+        .order_by(AccountSetting.account_id)
+    )
+    return list(db.scalars(stmt))

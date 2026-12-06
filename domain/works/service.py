@@ -14,7 +14,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
-from sqlalchemy import String, and_, func, or_, select
+from sqlalchemy import String, and_, exists, func, or_, select
 from sqlalchemy.orm import Session
 
 from caps.bibformats import ITEM_TYPES, Person, authors_search_text, first_author_sort_key
@@ -478,9 +478,26 @@ def _term_condition(term: Term):
     # 对不齐就炸（`test_every_searchable_field_has_a_column_mapping` 钉着）。
     names = _UNQUALIFIED_COLUMNS if term.field is None else _SEARCH_FIELD_COLUMNS[term.field]
     pattern = f"%{_escape_like(term.text)}%"
-    return or_(
-        *(func.coalesce(getattr(Work, name), "").ilike(pattern, escape="\\") for name in names)
-    )
+    conditions = [
+        func.coalesce(getattr(Work, name), "").ilike(pattern, escape="\\") for name in names
+    ]
+    if term.field is None:
+        # PMID/DOI 不是 Work 上的列，存在 work_identifiers 这张附属表里
+        # （domain/works/models.py 的 WorkIdentifier）。不带字段限定的搜索框
+        # 粘一个 PMID 进去是常见操作，用户不会去打 `pmid:`——漏了这条件之前
+        # 会直接 0 条结果，看起来像"搜索坏了"。
+        conditions.append(
+            exists(
+                select(WorkIdentifier.id).where(
+                    WorkIdentifier.work_id == Work.id,
+                    or_(
+                        WorkIdentifier.value.ilike(pattern, escape="\\"),
+                        WorkIdentifier.value_norm.ilike(pattern, escape="\\"),
+                    ),
+                )
+            )
+        )
+    return or_(*conditions)
 
 
 def _apply_search(stmt, search: SearchQuery | None):

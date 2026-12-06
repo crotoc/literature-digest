@@ -24,8 +24,8 @@ will fail"）。batch 模式是整表重建，所以外键能跟着新的 CREATE
 在 batch 那一步炸了，结果 `tag_groups` 已经建出来、版本号没记、`group_id` 没加
 ——重跑会撞 "table already exists"。炸了之后要先看一眼留下了什么再重跑。
 """
-from alembic import op
 import sqlalchemy as sa
+from alembic import op
 
 revision = 'ef55406c9527'
 down_revision = '6187e93cb2e6'

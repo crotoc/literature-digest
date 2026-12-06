@@ -26,8 +26,25 @@ from caps.httpfetch import HttpFetchError, RateLimiter, default_resolve, fetch
 from caps.probe import ProbeResult, fail, ok
 
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
-DEFAULT_MAX_TOKENS = 2048
+#: 推理模型的"思考"（`reasoning_content`）和最终答案（`content`）共用
+#: 这一个额度——提示词大（比如标签池几百条）时想得久，会把能输出正文
+#: 的空间挤没，拿到的 `content` 是空串，解析直接失败。这里只是上限，
+#: 用不满不影响花费。
+DEFAULT_MAX_TOKENS = 100_000
 DEFAULT_TEMPERATURE = 0.0
+
+#: `caps.httpfetch` 的通用超时（10s）是给普通抓取用的；补全请求常常慢
+#: 得多——长提示词（比如一次把整个标签池发过去找重复/分组）配合大
+#: `max_tokens` 上限，推理模型想得久时可能要几分钟。这是**真的要模型干活**
+#: 那条路的默认值，不是"测连接"那条路的——两条路的速度期望完全不同，
+#: 混用一个数会在另一边炸：新建/测试一个 AI 连接时，用户期待几秒内知道
+#: 鉴权对不对，键填错了也该几秒内报错，不该跟着这个数等几分钟才看到"失败"。
+LLM_TIMEOUT_SECONDS = 300.0
+
+#: "测连接"用的超时——`check()` 只问一句能不能联通、鉴权对不对，提示词
+#: 小到可以忽略，正常响应应该是秒级的；给它和真实补全一样的大超时只会让
+#: 一次填错 key/填错端点的测试卡上几分钟才报错。
+PROBE_TIMEOUT_SECONDS = 10.0
 
 # "测连接"用：只问一句能不能联通、鉴权对不对，不关心回答内容本身。
 _PROBE_MODEL_PLACEHOLDER = "gpt-4o-mini"
@@ -46,6 +63,7 @@ def complete_structured[T: BaseModel](
     base_url: str = DEFAULT_BASE_URL,
     max_tokens: int = DEFAULT_MAX_TOKENS,
     temperature: float = DEFAULT_TEMPERATURE,
+    timeout: float = LLM_TIMEOUT_SECONDS,
     rate_limiter: RateLimiter | None = None,
     transport=None,
     resolve=default_resolve,
@@ -61,6 +79,9 @@ def complete_structured[T: BaseModel](
     环境变量或配置文件——这三样来自 `domain/connections` 里 `ai_profile`
     这种 kind 的连接配置，模块本身不知道、也不关心它们从哪来（和
     `adapters/sources/crossref.py` 的 `mailto` 是同一个理由）。
+
+    `timeout` 默认给"真的要模型干活"那个大数——`check()` 测连接时会显式传
+    `PROBE_TIMEOUT_SECONDS` 覆盖掉，两条路各自要的响应速度不一样。
 
     `rate_limiter`/`transport`/`resolve` 原样转发给 `caps/httpfetch.fetch()`，
     是测试钩子；生产代码不传 `transport`/`resolve`。
@@ -87,6 +108,7 @@ def complete_structured[T: BaseModel](
             method="POST",
             headers=headers,
             body=body,
+            timeout=timeout,
             rate_limiter=rate_limiter,
             transport=transport,
             resolve=resolve,
@@ -105,8 +127,17 @@ def complete_structured[T: BaseModel](
     except (json.JSONDecodeError, KeyError, IndexError, TypeError) as exc:
         raise OpenAiCompatError(f"响应里没有可识别的 choices[0].message.content：{exc}") from exc
 
+    # `model_validate_json` 走 pydantic-core 自己的 JSON 解析器，对 RFC 8259
+    # 卡得比 Python 标准库更严：字符串里出现一个没转义的控制字符（十六进制 0x00-0x1F，
+    # 常见的是模型在 JSON mode 下吐长回答时夹了一个裸换行，没写成 `\n`）就直接
+    # 拒绝解析——而这正是不少模型 JSON mode 真实会犯的小毛病，不是输出格式整体
+    # 错了。改用标准库 `json.loads(..., strict=False)` 先解一遍（**允许**字符串
+    # 里出现控制字符，RFC 不允许但现实中模型经常这么吐），再用 `model_validate`
+    # 校验已经是 dict 的结果——两步拆开之后，"解析"和"校验"各自的失败原因不混在
+    # 一起，但对调用方暴露的异常类型/文案不变。
     try:
-        return response_model.model_validate_json(content)
+        parsed = json.loads(content, strict=False)
+        return response_model.model_validate(parsed)
     except (json.JSONDecodeError, ValidationError) as exc:
         raise OpenAiCompatError(f"模型输出不是合法的 {response_model.__name__} JSON：{exc}") from exc
 
@@ -153,6 +184,7 @@ def check(
                 model=model,
                 api_key=api_key,
                 base_url=base_url,
+                timeout=PROBE_TIMEOUT_SECONDS,
                 transport=transport,
                 resolve=resolve,
             ).model_dump()

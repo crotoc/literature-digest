@@ -1,0 +1,255 @@
+"""单篇文献的「AI 聊文献」页面：历史会话/当前会话/新建会话 + 发消息。
+
+和 `routes_works.py` 的单篇 AI 操作（点评/打标签）不一样的地方：那两个做完
+303 回文献列表那一屏（`state: ListState`）；这里做完回的是同一个聊天会话
+（带 `thread_id`），不接 `ListState` 机制——聊天不是"对列表里一篇做一件事
+然后回去"，是一个有自己历史/会话概念的独立视图。
+
+**同一个 `GET` 有两种响应形态**，由 `?panel=1` 区分：不带它是整页
+（`chat.html`，直接访问这个 URL/没开 JS 时落地的样子）；带它只回两栏面板
+本身（`_chat_panel.html`，不套页面外壳）。库内卡片的 💬 入口默认用 JS 把
+这个变体塞进一个从右边滑出的抽屉——聊天不用离开文献库列表；没有 JS 就
+是普通链接，整页跳到前一种形态。两种形态背后是同一份 context、同一份
+`_chat_panel.html`，不是两个要对齐的住处。
+
+本模块组合了两个 feature（`features.pdf_index` 建索引 + `features.ai_chat`
+问答），这是 app 层的职责——features 之间禁止互相 import（lint 规则 4 没有
+例外），和 `app/worker/registry._run_bulk_fulltext` 同一个理由。
+
+**配置/LLM 错误不是 500，也不是一次性的页面通知**：直接存成一条
+`role="system"` 的消息，进了这篇文献这个会话的历史——比一条看完就消失的
+横幅更有用（用户事后回来看这个会话，还能看到"当时为什么没回答"）。
+
+**没有主 PDF 不是整个挡掉，是退回标题/作者/期刊/摘要**：`app.shell.work_chat.ensure_indexed`
+返回的 `has_full_text` 决定 `features.ai_chat.ask()` 要不要额外走全文检索，
+但 `work_chat.work_context` 这份结构化元信息（`domain.works` 里已经确认过的数据，
+不是从 PDF 正文猜的）两种情况下都会发给 `ask()`——有没有全文索引只影响
+"要不要再加检索材料"，不影响"元信息给不给"。面板上有一句话标出当前走的
+是哪种材料，不让用户猜。
+"""
+
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse, RedirectResponse
+
+from app.pages.library.guards import _require_library, _require_work_in_library
+from app.shell.deps import ai_llm_resolve, ai_llm_transport, blob_store, current_account, db
+from app.shell.templating import templates
+from app.shell.work_chat import chat_turn, ensure_indexed
+from domain.accounts import AccountDTO
+from domain.chat_threads import (
+    ChatThreadDTO,
+    ChatThreadNotFound,
+    create_thread,
+    delete_thread,
+    get_thread,
+    list_messages,
+    list_threads_for_work,
+    rename_thread,
+)
+from domain.pdf_chunks import list_chunks_for_work
+
+router = APIRouter()
+
+
+def _chat_url(slug_and_id: str, work_id: int, *, thread_id: int | None = None) -> str:
+    url = f"/l/{slug_and_id}/works/{work_id}/chat"
+    return f"{url}?thread_id={thread_id}" if thread_id is not None else url
+
+
+def _thread_label(session, thread: ChatThreadDTO) -> str:
+    """会话列表里显示的那一行字。用户改过名（`ChatThread.title`）就显示
+    那个；没改过就取第一条用户消息的截断——这是原来唯一的来源，改名只是
+    加了一层"用户可以覆盖它"，不是换掉它。
+    """
+    if thread.title:
+        return thread.title
+    for message in list_messages(session, thread.id):
+        if message.role == "user":
+            text = message.content.strip()
+            return text[:40] + ("…" if len(text) > 40 else "")
+    return "新会话"
+
+
+#: `caps.pdftext._SECTION_HEADING_PATTERNS` 认得出的 canonical 名字 → 给人看
+#: 的中文标签。只在这一处住，章节名字本身的权威定义在 `caps/pdftext`，这里
+#: 纯展示，认不出的（理论上不会出现，除非以后 `caps/pdftext` 加了新名字
+#: 这里没跟上）就原样显示英文名字，不猜一个中文名字出来。
+_SECTION_LABELS = {
+    "abstract": "摘要", "introduction": "引言", "methods": "方法",
+    "results": "结果", "results_and_discussion": "结果与讨论",
+    "discussion": "讨论", "conclusion": "结论", "references": "参考文献",
+    "acknowledgements": "致谢", "supplementary": "补充材料",
+}
+
+
+def _chunk_summary(session, work_id: int) -> dict:
+    """给面板上"基于全文 PDF"旁边那个 ⓘ 悬浮表格用——这篇索引出来的块按
+    章节分组，每组的块数和字符数（含相邻块的重叠部分，是"索引覆盖量"的
+    粗略感觉，不是去重后的原文字数，不用来做任何判断，纯粹给用户一眼看出
+    "这篇到底认出了多少结构"）。`None`（标题没识别出来的块，见 `caps/pdftext`
+    的说明）固定排最后，不管它实际出现在文中多早。
+    """
+    chunks = list_chunks_for_work(session, work_id)
+    order: list[str | None] = []
+    stats: dict[str | None, dict] = {}
+    for chunk in chunks:
+        if chunk.section not in stats:
+            order.append(chunk.section)
+            stats[chunk.section] = {"count": 0, "chars": 0}
+        stats[chunk.section]["count"] += 1
+        stats[chunk.section]["chars"] += len(chunk.text)
+    if None in stats:
+        order.remove(None)
+        order.append(None)
+    sections = [
+        {
+            "label": _SECTION_LABELS.get(section, section) if section else "未识别",
+            "count": stats[section]["count"],
+            "chars": stats[section]["chars"],
+        }
+        for section in order
+    ]
+    return {"total_chunks": len(chunks), "sections": sections}
+
+
+@router.get("/l/{slug_and_id}/works/{work_id}/chat", response_class=HTMLResponse)
+def chat_view(
+    slug_and_id: str,
+    work_id: int,
+    request: Request,
+    thread_id: int | None = Query(None),
+    panel: bool = Query(False),
+    account: AccountDTO | None = Depends(current_account),
+    session=Depends(db),
+    store=Depends(blob_store),
+):
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+    library_id = _require_library(session, account.id, slug_and_id)
+    work = _require_work_in_library(session, library_id, work_id)
+
+    has_full_text = ensure_indexed(session, work_id, store=store)
+    chunk_summary = _chunk_summary(session, work_id) if has_full_text else None
+
+    threads = list_threads_for_work(session, work_id=work_id, account_id=account.id)
+    if thread_id is not None:
+        try:
+            active_thread = get_thread(session, thread_id, account_id=account.id)
+        except ChatThreadNotFound:
+            raise HTTPException(status_code=404, detail="会话不存在") from None
+    else:
+        active_thread = threads[0] if threads else None
+
+    messages = list_messages(session, active_thread.id) if active_thread else []
+    thread_labels = {t.id: _thread_label(session, t) for t in threads}
+
+    # `?panel=1`：只回两栏面板本身，不套页面外壳。卡片的 💬 入口和页内切换
+    # 会话/新建/删除都靠 JS fetch 这个变体再把结果塞进抽屉或原地换掉面板
+    # （`base.html` 的 `__chatSwapPanel`）；没有它就是整页（`chat.html`），
+    # 两条路径背后是同一个 context，模板也是同一份 `_chat_panel.html`。
+    template_name = "library/_chat_panel.html" if panel else "library/chat.html"
+    return templates.TemplateResponse(
+        request,
+        template_name,
+        {
+            "slug_and_id": slug_and_id,
+            "work": work,
+            "has_full_text": has_full_text,
+            "chunk_summary": chunk_summary,
+            "threads": threads,
+            "thread_labels": thread_labels,
+            "active_thread": active_thread,
+            "messages": messages,
+        },
+    )
+
+
+@router.post("/l/{slug_and_id}/works/{work_id}/chat/threads")
+def create_chat_thread_route(
+    slug_and_id: str,
+    work_id: int,
+    account: AccountDTO | None = Depends(current_account),
+    session=Depends(db),
+):
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+    library_id = _require_library(session, account.id, slug_and_id)
+    _require_work_in_library(session, library_id, work_id)
+
+    thread = create_thread(session, work_id=work_id, account_id=account.id)
+    return RedirectResponse(_chat_url(slug_and_id, work_id, thread_id=thread.id), status_code=303)
+
+
+@router.post("/l/{slug_and_id}/works/{work_id}/chat/threads/{thread_id}/messages")
+def post_chat_message_route(
+    slug_and_id: str,
+    work_id: int,
+    thread_id: int,
+    request: Request,
+    question: str = Form(...),
+    partial: bool = Query(False),
+    account: AccountDTO | None = Depends(current_account),
+    session=Depends(db),
+    store=Depends(blob_store),
+    transport=Depends(ai_llm_transport),
+    resolve=Depends(ai_llm_resolve),
+):
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+    library_id = _require_library(session, account.id, slug_and_id)
+    work = _require_work_in_library(session, library_id, work_id)
+    try:
+        thread = get_thread(session, thread_id, account_id=account.id)
+    except ChatThreadNotFound:
+        raise HTTPException(status_code=404, detail="会话不存在") from None
+
+    new_messages = chat_turn(
+        session, account.id, work, thread, question, store=store, transport=transport, resolve=resolve
+    )
+
+    if partial:
+        return templates.TemplateResponse(request, "library/_chat_turn.html", {"messages": new_messages})
+    return RedirectResponse(_chat_url(slug_and_id, work_id, thread_id=thread_id), status_code=303)
+
+
+@router.post("/l/{slug_and_id}/works/{work_id}/chat/threads/{thread_id}/rename")
+def rename_chat_thread_route(
+    slug_and_id: str,
+    work_id: int,
+    thread_id: int,
+    title: str = Form(...),
+    account: AccountDTO | None = Depends(current_account),
+    session=Depends(db),
+):
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+    library_id = _require_library(session, account.id, slug_and_id)
+    _require_work_in_library(session, library_id, work_id)
+    try:
+        rename_thread(session, thread_id, account_id=account.id, title=title)
+    except ChatThreadNotFound:
+        raise HTTPException(status_code=404, detail="会话不存在") from None
+
+    return RedirectResponse(_chat_url(slug_and_id, work_id, thread_id=thread_id), status_code=303)
+
+
+@router.post("/l/{slug_and_id}/works/{work_id}/chat/threads/{thread_id}/delete")
+def delete_chat_thread_route(
+    slug_and_id: str,
+    work_id: int,
+    thread_id: int,
+    account: AccountDTO | None = Depends(current_account),
+    session=Depends(db),
+):
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+    library_id = _require_library(session, account.id, slug_and_id)
+    _require_work_in_library(session, library_id, work_id)
+    try:
+        delete_thread(session, thread_id, account_id=account.id)
+    except ChatThreadNotFound:
+        raise HTTPException(status_code=404, detail="会话不存在") from None
+
+    return RedirectResponse(_chat_url(slug_and_id, work_id), status_code=303)

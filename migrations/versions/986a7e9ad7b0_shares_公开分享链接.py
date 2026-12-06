@@ -18,9 +18,8 @@ Revision ID: 986a7e9ad7b0
 Revises: 3ef0a265d66a
 Create Date: 2026-10-20 10:48:01.563303
 """
-from alembic import op
 import sqlalchemy as sa
-
+from alembic import op
 
 revision = '986a7e9ad7b0'
 down_revision = '3ef0a265d66a'

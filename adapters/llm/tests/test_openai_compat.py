@@ -84,6 +84,27 @@ def test_complete_structured_raises_on_non_2xx_status():
         )
 
 
+def test_complete_structured_tolerates_an_unescaped_newline_inside_a_string_value():
+    """真实事故（2026-11-20，`features/ai_chat` 的一次"总结全文"）：模型在
+    JSON mode 下吐长回答时，字符串里夹了一个没转义的裸换行（该写 `\\n` 却直接
+    写了换行符），pydantic-core 的 JSON 解析器比 RFC 8259 卡得更严，直接拒绝
+    整条回答——不是这次请求本身失败，是我们解析它的方式对模型这个常见小毛病
+    不够宽容。"""
+    raw_newline_json = '{"name": "line one\nline two", "confidence": 0.5}'
+    transport = _transport(200, content_string=raw_newline_json)
+
+    result = complete_structured(
+        response_model=_Tag,
+        messages=[{"role": "user", "content": "hi"}],
+        model="gpt-4o-mini",
+        api_key="sk-test",
+        transport=transport,
+        resolve=_FAKE_RESOLVE,
+    )
+
+    assert result == _Tag(name="line one\nline two", confidence=0.5)
+
+
 def test_complete_structured_raises_when_content_is_not_valid_json_for_model():
     transport = _transport(200, content_string="not json at all")
 

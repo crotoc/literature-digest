@@ -57,6 +57,12 @@
         font-size: 0.78rem;
         color: #8795a1;
       }
+      h2 {
+        font-size: 0.9rem;
+        margin: 1.25rem 0 0;
+        border-top: 1px solid #eceff2;
+        padding-top: 0.9rem;
+      }
     </style>
   </head>
   <body>
@@ -80,6 +86,24 @@
       在需要时把那个标签页显示给你、取到 PDF 后回传。<strong>不会上传 cookie、
       密码，也不会上传页面正文。</strong>
     </p>
+
+    <h2>Telegram 推送</h2>
+    <p class="hint" style="margin-top:0">
+      文章面板里「发送消息」按钮用的目的地。没有对应的网页设置页——这个账号
+      第一条配置自动成为生效的那条。
+    </p>
+
+    <label for="tgChatId">Chat ID</label>
+    <input id="tgChatId" placeholder="-100123456789" />
+
+    <label for="tgBotToken">Bot Token</label>
+    <input id="tgBotToken" type="password" placeholder="123456:ABC-DEF..." />
+
+    <div class="row">
+      <button id="tgSave">保存目的地</button>
+    </div>
+
+    <div id="tgStatus"></div>
 
     <script src="options.js"></script>
   </body>

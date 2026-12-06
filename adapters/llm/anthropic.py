@@ -24,9 +24,20 @@ from caps.httpfetch import HttpFetchError, RateLimiter, default_resolve, fetch
 from caps.probe import ProbeResult, fail, ok
 
 DEFAULT_BASE_URL = "https://api.anthropic.com"
-DEFAULT_MAX_TOKENS = 2048
+#: 同 `adapters/llm/openai_compat.DEFAULT_MAX_TOKENS`——长提示词（整个
+#: 标签池）配合推理模型时，2048 常常不够模型把"思考"和最终答案都放下。
+#: 只是上限，用不满不影响花费。
+DEFAULT_MAX_TOKENS = 100_000
 DEFAULT_TEMPERATURE = 0.0
 ANTHROPIC_VERSION = "2023-06-01"
+
+#: 同 `adapters/llm/openai_compat.LLM_TIMEOUT_SECONDS`——补全请求比
+#: `caps.httpfetch` 的通用超时假设的慢得多，两个适配器保持一致。
+LLM_TIMEOUT_SECONDS = 300.0
+
+#: 同 `adapters/llm/openai_compat.PROBE_TIMEOUT_SECONDS`——"测连接"要秒级
+#: 就知道结果，不能跟着补全那条路一起等几分钟。
+PROBE_TIMEOUT_SECONDS = 10.0
 
 _PROBE_MODEL_PLACEHOLDER = "claude-haiku-4-5-20251001"
 _TOOL_NAME = "emit_result"
@@ -46,6 +57,7 @@ def complete_structured[T: BaseModel](
     base_url: str = DEFAULT_BASE_URL,
     max_tokens: int = DEFAULT_MAX_TOKENS,
     temperature: float = DEFAULT_TEMPERATURE,
+    timeout: float = LLM_TIMEOUT_SECONDS,
     rate_limiter: RateLimiter | None = None,
     transport=None,
     resolve=default_resolve,
@@ -56,7 +68,8 @@ def complete_structured[T: BaseModel](
     参数含义和 `adapters/llm/openai_compat.complete_structured` 对齐：
     `api_key`/`base_url`/`model` 由调用方显式传入（来自 `domain/connections`
     的 `ai_profile` 连接配置），`rate_limiter`/`transport`/`resolve` 原样
-    转发给 `caps/httpfetch.fetch()`，是测试钩子。
+    转发给 `caps/httpfetch.fetch()`，是测试钩子。`timeout` 默认是给真实
+    补全用的大数，`check()` 测连接时会显式传 `PROBE_TIMEOUT_SECONDS` 覆盖。
     """
     schema = response_model.model_json_schema()
     payload: dict = {
@@ -89,6 +102,7 @@ def complete_structured[T: BaseModel](
             method="POST",
             headers=headers,
             body=body,
+            timeout=timeout,
             rate_limiter=rate_limiter,
             transport=transport,
             resolve=resolve,
@@ -148,6 +162,7 @@ def check(
             model=model,
             api_key=api_key,
             base_url=base_url,
+            timeout=PROBE_TIMEOUT_SECONDS,
             transport=transport,
             resolve=resolve,
         )
