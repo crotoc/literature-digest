@@ -1,0 +1,151 @@
+{% extends "base.html" %}
+{% block title %}AI 控制 · literature-digest{% endblock %}
+{% block container_class %}container-wide{% endblock %}
+{% block head_extra %}
+<style>
+  .aic { display: flex; gap: 1rem; height: calc(100vh - 150px); min-height: 420px; }
+  .aic-tabs { width: 220px; flex: none; overflow-y: auto; }
+  .aic-tab { display: flex; align-items: center; justify-content: space-between; gap: .25rem;
+             padding: .45rem .6rem; border-radius: .4rem; text-decoration: none; color: inherit; }
+  .aic-tab:hover { background: rgba(0,0,0,.05); }
+  .aic-tab.active { background: rgba(32,107,196,.12); font-weight: 600; }
+  .aic-tab.closed { opacity: .6; }
+  .aic-tab .del { border: 0; background: none; opacity: .5; cursor: pointer; }
+  .aic-tab .del:hover { opacity: 1; color: #d63939; }
+  .aic-main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  .aic-log { flex: 1; overflow-y: auto; padding: .5rem; border: 1px solid rgba(0,0,0,.12); border-radius: .5rem; }
+  .aic-msg { margin: .4rem 0; display: flex; flex-direction: column; }
+  .aic-msg.in { align-items: flex-end; }
+  .aic-bubble { max-width: 85%; padding: .5rem .75rem; border-radius: .6rem; white-space: pre-wrap;
+                word-break: break-word; background: rgba(0,0,0,.06); }
+  .aic-msg.in .aic-bubble { background: rgba(32,107,196,.14); }
+  .aic-btns { margin-top: .35rem; display: flex; gap: .4rem; flex-wrap: wrap; }
+  .aic-form { display: flex; gap: .5rem; margin-top: .6rem; }
+  .aic-form textarea { flex: 1; resize: none; }
+  .aic-hint { font-size: .85rem; opacity: .7; margin: .4rem 0 0; }
+  .aic-typing { opacity: .6; font-style: italic; margin: .4rem .2rem; }
+</style>
+{% endblock %}
+{% block content %}
+<div class="aic" id="aic" data-room="{{ room_id }}">
+  <nav class="aic-tabs" id="aic-tabs"></nav>
+  <section class="aic-main">
+    <div class="aic-log" id="aic-log"></div>
+    <div class="aic-typing" id="aic-typing" hidden>AI 正在处理…</div>
+    <form class="aic-form" id="aic-form">
+      <textarea class="form-control" id="aic-text" rows="2" autocomplete="off"
+                placeholder="直接说要做什么，例如：把 PMID 34069890 加进文献库；聊聊某某这篇  （Enter 发送，Shift+Enter 换行）"></textarea>
+      <button class="btn btn-primary" type="submit">发送</button>
+    </form>
+    <p class="aic-hint">和 Telegram 机器人是同一个脑子。要让它回话，后台的 <code>literature-digest-bot</code> 服务必须在运行。</p>
+  </section>
+</div>
+<script>
+(function () {
+  var root = document.getElementById('aic');
+  var room = parseInt(root.dataset.room, 10) || 0;
+  var log = document.getElementById('aic-log');
+  var tabs = document.getElementById('aic-tabs');
+  var typing = document.getElementById('aic-typing');
+  var form = document.getElementById('aic-form');
+  var text = document.getElementById('aic-text');
+  var after = 0, lastDir = '', rooms = {{ rooms | tojson }}, timer = null;
+
+  function api(path, body) {
+    var opts = body ? { method: 'POST', body: new URLSearchParams(body), credentials: 'same-origin' }
+                    : { credentials: 'same-origin' };
+    return fetch(path, opts).then(function (r) {
+      if (r.status === 401) { location.href = '/login'; return Promise.reject(); }
+      return r.json().then(function (j) { if (!r.ok) { throw new Error(j.detail || r.status); } return j; });
+    });
+  }
+
+  /* 消息里形如 /ai?room=5 的相对链接渲染成可点的跳转（Agent 开聊天会话时发的）。 */
+  function linkify(el, s) {
+    var re = /(\/ai\?room=\d+)/g, last = 0, m;
+    while ((m = re.exec(s)) !== null) {
+      el.appendChild(document.createTextNode(s.slice(last, m.index)));
+      var a = document.createElement('a'); a.href = m[1]; a.textContent = '打开会话'; el.appendChild(a);
+      last = m.index + m[1].length;
+    }
+    el.appendChild(document.createTextNode(s.slice(last)));
+  }
+
+  function draw(m) {
+    var box = document.createElement('div'); box.className = 'aic-msg ' + m.direction; box.dataset.id = m.id;
+    var b = document.createElement('div'); b.className = 'aic-bubble'; linkify(b, m.body); box.appendChild(b);
+    if (m.buttons && !m.buttons_used) {
+      var row = document.createElement('div'); row.className = 'aic-btns';
+      m.buttons.forEach(function (line) { line.forEach(function (pair) {
+        var btn = document.createElement('button'); btn.type = 'button'; btn.className = 'btn btn-sm btn-outline-primary';
+        btn.textContent = pair[0];
+        btn.onclick = function () {
+          row.remove();
+          api('/ai/button', { room: room, message_id: m.id, data: pair[1] }).then(poll).catch(alertErr);
+        };
+        row.appendChild(btn);
+      }); });
+      box.appendChild(row);
+    }
+    log.appendChild(box);
+    after = Math.max(after, m.id); lastDir = m.direction;
+  }
+
+  function alertErr(e) { if (e && e.message) { alert(e.message); } }
+
+  function drawTabs() {
+    tabs.innerHTML = '';
+    function tab(id, title, closed) {
+      var a = document.createElement('a');
+      a.className = 'aic-tab' + (id === room ? ' active' : '') + (closed ? ' closed' : '');
+      a.href = id ? '/ai?room=' + id : '/ai';
+      var t = document.createElement('span'); t.textContent = title; a.appendChild(t);
+      if (id) {
+        var d = document.createElement('button'); d.className = 'del'; d.type = 'button'; d.title = '删除这个会话';
+        d.textContent = '✕';
+        d.onclick = function (ev) {
+          ev.preventDefault(); ev.stopPropagation();
+          if (!confirm('删除这个会话和它的全部消息？（不可撤销）')) { return; }
+          api('/ai/rooms/' + id + '/delete', {}).then(function () {
+            if (id === room) { location.href = '/ai'; } else { poll(); }
+          }).catch(alertErr);
+        };
+        a.appendChild(d);
+      }
+      tabs.appendChild(a);
+    }
+    tab(0, '⌘ 命令', false);
+    rooms.forEach(function (r) { tab(r.id, r.title, r.status === 'closed'); });
+  }
+
+  function poll() {
+    return api('/ai/poll?room=' + room + '&after=' + after).then(function (j) {
+      var stick = log.scrollTop + log.clientHeight >= log.scrollHeight - 40;
+      j.messages.forEach(draw);
+      if (JSON.stringify(j.rooms) !== JSON.stringify(rooms)) { rooms = j.rooms; drawTabs(); }
+      typing.hidden = lastDir !== 'in';
+      var cur = rooms.filter(function (r) { return r.id === room; })[0];
+      text.disabled = !!(cur && cur.status === 'closed');
+      if (text.disabled) { text.placeholder = '这个会话已结束；回「命令」栏重新开聊'; }
+      if (stick || j.messages.length) { log.scrollTop = log.scrollHeight; }
+    }).catch(function () {});
+  }
+
+  form.addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    var v = text.value.trim(); if (!v) { return; }
+    text.value = '';
+    api('/ai/send', { room: room, text: v }).then(poll).catch(function (e) { text.value = v; alertErr(e); });
+  });
+  text.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); form.requestSubmit(); }
+  });
+
+  function schedule() {
+    clearTimeout(timer);
+    timer = setTimeout(function () { poll().then(schedule); }, document.hidden ? 5000 : 1500);
+  }
+  drawTabs(); poll().then(schedule);
+})();
+</script>
+{% endblock %}

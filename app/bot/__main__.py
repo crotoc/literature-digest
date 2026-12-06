@@ -13,6 +13,7 @@ import signal
 import threading
 
 from app.bot.runner import run_supervisor
+from app.bot.web_runner import run_web_dispatcher
 from infra import logging as app_logging
 from infra.config import settings
 
@@ -28,6 +29,9 @@ def main() -> None:
         signal.signal(sig, lambda *_: stop.set())
     api_base = os.environ.get("BOT_API_BASE", DEFAULT_API_BASE)
     log.info("命令机器人进程启动（API %s）", api_base)
+    # 桌面「AI 控制」页的收发箱调度：和 Telegram 的监督线程并行，互不依赖
+    threading.Thread(target=run_web_dispatcher, args=(stop,), kwargs={"api_base": api_base},
+                     name="web-dispatcher", daemon=True).start()
     run_supervisor(stop, api_base=api_base)
 
 

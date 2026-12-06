@@ -63,6 +63,9 @@ def ensure_api_token(account_id: int, api_base: str, *, transport=None) -> str:
 
 
 class AccountBot(threading.Thread):
+    #: 状态文件名前缀：Telegram 与桌面页（`web_runner.py` 的子类）各自一份，互不覆盖
+    STATE_PREFIX = "state"
+
     def __init__(
         self, config: BotConfig, *, api_base: str, stop: threading.Event,
         telegram_transport=None, exe_transport=None, ai_transport=None, ai_resolve=None, planner=None,
@@ -81,7 +84,7 @@ class AccountBot(threading.Thread):
 
     @property
     def _state_path(self) -> Path:
-        return state_dir() / f"state_{self.config.account_id}.json"
+        return state_dir() / f"{self.STATE_PREFIX}_{self.config.account_id}.json"
 
     def _load_state(self, channel: Channel) -> dict[int | None, ChatMode]:
         try:
@@ -162,7 +165,8 @@ class AccountBot(threading.Thread):
             open_room=channel.open_room if rooms else None,
             room_link=getattr(channel, "room_link", None) if rooms else None,
             close_room=channel.close_room if rooms else None,
-            room_destination=self.config.destination_id if rooms else None,
+            # 话题开在哪个目的地要记下来才删得掉；没有目的地概念的通道（桌面页）不记
+            room_destination=getattr(channel, "room_destination", self.config.destination_id) if rooms else None,
         )
 
     def _poll_forever(self, agent: Agent, channel: Channel) -> None:

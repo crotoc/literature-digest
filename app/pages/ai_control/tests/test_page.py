@@ -1,0 +1,123 @@
+"""`/ai`：登录门槛、收发、按钮、会话归属。机器人那一侧另见 app/bot/tests/test_web_channel.py。"""
+
+from app.shell.deps import db as db_dependency
+from domain.accounts import AccountNotFound, get_account
+from domain.ai_control import claim_pending, open_room, post_agent_message
+
+PASSWORD = "correct-horse-battery-staple"
+
+
+def _register(client, name):
+    client.cookies.clear()
+    response = client.post("/register", data={"username": name, "email": f"{name}@example.org",
+                                              "password": PASSWORD, "confirm_password": PASSWORD})
+    assert response.status_code in (200, 302, 303), response.text
+
+
+def _db(client):
+    """测试里直接拿一个落在同一个内存库上的 Session，扮演机器人那一侧。"""
+    return next(client.app.dependency_overrides[db_dependency]())
+
+
+def _account_id(client, name="alice"):
+    """按用户名找账号 id（走 domain.accounts 的公开接口；页面层测试不碰 models/sqlalchemy）。"""
+    session = _db(client)
+    for candidate in range(1, 20):
+        try:
+            if get_account(session, candidate).username == name:
+                return candidate
+        except AccountNotFound:
+            continue
+    raise AssertionError(f"找不到账号 {name}")
+
+
+def test_anonymous_is_sent_to_login_and_apis_say_401(client):
+    assert client.get("/ai", follow_redirects=False).headers["location"] == "/login"
+    assert client.get("/ai/poll").status_code == 401
+    assert client.post("/ai/send", data={"text": "x"}).status_code == 401
+    assert client.post("/ai/button", data={"data": "ok:k", "message_id": 1}).status_code == 401
+    assert client.post("/ai/rooms/1/delete").status_code == 401
+
+
+def test_page_renders_and_is_in_the_nav(client):
+    _register(client, "alice")
+    page = client.get("/ai")
+    assert page.status_code == 200
+    assert "AI 控制" in page.text and 'id="aic"' in page.text
+
+
+def test_send_goes_to_the_inbox_and_poll_shows_both_sides(client):
+    _register(client, "alice")
+    assert client.post("/ai/send", data={"text": "  在吗  "}).status_code == 200
+    session = _db(client)
+    account = _account_id(client)
+    events = claim_pending(session, account_id=account)
+    session.commit()
+    assert [(e.kind, e.body) for e in events] == [("text", "在吗")]
+    post_agent_message(session, account_id=account, room_id=None, text="在", buttons=[[("好", "ok:k")]])
+    session.commit()
+    body = client.get("/ai/poll").json()
+    assert [(m["direction"], m["body"]) for m in body["messages"]] == [("in", "在吗"), ("out", "在")]
+    assert body["messages"][1]["buttons"] == [[["好", "ok:k"]]]
+    # 游标：只给新的
+    cursor = body["messages"][-1]["id"]
+    assert client.get(f"/ai/poll?after={cursor}").json()["messages"] == []
+
+
+def test_empty_message_is_a_400(client):
+    _register(client, "alice")
+    assert client.post("/ai/send", data={"text": "   "}).status_code == 400
+
+
+def test_button_click_only_works_once_and_only_for_offered_data(client):
+    _register(client, "alice")
+    session, account = _db(client), _account_id(client)
+    asked = post_agent_message(session, account_id=account, room_id=None, text="确认？",
+                               buttons=[[("确认", "ok:k1")]])
+    session.commit()
+    bad = client.post("/ai/button", data={"data": "ok:伪造", "message_id": asked.id})
+    assert bad.status_code == 409
+    good = client.post("/ai/button", data={"data": "ok:k1", "message_id": asked.id})
+    assert good.status_code == 200
+    again = client.post("/ai/button", data={"data": "ok:k1", "message_id": asked.id})
+    assert again.status_code == 409
+    assert client.get("/ai/poll").json()["messages"][0]["buttons_used"] is True
+
+
+def test_closed_room_refuses_new_messages_but_still_shows_history(client):
+    _register(client, "alice")
+    session, account = _db(client), _account_id(client)
+    room = open_room(session, account_id=account, title="💬 某篇")
+    post_agent_message(session, account_id=account, room_id=room.id, text="历史")
+    from domain.ai_control import close_room
+    close_room(session, account_id=account, room_id=room.id)
+    session.commit()
+    assert client.post("/ai/send", data={"text": "还想问", "room": room.id}).status_code == 409
+    shown = client.get(f"/ai/poll?room={room.id}").json()
+    assert [m["body"] for m in shown["messages"]] == ["历史"]
+    assert shown["rooms"] == [{"id": room.id, "title": "💬 某篇", "status": "closed"}]
+
+
+def test_delete_room_removes_it_and_its_messages(client):
+    _register(client, "alice")
+    session, account = _db(client), _account_id(client)
+    room = open_room(session, account_id=account, title="聊")
+    post_agent_message(session, account_id=account, room_id=room.id, text="hi")
+    session.commit()
+    assert client.post(f"/ai/rooms/{room.id}/delete").status_code == 200
+    assert client.get("/ai/poll").json()["rooms"] == []
+    assert client.get(f"/ai/poll?room={room.id}").status_code == 404
+
+
+def test_one_account_cannot_read_or_use_another_accounts_room(client):
+    _register(client, "alice")
+    session, account = _db(client), _account_id(client)
+    room = open_room(session, account_id=account, title="alice 的")
+    post_agent_message(session, account_id=account, room_id=room.id, text="秘密")
+    session.commit()
+    _register(client, "bob")
+    assert client.get(f"/ai/poll?room={room.id}").status_code == 404
+    assert client.post("/ai/send", data={"text": "x", "room": room.id}).status_code == 404
+    assert client.post(f"/ai/rooms/{room.id}/delete").status_code == 404
+    assert client.get(f"/ai?room={room.id}", follow_redirects=False).headers["location"] == "/ai"
+    assert client.get("/ai/poll").json()["rooms"] == []

@@ -5,6 +5,7 @@ request_id 用 contextvar 传递，这样 service 层不需要把它当参数一
 
 import json
 import logging
+import re
 import sys
 from contextvars import ContextVar
 from pathlib import Path
@@ -20,18 +21,28 @@ def current_request_id() -> str | None:
     return _request_id.get()
 
 
+#: Telegram 把机器人令牌放在网址路径里（`/bot<id>:<令牌>/方法`），`httpx` 的请求日志和异常
+#: 堆栈都会原样打出来——令牌进了日志文件/journal 就等于泄露。统一在出口打码，不指望每个
+#: 调用方记得别打网址。
+_BOT_TOKEN_IN_URL = re.compile(r"/bot\d+:[A-Za-z0-9_-]+")
+
+
+def redact(text: str) -> str:
+    return _BOT_TOKEN_IN_URL.sub("/bot<已隐藏>", text)
+
+
 class JsonFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         payload = {
             "ts": self.formatTime(record, "%Y-%m-%dT%H:%M:%S%z"),
             "level": record.levelname,
             "logger": record.name,
-            "msg": record.getMessage(),
+            "msg": redact(record.getMessage()),
         }
         if rid := current_request_id():
             payload["request_id"] = rid
         if record.exc_info:
-            payload["exc"] = self.formatException(record.exc_info)
+            payload["exc"] = redact(self.formatException(record.exc_info))
         for key, value in getattr(record, "extra_fields", {}).items():
             payload[key] = value
         return json.dumps(payload, ensure_ascii=False)

@@ -5,7 +5,8 @@ from __future__ import annotations
 from app.bot.channels.base import Buttons, Channel, ChannelError, Event
 from app.bot.channels.memory import MemoryChannel
 from app.bot.channels.telegram import TelegramChannel, chat_matches
+from app.bot.channels.web import WebChannel
 
 __all__ = [
-    "Buttons", "Channel", "ChannelError", "Event", "MemoryChannel", "TelegramChannel", "chat_matches",
+    "Buttons", "Channel", "ChannelError", "Event", "MemoryChannel", "TelegramChannel", "WebChannel", "chat_matches",
 ]
