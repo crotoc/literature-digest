@@ -32,6 +32,7 @@ from sqlalchemy.engine import make_url
 import domain
 from app.shell.migration import MigrationError, export_bundle, import_bundle, read_manifest
 from app.shell.migration.split import SplitError, split_database
+from app.shell.migration.split_bundle import export_split_bundle, import_split_bundle
 from caps.sealedstream import SealedStreamError
 from caps.secrets import derive_key
 from infra.config import REPO_ROOT, settings
@@ -111,6 +112,18 @@ def _split(args) -> int:
     return 0
 
 
+def _print_import(report) -> None:
+    _print_manifest(report.manifest)
+    if report.dry_run:
+        print("预览：" + ("目标库里已有账号数据，导入需要 --force（旧数据会先备份）" if report.target_has_data
+                        else "目标是空的，可以直接导入"))
+        return
+    print(f"导入完成：文献文件新增 {report.blobs_added} 个，已存在 {report.blobs_already_present} 个")
+    if report.backup_path:
+        print(f"旧数据已备份到 {report.backup_path}")
+    print("现在可以启动 web / worker / bot；机器人的 API 令牌和 Telegram 状态不在包里，启动后会重新生成。")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m app.migrate", description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="action", required=True)
@@ -138,10 +151,13 @@ def main(argv: list[str] | None = None) -> int:
             fd = os.open(args.file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             try:
                 with os.fdopen(fd, "wb") as out:
-                    manifest = export_bundle(
-                        database=_database_path(), blob_root=config.blob_root, secret_key=_secret_key(),
-                        passphrase=passphrase, out=out, include_blobs=not args.no_blobs,
-                        app_version=_app_version())
+                    common = {"blob_root": config.blob_root, "secret_key": _secret_key(), "out": out,
+                              "passphrase": passphrase, "include_blobs": not args.no_blobs,
+                              "app_version": _app_version()}
+                    if config.tenancy == "split":
+                        manifest = export_split_bundle(data_root=config.data_root, **common)
+                    else:
+                        manifest = export_bundle(database=_database_path(), **common)
             except BaseException:
                 args.file.unlink(missing_ok=True)
                 raise
@@ -150,6 +166,12 @@ def main(argv: list[str] | None = None) -> int:
         elif args.action == "inspect":
             with args.file.open("rb") as src:
                 _print_manifest(read_manifest(src, _passphrase(confirm=False)))
+        elif config.tenancy == "split":
+            with args.file.open("rb") as src:
+                report = import_split_bundle(
+                    src=src, passphrase=_passphrase(confirm=False), data_root=config.data_root,
+                    blob_root=config.blob_root, secret_key=_secret_key(), force=args.force, dry_run=args.dry_run)
+            _print_import(report)
         else:
             script = ScriptDirectory.from_config(_alembic_config())
             known = {rev.revision for rev in script.walk_revisions()}
@@ -158,16 +180,7 @@ def main(argv: list[str] | None = None) -> int:
                     src=src, passphrase=_passphrase(confirm=False), database=_database_path(),
                     blob_root=config.blob_root, secret_key=_secret_key(), known_revisions=known,
                     force=args.force, dry_run=args.dry_run, upgrade=_upgrade)
-            _print_manifest(report.manifest)
-            if report.dry_run:
-                print("预览：" + ("目标库里已有账号数据，导入需要 --force（旧库会先改名备份）" if report.target_has_data
-                                else "目标库是空的，可以直接导入"))
-            else:
-                print(f"导入完成：文献文件新增 {report.blobs_added} 个，已存在 {report.blobs_already_present} 个")
-                if report.backup_path:
-                    print(f"旧数据库已备份为 {report.backup_path}")
-                print("数据库已升级到最新版。现在可以启动 web / worker / bot；"
-                      "机器人的 API 令牌和 Telegram 状态不在包里，启动后会重新生成。")
+            _print_import(report)
     except (MigrationError, SealedStreamError, OSError) as exc:
         print(f"失败：{exc}", file=sys.stderr)
         return 1

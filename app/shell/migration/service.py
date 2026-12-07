@@ -71,6 +71,7 @@ class Manifest:
     portable_key: str = field(repr=False, default="")
     kind: str = "instance"                         # instance=整实例（命令行） | account=按账号（UI/REST）
     tiers: list[str] = field(default_factory=list)  # account 包里勾了哪几档
+    layout: str = "single"                          # 整实例包的数据库布局：single | split
 
     def public(self) -> dict:
         """给人看/打印的版本：不含一次性密钥。"""
@@ -206,7 +207,8 @@ def export_bundle(
             blob_count=len(blobs), blob_bytes=sum(size for _n, _p, size in blobs),
             db_bytes=snap.stat().st_size, secrets_count=secrets_count, tables=tables, portable_key=portable_key)
         with SealWriter(out, passphrase) as writer, tarfile.open(fileobj=writer, mode="w|") as tar:
-            _add_bytes(tar, _MANIFEST, json.dumps(asdict(manifest), ensure_ascii=False).encode())
+            data = {k: v for k, v in asdict(manifest).items() if k != "layout"}   # 单库包保持旧格式
+            _add_bytes(tar, _MANIFEST, json.dumps(data, ensure_ascii=False).encode())
             tar.add(str(snap), arcname=_DB)
             for arcname, path, _size in blobs:
                 tar.add(str(path), arcname=arcname)
@@ -233,6 +235,8 @@ def import_bundle(
     manifest = _first_manifest(tar)
     if manifest.kind != "instance":
         raise MigrationError("这是按账号导出的包（设置/文献库），请在网页「备份与迁移」里导入；整实例迁移才用命令行")
+    if manifest.layout != "single":
+        raise MigrationError("这是分库布局的包：目标实例要设置 TENANCY=split 才能导入")
     if known_revisions is not None and manifest.alembic_revision and manifest.alembic_revision not in known_revisions:
         raise MigrationError(
             f"迁移包的数据库版本（{manifest.alembic_revision}）比当前程序新，请先升级程序再导入")
