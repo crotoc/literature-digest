@@ -2416,3 +2416,21 @@ def test_screen_needs_a_scope(client, monkeypatch):
     token, _url, _lib = setup(client, monkeypatch, username="scr2")
     _ai_setup(client)
     assert _get(client, token, {"cmd": "screen", "question": "用了单细胞吗"}).status_code == 400
+
+
+def test_a_chat_about_a_trashed_paper_does_not_break_the_list(client, monkeypatch):
+    from domain.chat_threads import append_message, create_thread
+    from domain.works import create_work, soft_delete_work
+    token, _url, library_id = setup(client, monkeypatch, username="cl2")
+    session = next(client.app.dependency_overrides[db_dependency_for_history]())
+    kept = create_work(session, library_id=library_id, title="Kept")
+    gone = create_work(session, library_id=library_id, title="Gone")
+    for work in (kept, gone):
+        append_message(session, create_thread(session, work_id=work.id, account_id=1).id, role="user", content="问")
+    soft_delete_work(session, gone.id)
+    session.commit()
+
+    response = _get(client, token, {"cmd": "chats"})
+
+    assert response.status_code == 200, response.text
+    assert [i["paper"] for i in response.json()["result"]["items"]] == ["Kept"]
