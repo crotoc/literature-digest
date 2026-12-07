@@ -72,7 +72,7 @@
     el.appendChild(document.createTextNode(s.slice(last)));
   }
 
-  function draw(m) {
+  function draw(m, older) {
     var box = document.createElement('div'); box.className = 'aic-msg ' + m.direction; box.dataset.id = m.id;
     if (m.origin === 'telegram' || (m.origin === 'web' && telegramOn())) {
       var tag = document.createElement('div'); tag.className = 'aic-from';
@@ -92,6 +92,7 @@
       }); });
       box.appendChild(row);
     }
+    if (older) { return box; }
     log.appendChild(box);
     after = Math.max(after, m.id); lastDir = m.direction;
   }
@@ -126,8 +127,28 @@
     rooms.forEach(function (r) { tab(r.id, r.title, r.status === 'closed', r.telegram); });
   }
 
+  var oldest = 0, moreBtn = null;
+  function setMore(has) {
+    if (has && !moreBtn) {
+      moreBtn = document.createElement('button'); moreBtn.type = 'button';
+      moreBtn.className = 'btn btn-sm btn-outline-secondary d-block mx-auto my-1'; moreBtn.textContent = '加载更早的';
+      moreBtn.onclick = loadOlder; log.insertBefore(moreBtn, log.firstChild);
+    } else if (!has && moreBtn) { moreBtn.remove(); moreBtn = null; }
+  }
+  function loadOlder() {
+    var h = log.scrollHeight;
+    api('/ai/history?room=' + room + '&before=' + oldest).then(function (j) {
+      var anchor = moreBtn ? moreBtn.nextSibling : log.firstChild;
+      j.messages.forEach(function (m) { log.insertBefore(draw(m, true), anchor); });
+      if (j.messages.length) { oldest = j.messages[0].id; }
+      setMore(j.has_more);
+      log.scrollTop += log.scrollHeight - h;     // 保持原来看的位置不跳
+    }).catch(alertErr);
+  }
+
   function poll() {
     return api('/ai/poll?room=' + room + '&after=' + after).then(function (j) {
+      if (!oldest && j.messages.length) { oldest = j.messages[0].id; setMore(j.has_more); }
       var stick = log.scrollTop + log.clientHeight >= log.scrollHeight - 40;
       j.messages.forEach(draw);
       if (JSON.stringify(j.rooms) !== JSON.stringify(rooms)) { rooms = j.rooms; drawTabs(); }

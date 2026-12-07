@@ -37,6 +37,7 @@ def test_anonymous_is_sent_to_login_and_apis_say_401(client):
     assert client.post("/ai/send", data={"text": "x"}).status_code == 401
     assert client.post("/ai/button", data={"data": "ok:k", "message_id": 1}).status_code == 401
     assert client.post("/ai/rooms/1/delete").status_code == 401
+    assert client.get("/ai/history?before=1").status_code == 401
 
 
 def test_page_renders_and_is_in_the_nav(client):
@@ -121,3 +122,23 @@ def test_one_account_cannot_read_or_use_another_accounts_room(client):
     assert client.post(f"/ai/rooms/{room.id}/delete").status_code == 404
     assert client.get(f"/ai?room={room.id}", follow_redirects=False).headers["location"] == "/ai"
     assert client.get("/ai/poll").json()["rooms"] == []
+
+
+def test_opening_loads_only_the_latest_page_and_history_loads_older(client, monkeypatch):
+    from app.pages.ai_control import page
+    monkeypatch.setattr(page, "PAGE_SIZE", 3)
+    _register(client, "pager")
+    session = _db(client)
+    account = _account_id(client, "pager")
+    for n in range(8):
+        post_agent_message(session, account_id=account, room_id=None, text=f"m{n}")
+    session.commit()
+    first = client.get("/ai/poll").json()
+    assert [m["body"] for m in first["messages"]] == ["m5", "m6", "m7"] and first["has_more"]
+    older = client.get(f"/ai/history?before={first['messages'][0]['id']}").json()
+    assert [m["body"] for m in older["messages"]] == ["m2", "m3", "m4"] and older["has_more"]
+    last = client.get(f"/ai/history?before={older['messages'][0]['id']}").json()
+    assert [m["body"] for m in last["messages"]] == ["m0", "m1"] and not last["has_more"]
+    newer = client.get(f"/ai/poll?after={first['messages'][-1]['id']}").json()
+    assert newer["messages"] == [] and not newer["has_more"]
+    assert client.get("/ai/history?before=1&room=999").status_code == 404

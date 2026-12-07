@@ -269,6 +269,21 @@ def list_messages(
     return [_message_dto(r) for r in db.scalars(stmt)]
 
 
+def list_recent(
+    db: Session, *, account_id: int, room_id: int | None, before_id: int | None = None, limit: int = 50,
+) -> tuple[list[MessageDTO], bool]:
+    """某个会话最近的一页消息（正序）和「更早还有没有」。`before_id` 给了就取比它更早的一页。
+    打开页面只取最新一页，命令栏用几个月后也不会一次读全部历史。"""
+    _own_room(db, account_id, room_id)
+    stmt = select(AiControlMessage).where(
+        AiControlMessage.account_id == account_id,
+        AiControlMessage.room_id.is_(None) if room_id is None else AiControlMessage.room_id == room_id)
+    if before_id is not None:
+        stmt = stmt.where(AiControlMessage.id < before_id)
+    rows = db.scalars(stmt.order_by(AiControlMessage.id.desc()).limit(limit + 1)).all()
+    return [_message_dto(r) for r in reversed(rows[:limit])], len(rows) > limit
+
+
 # ── 机器人这一侧 ────────────────────────────────────────────────────────
 
 def accounts_with_pending(db: Session) -> list[int]:

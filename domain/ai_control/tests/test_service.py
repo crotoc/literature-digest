@@ -7,6 +7,7 @@ from domain.ai_control import (
     close_room,
     delete_room,
     list_messages,
+    list_recent,
     list_rooms,
     open_room,
     post_agent_message,
@@ -179,3 +180,18 @@ def test_a_message_that_keeps_failing_is_given_up_on(db):
     gave_up = [note_mirror_failure(db, message_id=msg.id) for _ in range(5)]
     assert gave_up == [False, False, False, False, True]
     assert list_unmirrored(db, account_id=A) == []
+
+
+def test_list_recent_gives_the_latest_page_then_older_ones(db):
+    for n in range(7):
+        post_agent_message(db, account_id=A, room_id=None, text=f"m{n}")
+    other = open_room(db, account_id=A, title="别的")
+    post_agent_message(db, account_id=A, room_id=other.id, text="别处")
+    page, more = list_recent(db, account_id=A, room_id=None, limit=3)
+    assert [m.body for m in page] == ["m4", "m5", "m6"] and more
+    older, more = list_recent(db, account_id=A, room_id=None, before_id=page[0].id, limit=3)
+    assert [m.body for m in older] == ["m1", "m2", "m3"] and more
+    oldest, more = list_recent(db, account_id=A, room_id=None, before_id=older[0].id, limit=3)
+    assert [m.body for m in oldest] == ["m0"] and not more
+    with pytest.raises(RoomNotFound):
+        list_recent(db, account_id=B, room_id=other.id)

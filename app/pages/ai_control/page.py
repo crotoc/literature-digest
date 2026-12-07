@@ -16,6 +16,7 @@ from domain.ai_control import (
     delete_room,
     get_room,
     list_messages,
+    list_recent,
     list_rooms,
     post_user_button,
     post_user_text,
@@ -27,6 +28,14 @@ router = APIRouter()
 nav = NavItem(key="ai_control", label="AI 控制", path="/ai", icon="chat", order=5)
 
 _UNAUTHORIZED = JSONResponse({"detail": "请先登录"}, status_code=401)
+
+
+PAGE_SIZE = 50   # 一次给浏览器多少条；命令栏会一直变长，不能每次读全部
+
+
+def _message_json(m) -> dict:
+    return {"id": m.id, "direction": m.direction, "body": m.body, "origin": m.origin,
+            "buttons": m.buttons, "buttons_used": m.buttons_used}
 
 
 def _room_param(value: int | None) -> int | None:
@@ -70,15 +79,33 @@ def ai_control_poll(
 ):
     if account is None:
         return _UNAUTHORIZED
+    has_more = False
     try:
-        messages = list_messages(session, account_id=account.id, room_id=_room_param(room), after_id=after)
+        if after:
+            messages = list_messages(session, account_id=account.id, room_id=_room_param(room), after_id=after)
+        else:      # 刚打开：只给最新一页，更早的按需点「加载更早的」
+            messages, has_more = list_recent(session, account_id=account.id, room_id=_room_param(room),
+                                             limit=PAGE_SIZE)
     except RoomNotFound:
         return JSONResponse({"detail": "会话不存在"}, status_code=404)
-    return {
-        "messages": [{"id": m.id, "direction": m.direction, "body": m.body, "origin": m.origin,
-                      "buttons": m.buttons, "buttons_used": m.buttons_used} for m in messages],
-        "rooms": _rooms_json(session, account.id),
-    }
+    return {"messages": [_message_json(m) for m in messages], "has_more": has_more,
+            "rooms": _rooms_json(session, account.id)}
+
+
+@router.get("/ai/history")
+def ai_control_history(
+    before: int = Query(...), room: int | None = Query(None),
+    account: AccountDTO | None = Depends(current_account), session=Depends(db),
+):
+    """比 `before` 更早的一页消息（点「加载更早的」）。"""
+    if account is None:
+        return _UNAUTHORIZED
+    try:
+        messages, has_more = list_recent(session, account_id=account.id, room_id=_room_param(room),
+                                         before_id=before, limit=PAGE_SIZE)
+    except RoomNotFound:
+        return JSONResponse({"detail": "会话不存在"}, status_code=404)
+    return {"messages": [_message_json(m) for m in messages], "has_more": has_more}
 
 
 @router.post("/ai/send")
