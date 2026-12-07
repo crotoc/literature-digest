@@ -22,7 +22,21 @@ from app.bot.config import BotConfig, get_bot_settings
 from app.bot.exe_client import ExeClient
 from app.bot.memory import DbMemory
 from app.bot.runner import AccountBot, ensure_api_token
-from domain.ai_control import RoomNotFound, accounts_with_pending, claim_pending, get_room, post_agent_message
+from domain.ai_control import (
+    RoomNotFound,
+    accounts_with_pending,
+    claim_pending,
+    get_room,
+    note_describe_failure,
+    post_agent_message,
+    post_topic_break,
+    segment_messages,
+    segments_to_describe,
+    set_segment_card,
+    sync_segments,
+)
+from features.ai_enrichment import NO_AI_PROFILE_ERROR, default_ai_profile_id, resolve_ai_profile
+from features.command_planner import PlannerError, describe_segment
 from infra.db import SessionFactory
 
 log = logging.getLogger(__name__)
@@ -50,6 +64,53 @@ class WebSession(AccountBot):
     def _memory(self):
         """记在命令栏这一栏的消息表里：桌面和 Telegram 同一个 Agent、同一份记忆，重启和闲置回收都不丢。"""
         return DbMemory(self.config.account_id)
+
+    def _new_topic(self):
+        def cut() -> None:
+            with SessionFactory() as db:
+                post_topic_break(db, account_id=self.config.account_id)
+                db.commit()
+
+        return cut
+
+    def _update_directory(self) -> None:
+        """处理完消息后：把收口的对话切段进目录，顺手给一段还没卡片的写卡片（一次最多一段，不拖慢回话）。"""
+        account_id = self.config.account_id
+        with SessionFactory() as db:
+            sync_segments(db, account_id=account_id)
+            db.commit()
+            pending = segments_to_describe(db, account_id=account_id, limit=1)
+            if not pending:
+                return
+            segment = pending[0]
+            dialogue = "\n".join(f"{'用户' if m.direction == 'in' else '机器人'}：{m.body}"
+                                 for m in segment_messages(db, account_id=account_id, segment_id=segment.id))
+        try:
+            card = self._describer()(dialogue)
+        except Exception:  # noqa: BLE001 — 没配 AI/调用失败：保留首句标题，之后再试
+            log.warning("账号 %s 写对话目录卡片失败", account_id, exc_info=True)
+            with SessionFactory() as db:
+                note_describe_failure(db, account_id=account_id, segment_id=segment.id)
+                db.commit()
+            return
+        with SessionFactory() as db:
+            set_segment_card(db, account_id=account_id, segment_id=segment.id, title=card.title,
+                             summary=card.summary, tags=card.tags)
+            db.commit()
+
+    def _describer(self):
+        account_id = self.config.account_id
+
+        def describe(dialogue: str):
+            with SessionFactory() as db:
+                connection_id = default_ai_profile_id(db, account_id=account_id)
+                if connection_id is None:
+                    raise PlannerError(NO_AI_PROFILE_ERROR)
+                provider, model, base_url, api_key = resolve_ai_profile(db, connection_id)
+            return describe_segment(dialogue, provider=provider, model=model, api_key=api_key, base_url=base_url,
+                                    transport=self.ai_transport, resolve=self.ai_resolve)
+
+        return describe
 
     def _adopt_room(self, room_id: int | None) -> None:
         """这场会话绑着「聊文献」会话、但 Agent 还不知道（文献库面板建的、或 Agent 重建后状态文件里没有）：
@@ -81,6 +142,10 @@ class WebSession(AccountBot):
                 self.agent.say("⚠️ 内部出错了，已记日志。", room=event.room)
         if events:
             self._save_state(self.agent, self.channel)
+            try:
+                self._update_directory()
+            except Exception:  # noqa: BLE001 — 目录是附属功能，绝不影响回话
+                log.exception("更新对话目录出错")
         try:
             self.agent.tick()
         except Exception:  # noqa: BLE001

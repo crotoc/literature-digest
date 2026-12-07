@@ -44,6 +44,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -69,7 +70,15 @@ from app.shell.work_chat import chat_turn
 from app.worker.intent_pipeline import enqueue_run_intent
 from caps.bibformats import SUPPORTED_FORMATS
 from domain.accounts import get_account
-from domain.ai_control import search_history, unlink_telegram
+from domain.ai_control import (
+    SegmentNotFound,
+    get_segment,
+    list_segments,
+    search_history,
+    segment_messages,
+    sync_segments,
+    unlink_telegram,
+)
 from domain.backups import BackupNotFound
 from domain.backups import get_record as get_backup_record
 from domain.backups import list_records as list_backup_records
@@ -2097,6 +2106,46 @@ def _run_chat_log(ctx: Ctx, p: ChatLogParams) -> Any:
     }
 
 
+# ── cmd: history-index / history-read ────────────────────────────────────────
+# 命令对话的目录：先看目录挑段，再读那一段原文（几个月的对话也不用一次塞进上下文）。
+
+
+class HistoryIndexParams(Params):
+    q: str | None = Field(None, description="关键词：在标题/摘要/话题标签和段内原文里找")
+    days: int | None = Field(None, ge=1, le=3650, description="只看最近这么多天")
+    limit: int = Field(30, ge=1, le=100)
+    page: int = Field(1, ge=1)
+
+
+class HistoryReadParams(Params):
+    id: int = Field(description="段 id（history-index 里的 id）")
+    limit: int = Field(60, ge=1, le=200, description="一页几条消息（按先后）")
+    page: int = Field(1, ge=1)
+
+
+def _run_history_index(ctx: Ctx, p: HistoryIndexParams) -> Any:
+    sync_segments(ctx.session, account_id=ctx.account_id)        # 惰性切段：读目录前补齐
+    since = datetime.now(UTC).replace(tzinfo=None) - timedelta(days=p.days) if p.days else None
+    segments, total = list_segments(ctx.session, account_id=ctx.account_id, query=p.q, since=since,
+                                    limit=p.limit, offset=(p.page - 1) * p.limit)
+    return {"total": total, "page": p.page, "limit": p.limit, "items": [
+        {"id": x.id, "date": x.started_at.strftime("%Y-%m-%d %H:%M"), "title": x.title, "summary": x.summary,
+         "tags": x.tags, "work_ids": x.work_ids} for x in segments]}
+
+
+def _run_history_read(ctx: Ctx, p: HistoryReadParams) -> Any:
+    try:
+        segment = get_segment(ctx.session, account_id=ctx.account_id, segment_id=p.id)
+    except SegmentNotFound:
+        raise HTTPException(status_code=404, detail="没有这一段") from None
+    messages = segment_messages(ctx.session, account_id=ctx.account_id, segment_id=p.id)
+    window = messages[(p.page - 1) * p.limit: p.page * p.limit]
+    return {"id": segment.id, "title": segment.title, "date": segment.started_at.strftime("%Y-%m-%d %H:%M"),
+            "total": len(messages), "page": p.page, "limit": p.limit,
+            "items": [{"who": "用户" if m.direction == "in" else "机器人", "at": m.created_at.strftime("%H:%M"),
+                       "text": m.body} for m in window]}
+
+
 _TABLE: dict[str, Cmd] = {
     cmd.name: cmd
     for cmd in (
@@ -2196,6 +2245,10 @@ _TABLE: dict[str, Cmd] = {
             help="列系统觉得像重复的那些对（pair 可填进 dismiss）"),
         Cmd("dismiss", DismissParams, _run_dismiss,
             help="标记这一对不是重复（两篇都不动；**单向**，没有撤回入口）"),
+        Cmd("history-index", HistoryIndexParams, _run_history_index, writes=False,
+            help="命令对话的目录（每段：日期/标题/摘要/话题）；回头找以前聊过的事先看它"),
+        Cmd("history-read", HistoryReadParams, _run_history_read, writes=False,
+            help="读目录里某一段的原文（id 从 history-index 取）"),
         Cmd("history", HistoryParams, _run_history, writes=False,
             help="查之前的对话记录（最新的在前，可按关键词 q）——用户提到「刚才/之前说的」而你不记得时用它"),
         Cmd("backup", BackupParams, _run_backup,

@@ -1,5 +1,17 @@
 """domain/ai_control 的对外表面。外部只许 import 这里的东西，不碰 models.py。"""
 
+from domain.ai_control.segments import (
+    SegmentDTO,
+    SegmentNotFound,
+    get_segment,
+    list_segments,
+    note_describe_failure,
+    post_topic_break,
+    segment_messages,
+    segments_to_describe,
+    set_segment_card,
+    sync_segments,
+)
 from domain.ai_control.service import (
     MAX_MIRROR_ATTEMPTS,
     MAX_TEXT_CHARS,
@@ -46,6 +58,16 @@ from domain.ai_control.service import (
 
 __all__ = [
     "MAX_MIRROR_ATTEMPTS",
+    "SegmentDTO",
+    "SegmentNotFound",
+    "get_segment",
+    "list_segments",
+    "note_describe_failure",
+    "post_topic_break",
+    "segment_messages",
+    "segments_to_describe",
+    "set_segment_card",
+    "sync_segments",
     "MAX_TEXT_CHARS",
     "MessageDTO",
     "MirrorItem",

@@ -180,3 +180,21 @@ def test_memory_survives_a_restart_and_both_windows_share_it(factory, monkeypatc
     _say(factory, "我关注什么来着")
     again.step()
     assert "我关注阿尔茨海默" in seen[0] and any("记下了" in c for c in seen[0])
+
+
+def test_saying_change_topic_cuts_the_directory_and_cards_get_written(factory, monkeypatch, tmp_path):
+    from domain.ai_control import list_segments
+    from features.command_planner import SegmentCard
+    monkeypatch.setattr("app.bot.runner.state_dir", lambda: tmp_path)
+    session = _session(factory, FakeExe(), Plan(action="reply", say="好的"))
+    monkeypatch.setattr(session, "_describer",
+                        lambda: (lambda dialogue: SegmentCard(title="认知韧性", summary="聊了结论", tags=["AD"])))
+    _say(factory, "聊聊认知韧性")
+    session.step()
+    _say(factory, "换个话题")
+    session.step()
+    session.step()                                             # 没有新消息：不重复切
+    with factory() as db:
+        segments, total = list_segments(db, account_id=ACCOUNT)
+    assert total == 1 and segments[0].title == "认知韧性" and segments[0].tags == ["AD"]
+    assert any("换个话题" in body for _d, body in _bodies(factory))

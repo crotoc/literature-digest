@@ -59,3 +59,26 @@ class AiControlMessage(Base):
     #: kind="summary"：这份摘要已经覆盖到哪条「记忆」消息（含）；其余 kind 不用
     ref_id: Mapped[int | None] = mapped_column(nullable=True)
     created_at: Mapped[datetime] = mapped_column(insert_default=_utcnow)
+
+
+class AiControlSegment(Base):
+    """命令对话的一段（目录里的一行）。原文仍在 `ai_control_messages`，这里只记范围和「卡片」。
+
+    切段是机械规则（停顿过久 / 太长 / 用户说换话题），话题不是切法而是标签。设计见
+    Obsidian `refs/ai-control-history-design.md`。
+    """
+
+    __tablename__ = "ai_control_segments"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int] = mapped_column(index=True)
+    first_message_id: Mapped[int] = mapped_column()
+    last_message_id: Mapped[int] = mapped_column()
+    started_at: Mapped[datetime] = mapped_column()
+    ended_at: Mapped[datetime] = mapped_column()
+    title: Mapped[str] = mapped_column(String(200), default="")
+    summary: Mapped[str] = mapped_column(Text, default="")
+    tags: Mapped[str] = mapped_column(Text, default="")          # 空格分隔的话题标签
+    work_ids: Mapped[str] = mapped_column(Text, default="")      # 空格分隔，段里提到过的 id=N
+    described: Mapped[bool] = mapped_column(Boolean, default=False)   # AI 写过卡片了没有
+    describe_attempts: Mapped[int] = mapped_column(default=0)

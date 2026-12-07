@@ -22,7 +22,7 @@ CMDS = {"import", "ls", "dirs", "libs", "tags", "job",
         "cite", "export", "note", "note-set", "rename-files",
         "proxy-test", "mail-test", "intents", "mkintent", "discover", "mktopic", "dests", "route", "dups", "dismiss",
         "chat", "chatend", "chatroom", "rooms", "rooms-rm", "chattag", "aitag",
-        "backup", "backups", "backup-file", "backup-import", "backup-rm", "history", "chats", "chat-log"}
+        "backup", "backups", "backup-file", "backup-import", "backup-rm", "history", "chats", "chat-log", "history-index", "history-read"}
 
 
 def _post(client, token, params):
@@ -2291,3 +2291,21 @@ def test_paper_chats_can_be_listed_searched_and_read(client, monkeypatch):
     stranger = api_token(client)
     assert _get(client, stranger, {"cmd": "chat-log", "thread_id": t1.id}).status_code == 404
     assert _get(client, stranger, {"cmd": "chats"}).json()["result"]["total"] == 0
+
+
+def test_history_index_then_read_a_segment(client, monkeypatch):
+    from domain.ai_control import post_agent_message, post_topic_break, post_user_text
+    token, _url, _lib = setup(client, monkeypatch, username="hx1")
+    session = next(client.app.dependency_overrides[db_dependency_for_history]())
+    post_user_text(session, account_id=1, room_id=None, text="聊聊认知韧性")
+    post_agent_message(session, account_id=1, room_id=None, text="结论在 id=1640 那篇")
+    post_topic_break(session, account_id=1)
+    post_user_text(session, account_id=1, room_id=None, text="另一件事")
+    post_topic_break(session, account_id=1)
+    session.commit()
+    index = _get(client, token, {"cmd": "history-index"}).json()["result"]
+    assert [i["title"] for i in index["items"]] == ["另一件事", "聊聊认知韧性"] and index["items"][1]["work_ids"] == [1640]
+    found = _get(client, token, {"cmd": "history-index", "q": "1640"}).json()["result"]
+    read = _get(client, token, {"cmd": "history-read", "id": found["items"][0]["id"]}).json()["result"]
+    assert [m["who"] for m in read["items"]] == ["用户", "机器人"] and "1640" in read["items"][1]["text"]
+    assert _get(client, token, {"cmd": "history-read", "id": 9999}).status_code == 404

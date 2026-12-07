@@ -112,6 +112,10 @@ class AccountBot:
 
     # ── 组装 ────────────────────────────────────────────────────────────
 
+    def _new_topic(self):
+        """「换个话题」切段的回调；没有持久对话记录的通道不需要。"""
+        return None
+
     def _memory(self):
         """对话记忆。基类用进程内的；真正托管 Agent 的 `WebSession` 换成记在数据库里的（重启不丢）。"""
         return ListMemory()
@@ -163,7 +167,7 @@ class AccountBot:
             # 话题开在哪个目的地要记下来才删得掉；没有目的地概念的通道（桌面页）不记
             room_destination=getattr(channel, "room_destination", self.config.destination_id) if rooms else None,
             room_bound=getattr(channel, "bind_room", None) if rooms else None,
-            memory=self._memory(), summarizer=self._summarizer(),
+            memory=self._memory(), summarizer=self._summarizer(), new_topic=self._new_topic(),
         )
 
     def _handle(self, agent: Agent, channel: Channel, event: Event) -> None:

@@ -82,7 +82,7 @@ _SYSTEM = """\
 14. 简洁。say 用中文，不超过两句话（最终总结可以稍长，但别啰嗦）。
 15. **用户要求「列出/列举/有哪些」时，把查到的内容完整逐条列出（一条一行：标题、年份、id），不要只挑几条、不要用省略号代替**；内容很长系统会自动分成多条消息发出，你不用替它省。
 16. 命令结果里如果带 `_note` / `_shown` / `_total`，说明结果**没给全**：先读 `_note`，需要时用其中说的 page 继续取，取全了再回答；绝不要把没看到的当成不存在，也不要说「只有这几条」。
-17. 用户提到「上面/刚才/之前说的/前面那个」而对话里找不到时，先用 `history` 命令查之前的对话记录（可按关键词），再回答；不要凭空猜。"""
+17. 用户提到「上面/刚才/之前说的/前面那个」而对话里找不到时，**像翻笔记一样找**：先 `history-index`（对话目录，可带 q 关键词或 days），挑最相关的段，用 `history-read` 读那一段原文（不够再读别的段），回答时说明是哪一天聊的；目录里找不到再用 `history` 按关键词搜。不要凭空猜。论文聊天的记录用 `chats` / `chat-log` 查。"""
 
 
 def _format_commands(commands: Sequence[Mapping[str, Any]]) -> str:
@@ -171,6 +171,49 @@ def summarize_dialogue(
     else:
         raise PlannerError(f"压缩对话失败：{last}") from last
     return redact_text(result.text.strip(), policy=with_known_values([api_key]))
+
+
+class SegmentCard(BaseModel):
+    title: str = Field(description="不超过 20 个字的标题")
+    summary: str = Field(description="两到四句话：聊了什么、结论是什么、提到哪些文献（id=数字）")
+    tags: list[str] = Field(default_factory=list, description="1 到 5 个话题标签，短词")
+
+
+_CARD_SYSTEM = """\
+给「命令机器人」和用户的一段对话写目录卡片，方便以后回头找。标题要具体（别写「对话」「咨询」这种空话）；
+摘要保留结论和关键对象（文献 id=数字、研究意图名、文件夹/标签名）；标签是话题词。用中文。只输出 JSON。"""
+
+
+def describe_segment(
+    dialogue: str,
+    *,
+    provider: str,
+    model: str,
+    api_key: str,
+    base_url: str | None = None,
+    transport=None,
+    resolve=None,
+) -> SegmentCard:
+    """给一段命令对话写目录卡片（标题/摘要/话题标签）。"""
+    if provider not in _PROVIDER_FNS:
+        raise PlannerError(f"不认识的 provider：{provider}")
+    kwargs: dict[str, object] = {
+        "response_model": SegmentCard, "messages": [{"role": "user", "content": dialogue[:12000]}],
+        "model": model, "api_key": api_key, "system": _CARD_SYSTEM,
+    }
+    if base_url:
+        kwargs["base_url"] = base_url
+    if transport is not None:
+        kwargs["transport"] = transport
+    if resolve is not None:
+        kwargs["resolve"] = resolve
+    try:
+        card = _PROVIDER_FNS[provider](**kwargs)
+    except _PROVIDER_ERRORS as exc:
+        raise PlannerError(f"写目录卡片失败：{exc}") from exc
+    policy = with_known_values([api_key])
+    card.title, card.summary = redact_text(card.title, policy=policy), redact_text(card.summary, policy=policy)
+    return card
 
 
 def plan_command(

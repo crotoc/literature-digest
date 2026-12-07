@@ -45,6 +45,9 @@ PENDING_TTL_SECONDS = 600
 WATCH_INTERVAL_SECONDS = 8
 WATCH_MAX_AGE_SECONDS = 6 * 3600
 
+#: 说这些就在对话目录里另起一段（手动换话题；不说也会按停顿/长度自动切）
+NEW_TOPIC_WORDS = frozenset({"换个话题", "换话题", "新话题", "/new"})
+
 END_WORDS = frozenset({"/end", "聊完了", "聊完", "结束", "结束聊天", "退出聊天", "end"})
 HELP_TEXT = (
     "直接用口语告诉我要做什么：\n"
@@ -193,7 +196,7 @@ class Agent:
         room_destination: int | None = None,
         room_bound: Callable[[int, int], None] | None = None,
         memory=None, summarizer: Callable[[str, str], str] | None = None,
-        context_limit: int = CONTEXT_LIMIT_CHARS,
+        context_limit: int = CONTEXT_LIMIT_CHARS, new_topic: Callable[[], None] | None = None,
     ) -> None:
         """`command_room`：命令话题 id（开了话题的群）；None = 普通频道/不分话题。
         `open_room`/`close_room`：给了就是「每场聊文献自动开一个话题、聊完关掉」模式；
@@ -220,6 +223,7 @@ class Agent:
         self.memory = memory if memory is not None else ListMemory()
         self.summarizer = summarizer              # (已有摘要, 要并入的新对话) → 新摘要；没有就用机械摘要
         self.context_limit = context_limit
+        self.new_topic = new_topic                # 在对话目录里切一刀（有持久记录的通道才给）
         self._commands: list[dict] | None = None
 
     @property
@@ -261,6 +265,11 @@ class Agent:
                 return
             if room != self.command_room:
                 return          # 刚被空闲超时收掉的聊天话题
+            if text.lower() in NEW_TOPIC_WORDS:
+                if self.new_topic is not None:
+                    self.new_topic()
+                self.say("好的，换个话题。刚才那段已经记进对话目录。")
+                return
             self._run_planner(text)
         except ExeError as exc:
             self.say(f"⚠️ 命令没跑成：{exc.detail}")

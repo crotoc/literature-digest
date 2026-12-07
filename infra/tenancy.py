@@ -50,6 +50,7 @@ PARTITIONS: dict[str, str] = {
     "backup_records": ACCOUNT,
     "ai_control_rooms": ACCOUNT,
     "ai_control_messages": ACCOUNT,
+    "ai_control_segments": ACCOUNT,
     "rooms": ACCOUNT,
     # ── 文库库 ──
     "works": LIBRARY,

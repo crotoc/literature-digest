@@ -17,6 +17,9 @@ from domain.ai_control.models import AiControlMessage, AiControlRoom
 MAX_TEXT_CHARS = 8000
 
 
+_HIDDEN_KINDS = ("note", "break")
+
+
 class RoomNotFound(Exception):
     """这个会话不存在，或不属于这个账号。"""
 
@@ -264,7 +267,7 @@ def list_messages(
     _own_room(db, account_id, room_id)
     stmt = select(AiControlMessage).where(
         AiControlMessage.account_id == account_id, AiControlMessage.id > after_id,
-        AiControlMessage.kind != "note",                      # 机器人的记忆条目不在界面上显示
+        AiControlMessage.kind.not_in(_HIDDEN_KINDS),         # 记忆条目、换话题标记不在界面上显示
         AiControlMessage.room_id.is_(None) if room_id is None else AiControlMessage.room_id == room_id,
     ).order_by(AiControlMessage.id).limit(limit)
     return [_message_dto(r) for r in db.scalars(stmt)]
@@ -277,7 +280,7 @@ def list_recent(
     打开页面只取最新一页，命令栏用几个月后也不会一次读全部历史。"""
     _own_room(db, account_id, room_id)
     stmt = select(AiControlMessage).where(
-        AiControlMessage.account_id == account_id, AiControlMessage.kind != "note",
+        AiControlMessage.account_id == account_id, AiControlMessage.kind.not_in(_HIDDEN_KINDS),
         AiControlMessage.room_id.is_(None) if room_id is None else AiControlMessage.room_id == room_id)
     if before_id is not None:
         stmt = stmt.where(AiControlMessage.id < before_id)
