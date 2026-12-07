@@ -151,3 +151,10 @@ def test_page_ships_the_latest_messages_in_the_first_response(client):
     post_agent_message(session, account_id=account, room_id=None, text="visible-on-first-paint")
     session.commit()
     assert "visible-on-first-paint" in client.get("/ai").text
+
+
+def test_page_script_never_hands_draw_straight_to_foreach(client):
+    """forEach 会把下标当第二个参数传给回调：下标 ≥1 的消息被当成「更早的」而没画出来，
+    表现成命令栏空白/消息一条条蹦（beta5 的 bug）。脚本里必须包一层函数。"""
+    _register(client, "foreach")
+    assert "forEach(draw)" not in client.get("/ai").text
