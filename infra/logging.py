@@ -27,8 +27,12 @@ def current_request_id() -> str | None:
 _BOT_TOKEN_IN_URL = re.compile(r"/bot\d+:[A-Za-z0-9_-]+")
 
 
+#: NCBI 等把 API key 放在查询串里，httpx 的请求日志会原样记下整个网址
+_KEY_IN_QUERY = re.compile(r"([?&](?:api_key|apikey|access_token|key|token)=)[^&\s\"'\\]+", re.IGNORECASE)
+
+
 def redact(text: str) -> str:
-    return _BOT_TOKEN_IN_URL.sub("/bot<已隐藏>", text)
+    return _KEY_IN_QUERY.sub(r"\1<已隐藏>", _BOT_TOKEN_IN_URL.sub("/bot<已隐藏>", text))
 
 
 class JsonFormatter(logging.Formatter):

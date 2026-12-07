@@ -112,8 +112,7 @@ def search(
 ) -> list[tuple[str, Record]]:
     """按关键词搜索（`features/discovery` 用，不是 `features/metadata_lookup`
     的单条查找）。分两步：`esearch.fcgi` 按 `term` 查出匹配的 PMID 列表，
-    再用 `esummary.fcgi` 批量查这批 PMID 的摘要（一次请求、逗号拼接 id，
-    不是逐个调 `lookup_by_pmid`——避免对一次搜索发出 N+1 次请求）。返回
+    再用 `efetch.fcgi`（`lookup_by_pmids`，带摘要）批量取这批 PMID 的记录。返回
     `(pmid, Record)` 的列表。
 
     `mindate`/`maxdate` 要求 PubMed 的日期格式 `"YYYY/MM/DD"`，对应
@@ -144,9 +143,11 @@ def search(
     del total  # `search()` 的调用方要的是记录，不是"一共多少条"
     if not pmids:
         return []
-    return _fetch_summaries(
+    # efetch 而不是 esummary：esummary 没有摘要，意图判相关性、AI 筛选就只剩标题可看
+    records = lookup_by_pmids(
         pmids, api_key=api_key, rate_limiter=rate_limiter, transport=transport, resolve=resolve
     )
+    return [(pmid, records[pmid]) for pmid in pmids if pmid in records]     # 保持 esearch 的排序
 
 
 def title_term(title: str) -> str:
@@ -489,41 +490,6 @@ def search_ids(
     except (TypeError, ValueError):
         total = len(pmids)
     return total, pmids
-
-
-def _fetch_summaries(
-    pmids: list[str],
-    *,
-    api_key: str | None,
-    rate_limiter: RateLimiter | None,
-    transport,
-    resolve,
-) -> list[tuple[str, Record]]:
-    params = {"db": "pubmed", "id": ",".join(pmids), "retmode": "json"}
-    if api_key:
-        params["api_key"] = api_key
-    try:
-        result = fetch(
-            BASE_URL, params=params, rate_limiter=rate_limiter, transport=transport, resolve=resolve
-        )
-    except HttpFetchError as exc:
-        raise PubMedError(f"批量查询 PubMed 摘要失败：{pmids}") from exc
-
-    if result.status_code >= 400:
-        raise PubMedError(f"PubMed 返回 {result.status_code}")
-
-    payload = json.loads(result.content)
-    outer_result = payload.get("result")
-    if not isinstance(outer_result, dict):
-        raise PubMedError("PubMed esummary 响应里没有 result 字段")
-
-    results = []
-    for pmid in outer_result.get("uids") or []:
-        summary = outer_result.get(pmid)
-        if not isinstance(summary, dict) or "error" in summary:
-            continue
-        results.append((pmid, _record_from_summary(summary)))
-    return results
 
 
 def _record_from_summary(summary: dict) -> Record:

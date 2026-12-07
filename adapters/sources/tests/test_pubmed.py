@@ -10,6 +10,7 @@ from adapters.sources.pubmed import (
     search,
     title_term,
 )
+from adapters.sources.pubmed_testing import efetch_xml
 
 _FAKE_RESOLVE = lambda host: ["130.14.29.110"]  # noqa: E731
 
@@ -199,7 +200,9 @@ def _two_step_transport(esearch_body: dict, esummary_body: dict):
     def handler(request: httpx.Request) -> httpx.Response:
         if "esearch.fcgi" in str(request.url):
             return httpx.Response(200, json=esearch_body)
-        return httpx.Response(200, json=esummary_body)
+        assert "efetch.fcgi" in str(request.url), "取记录必须走带摘要的 efetch"
+        result = esummary_body.get("result", {})
+        return httpx.Response(200, text=efetch_xml({k: v for k, v in result.items() if k != "uids"}))
 
     return httpx.MockTransport(handler)
 
@@ -215,6 +218,7 @@ def test_search_returns_pmid_record_pairs():
     pmid, record = results[0]
     assert pmid == PMID
     assert record.title == "A randomized trial of something important."
+    assert record.abstract, "意图判相关性要靠摘要"
 
 
 def test_title_term_does_not_quote_the_title():
@@ -251,7 +255,7 @@ def test_search_does_not_sort_by_default():
         if "esearch.fcgi" in str(request.url):
             seen.append(dict(request.url.params))
             return httpx.Response(200, json={"esearchresult": {"idlist": [PMID]}})
-        return httpx.Response(200, json=_result_payload())
+        return httpx.Response(200, text=efetch_xml({PMID: PUBMED_SUMMARY}))
 
     search("randomized trial", transport=httpx.MockTransport(handler), resolve=_FAKE_RESOLVE)
     assert "sort" not in seen[0], seen[0]
@@ -267,7 +271,7 @@ def test_search_passes_sort_through_to_esearch():
         if "esearch.fcgi" in str(request.url):
             seen.append(dict(request.url.params))
             return httpx.Response(200, json={"esearchresult": {"idlist": [PMID]}})
-        return httpx.Response(200, json=_result_payload())
+        return httpx.Response(200, text=efetch_xml({PMID: PUBMED_SUMMARY}))
 
     search(
         "randomized trial",

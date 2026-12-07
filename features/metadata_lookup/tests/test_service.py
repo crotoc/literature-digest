@@ -3,6 +3,7 @@ from urllib.parse import quote
 import httpx
 import pytest
 
+from adapters.sources.pubmed_testing import efetch_xml
 from caps.secrets import derive_key
 from domain.connections import create_connection
 from domain.jobs import claim_next_job, list_jobs
@@ -88,9 +89,7 @@ def _pubmed_transport(status_code: int = 200, found: bool = True):
     def handler(request: httpx.Request) -> httpx.Response:
         if status_code != 200:
             return httpx.Response(status_code, content=b"error")
-        if not found:
-            return httpx.Response(200, json={"result": {"uids": []}})
-        return httpx.Response(200, json={"result": {"uids": [PMID], PMID: PUBMED_SUMMARY}})
+        return httpx.Response(200, text=efetch_xml({PMID: PUBMED_SUMMARY} if found else {}))
 
     return httpx.MockTransport(handler)
 
@@ -226,7 +225,7 @@ def test_lookup_record_pubmed_uses_decrypted_api_key(db):
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.update(dict(request.url.params))
-        return httpx.Response(200, json={"result": {"uids": [PMID], PMID: PUBMED_SUMMARY}})
+        return httpx.Response(200, text=efetch_xml({PMID: PUBMED_SUMMARY}))
 
     lookup_record(
         db,
@@ -408,8 +407,8 @@ _ESUMMARY_ONE = {
 
 
 def _pubmed_search_transport(*, count, idlist, seen=None):
-    """esearch 回命中数+id，esummary 回那一条。`find_record_by_title` 的第二步
-    走的是 `lookup_record`（esummary），所以两个端点都要桩。"""
+    """esearch 回命中数+id，efetch 回那一条。`find_record_by_title` 的第二步
+    走的是 `lookup_record`（efetch），所以两个端点都要桩。"""
 
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
@@ -417,7 +416,8 @@ def _pubmed_search_transport(*, count, idlist, seen=None):
             seen.append(dict(request.url.params))
         if "esearch.fcgi" in url:
             return httpx.Response(200, json={"esearchresult": {"count": str(count), "idlist": idlist}})
-        return httpx.Response(200, json=_ESUMMARY_ONE)
+        result = _ESUMMARY_ONE["result"]
+        return httpx.Response(200, text=efetch_xml({k: v for k, v in result.items() if k != "uids"}))
 
     return httpx.MockTransport(handler)
 
