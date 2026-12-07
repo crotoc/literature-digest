@@ -249,6 +249,7 @@ def ai_control_delete_room(
     try:
         if room.chat_thread_id is not None:
             drop_room_for_thread(session, account.id, room.chat_thread_id)
+            bind_library_of_thread(session, account.id, room.chat_thread_id)
             try:
                 delete_thread(session, room.chat_thread_id, account_id=account.id)
             except ChatThreadNotFound:

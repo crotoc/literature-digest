@@ -561,7 +561,7 @@ def test_the_dedupe_category_disappears_when_the_last_pair_is_resolved(client):
 
     gen = _session(client)
     session = next(gen)
-    bind_test_tenant(session)
+    bind_test_tenant(session, account_id, library_id)
     try:
         resolve_duplicate_candidate(session, candidate_id, status="dismissed")
         session.commit()
@@ -597,6 +597,7 @@ def test_a_blocked_fetch_carries_a_clickable_resolve_url(client):
     bind_test_tenant(session)
     try:
         library = create_library(session, owner_account_id=account_id, name="wall lib")
+        bind_test_tenant(session, account_id, library.id)
         work = create_work(session, library_id=library.id, title="被挡住的那篇")
         job = create_job(
             session, account_id=account_id, kind=JOB_KIND_FULLTEXT, library_id=library.id

@@ -9,6 +9,7 @@
 import re
 
 from features.fulltext.service import PROXY_PROBE_HOST_PATTERN
+from infra.db import bind_test_tenant
 
 PASSWORD = "correct-horse-battery-staple"
 PDF_BYTES = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n%%EOF\n"
@@ -67,7 +68,11 @@ def test_a_pdf_sent_back_by_the_extension_is_renamed_to_the_template(client, mon
     ).status_code == 200
     token = _api_token(client)
 
-    monkeypatch.setattr(fulltext_api, "record_upload", lambda *a, **k: attachment_id)
+    def uploaded(session, *a, **k):
+        bind_test_tenant(session)          # 真的 record_upload 会按 trace 绑定文库，桩要做同样的事
+        return attachment_id
+
+    monkeypatch.setattr(fulltext_api, "record_upload", uploaded)
     response = client.post(
         "/api/extension/fulltext/upload",
         params={"job_id": 1},

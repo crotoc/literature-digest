@@ -368,6 +368,7 @@ def test_end_chat_summarizes_and_writes_a_note(client):
 
     gen = client.app.dependency_overrides[db_dependency]()
     session = next(gen)
+    bind_test_tenant(session)
     try:
         note = get_work_note(session, work_id)
         assert note is not None and "讨论了这篇的主要内容" in note.content
@@ -391,6 +392,7 @@ def test_end_chat_without_any_discussion_does_not_write_a_note(client):
 
     gen = client.app.dependency_overrides[db_dependency]()
     session = next(gen)
+    bind_test_tenant(session)
     try:
         assert get_work_note(session, work_id) is None
     finally:
@@ -747,6 +749,7 @@ def test_chat_panel_files_bar_only_offers_zip_with_more_than_one_attachment(clie
     digest = store.put(b"supplementary data").digest
     gen = client.app.dependency_overrides[db_dependency]()
     session = next(gen)
+    bind_test_tenant(session)
     try:
         create_attachment(
             session, library_id=library_id, work_id=work_id, filename="supp.pdf",
