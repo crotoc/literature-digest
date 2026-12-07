@@ -125,7 +125,7 @@ from domain.rooms import (
 )
 from domain.schedules import delete_schedule, get_schedule, upsert_schedule
 from domain.tags import delete_tag, list_tags
-from domain.works import find_by_identifier, get_work, list_works, metadata_field_count
+from domain.works import WorkNotFound, find_by_identifier, get_work, list_works, metadata_field_count
 from features.ai_chat import AiChatError
 from features.ai_enrichment import (
     NO_AI_PROFILE_ERROR,
@@ -2110,8 +2110,11 @@ def _run_chats(ctx: Ctx, p: ChatsParams) -> Any:
     for thread in list_threads_for_account(ctx.session, account_id=ctx.account_id):
         if (only_work is not None and thread.work_id != only_work) or (hits is not None and thread.id not in hits):
             continue
-        work = get_work(ctx.session, thread.work_id)
-        if work is None or work.library_id != resolved.id:
+        try:
+            work = get_work(ctx.session, thread.work_id)
+        except WorkNotFound:          # 聊过的文章进了回收站：跳过它，别让整个列表报错
+            continue
+        if work.library_id != resolved.id:
             continue
         rows.append((thread, work))
     items = []
