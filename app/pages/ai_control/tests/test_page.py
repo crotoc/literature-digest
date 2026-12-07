@@ -142,3 +142,12 @@ def test_opening_loads_only_the_latest_page_and_history_loads_older(client, monk
     newer = client.get(f"/ai/poll?after={first['messages'][-1]['id']}").json()
     assert newer["messages"] == [] and not newer["has_more"]
     assert client.get("/ai/history?before=1&room=999").status_code == 404
+
+
+def test_page_ships_the_latest_messages_in_the_first_response(client):
+    _register(client, "firstpaint")
+    session = _db(client)
+    account = _account_id(client, "firstpaint")
+    post_agent_message(session, account_id=account, room_id=None, text="visible-on-first-paint")
+    session.commit()
+    assert "visible-on-first-paint" in client.get("/ai").text

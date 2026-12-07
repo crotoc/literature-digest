@@ -180,7 +180,11 @@
     clearTimeout(timer);
     timer = setTimeout(function () { poll().then(schedule); }, document.hidden ? 5000 : 1500);
   }
-  drawTabs(); poll().then(schedule);
+  drawTabs();
+  var initial = {{ initial | tojson }};
+  initial.forEach(draw);
+  if (initial.length) { oldest = initial[0].id; setMore({{ 'true' if has_more else 'false' }}); log.scrollTop = log.scrollHeight; }
+  poll().then(schedule);
 })();
 </script>
 {% endblock %}

@@ -63,11 +63,13 @@ def ai_control_page(
         return RedirectResponse("/login", status_code=303)
     room_id = _room_param(room)
     try:
-        list_messages(session, account_id=account.id, room_id=room_id, limit=1)   # 只为核对归属
+        recent, has_more = list_recent(session, account_id=account.id, room_id=room_id, limit=PAGE_SIZE)
     except RoomNotFound:
         return RedirectResponse("/ai", status_code=303)
     return templates.TemplateResponse(request, "ai_control/index.html", {
         "active_nav": "ai_control", "room_id": room_id or 0,
+        # 最近一页随页面一起给：打开/切标签时整段对话第一帧就在，不用等一次轮询再画
+        "initial": [_message_json(m) for m in recent], "has_more": has_more,
         "rooms": _rooms_json(session, account.id), "mirror": _mirror(session, account.id),
     })
 
