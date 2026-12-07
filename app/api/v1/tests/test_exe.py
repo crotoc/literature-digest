@@ -23,7 +23,7 @@ CMDS = {"import", "ls", "dirs", "libs", "tags", "job",
         "cite", "export", "note", "note-set", "rename-files",
         "proxy-test", "mail-test", "intents", "mkintent", "discover", "mktopic", "dests", "route", "dups", "dismiss",
         "chat", "chatend", "chatroom", "rooms", "rooms-rm", "chattag", "aitag",
-        "backup", "backups", "backup-file", "backup-import", "backup-rm", "history", "chats", "chat-log", "history-index", "history-read", "delete", "setintent"}
+        "backup", "backups", "backup-file", "backup-import", "backup-rm", "history", "chats", "chat-log", "history-index", "history-read", "delete", "setintent", "screen"}
 
 
 def _post(client, token, params):
@@ -2385,3 +2385,41 @@ def test_setintent_changes_in_place_and_rejudges_only_the_unimported(client, mon
     assert not is_seen(session, intent_id=intent.id, source="pubmed", source_id="dropped")
     assert _post(client, token, {"cmd": "setintent", "intent": "认知韧性"}).status_code == 400
     assert _post(client, token, {"cmd": "setintent", "intent": "认知韧性", "cron": "bad"}).status_code == 400
+
+
+# ── cmd: screen ────────────────────────────────────────────────────────────
+
+
+def test_screen_lets_ai_read_abstracts_and_changes_nothing(client, monkeypatch):
+    token, _url, _lib = setup(client, monkeypatch, username="scr1",
+                              by_pmid={"1001": record("1001", "Microglial transitions"),
+                                       "1002": record("1002", "A cohort study")})
+    _ai_setup(client)
+    first = _imported_work(client, token)
+    second = _post(client, token, {"cmd": "import", "term": "1002"}).json()["result"]["items"][0]["work_id"]
+    sent = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.content.decode())
+        content = json.dumps({"items": [{"id": first, "verdict": "yes", "reason": "摘要提到 snRNA-seq"},
+                                        {"id": 999999, "verdict": "yes", "reason": "不在范围里的 id 要丢掉"}]})
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    tags_before = _get(client, token, {"cmd": "tags"}).json()["result"]
+    _with_ai(client, httpx.MockTransport(handler))
+    try:
+        response = _get(client, token, {"cmd": "screen", "q": "s", "question": "用了单细胞数据吗"})
+    finally:
+        _unwith_ai(client)
+    assert response.status_code == 200, response.text
+    result = response.json()["result"]
+    assert [w["id"] for w in result["yes"]] == [first]
+    assert result["unjudged"] == [second] and result["read"] == 2      # 模型漏判的如实报告
+    assert "An abstract." in sent[0]                                  # 摘要确实给了模型
+    assert _get(client, token, {"cmd": "tags"}).json()["result"] == tags_before
+
+
+def test_screen_needs_a_scope(client, monkeypatch):
+    token, _url, _lib = setup(client, monkeypatch, username="scr2")
+    _ai_setup(client)
+    assert _get(client, token, {"cmd": "screen", "question": "用了单细胞吗"}).status_code == 400

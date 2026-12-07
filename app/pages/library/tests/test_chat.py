@@ -18,6 +18,7 @@ from app.shell.deps import blob_store as blob_store_dependency
 from app.shell.deps import db as db_dependency
 from domain.attachments import create_attachment
 from domain.pdf_chunks import list_chunks_for_work
+from features.annotating import get_work_note
 from infra.db import bind_test_tenant
 
 PASSWORD = "correct-horse-battery-staple"
@@ -64,6 +65,15 @@ def _create_ai_profile(client, *, api_key="sk-test"):
 
 def _answer_transport(text: str):
     content = json.dumps({"answer": text})
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    return httpx.MockTransport(handler)
+
+
+def _summary_transport(summary: str, tags: list[str] | None = None):
+    content = json.dumps({"summary": summary, "tags": tags or []})
 
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
@@ -314,6 +324,77 @@ def test_no_ai_connection_is_recorded_as_a_system_message_not_a_500(client):
     )
     assert response.status_code == 200
     assert "没有配置 AI 连接" in response.text
+
+
+# ── 结束对话 ──────────────────────────────────────────────────────────────
+
+
+def test_end_chat_without_ai_connection_is_recorded_as_a_system_message(client):
+    _register(client, username="chatend1", email="chatend1@example.org")
+    library_url = _library_url(client)
+    work_id = _import_sample(client)
+
+    created = client.post(f"{library_url}works/{work_id}/chat/threads")
+    thread_id = int(re.search(r"thread_id=(\d+)", str(created.url)).group(1))
+
+    response = client.post(f"{library_url}works/{work_id}/chat/threads/{thread_id}/end")
+    assert response.status_code == 200
+    assert "没有配置 AI 连接" in response.text
+
+
+def test_end_chat_summarizes_and_writes_a_note(client):
+    _register(client, username="chatend2", email="chatend2@example.org")
+    library_url = _library_url(client)
+    work_id = _import_sample(client)
+    _create_ai_profile(client)
+
+    created = client.post(f"{library_url}works/{work_id}/chat/threads")
+    thread_id = int(re.search(r"thread_id=(\d+)", str(created.url)).group(1))
+
+    client.app.dependency_overrides[ai_llm_transport_dependency] = lambda: _answer_transport("答案")
+    client.post(
+        f"{library_url}works/{work_id}/chat/threads/{thread_id}/messages",
+        data={"question": "这篇讲了什么"},
+    )
+
+    client.app.dependency_overrides[ai_llm_transport_dependency] = lambda: _summary_transport(
+        "讨论了这篇的主要内容", tags=["foo", "bar"]
+    )
+    response = client.post(f"{library_url}works/{work_id}/chat/threads/{thread_id}/end")
+    assert response.status_code == 200
+    # 面板里留一条消息提醒已经存下来了，不是一次性弹窗
+    assert "已总结并存入" in response.text and "讨论了这篇的主要内容" in response.text
+    assert "foo" in response.text and "bar" in response.text
+
+    gen = client.app.dependency_overrides[db_dependency]()
+    session = next(gen)
+    try:
+        note = get_work_note(session, work_id)
+        assert note is not None and "讨论了这篇的主要内容" in note.content
+        assert f"会话 #{thread_id}" in note.content
+    finally:
+        gen.close()
+
+
+def test_end_chat_without_any_discussion_does_not_write_a_note(client):
+    _register(client, username="chatend3", email="chatend3@example.org")
+    library_url = _library_url(client)
+    work_id = _import_sample(client)
+    _create_ai_profile(client)
+
+    created = client.post(f"{library_url}works/{work_id}/chat/threads")
+    thread_id = int(re.search(r"thread_id=(\d+)", str(created.url)).group(1))
+
+    response = client.post(f"{library_url}works/{work_id}/chat/threads/{thread_id}/end")
+    assert response.status_code == 200
+    assert "没有写备注" in response.text
+
+    gen = client.app.dependency_overrides[db_dependency]()
+    session = next(gen)
+    try:
+        assert get_work_note(session, work_id) is None
+    finally:
+        gen.close()
 
 
 # ── 改名会话 ──────────────────────────────────────────────────────────────
@@ -646,3 +727,37 @@ def test_chat_page_offers_the_pdf_like_the_card_does(client):
     for query in ("", "?embed=1", "?panel=1"):
         html = client.get(f"{library_url}works/{work_id}/chat{query}").text
         assert "📄 PDF" in html and f"works/{work_id}/attachments/" in html
+
+
+def test_chat_panel_files_bar_only_offers_zip_with_more_than_one_attachment(client):
+    _register(client, username="chatfiles", email="chatfiles@example.org")
+    library_id = _library_id(client)
+    library_url = _library_url(client)
+    work_id = _import_sample(client)
+
+    # 没有任何附件：不显示这一条
+    assert "chat-files-bar" not in client.get(f"{library_url}works/{work_id}/chat").text
+
+    _attach_main_pdf(client, library_id=library_id, work_id=work_id)
+    page = client.get(f"{library_url}works/{work_id}/chat").text
+    assert "paper.pdf" in page and f"works/{work_id}/attachments/" in page
+    assert f"works/{work_id}/attachments/zip" not in page  # 只有一个文件，不用打包
+
+    store = client.app.dependency_overrides[blob_store_dependency]()
+    digest = store.put(b"supplementary data").digest
+    gen = client.app.dependency_overrides[db_dependency]()
+    session = next(gen)
+    try:
+        create_attachment(
+            session, library_id=library_id, work_id=work_id, filename="supp.pdf",
+            digest=digest, size=19, role="other", content_type="application/pdf",
+        )
+        session.commit()
+    finally:
+        gen.close()
+
+    page2 = client.get(f"{library_url}works/{work_id}/chat").text
+    assert "supp.pdf" in page2 and f"works/{work_id}/attachments/zip" in page2
+
+    zipped = client.get(f"{library_url}works/{work_id}/attachments/zip")
+    assert zipped.status_code == 200 and zipped.headers["content-type"] == "application/zip"

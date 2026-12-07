@@ -53,6 +53,19 @@
     </div>
   </aside>
   <div class="chat-panel-main">
+    {# 这篇的实体文件链接放在最上面——方便直接下载丢给别的工具分析，不用
+       先去文献库那边找附件。多个文件时额外给一个打包 zip 的链接。 #}
+    {% if attachments %}
+      <div class="chat-files-bar">
+        <span class="muted">原文件：</span>
+        {% for a in attachments %}
+          <a href="/l/{{ slug_and_id }}/works/{{ work.id }}/attachments/{{ a.id }}/download"{{ away }}>{{ a.filename }}</a>
+        {% endfor %}
+        {% if attachments|length > 1 %}
+          <a href="/l/{{ slug_and_id }}/works/{{ work.id }}/attachments/zip"{{ away }}>📦 全部打包下载（.zip）</a>
+        {% endif %}
+      </div>
+    {% endif %}
     {# 这篇聊的材料基于什么——全文检索还是标题/摘要——不让用户猜
        （2026-11-17，用户发现"没有 PDF 的话这是在聊什么"看不出来）。有/没有
        主 PDF 都显示，新建会话前就能看到，不是开聊之后才知道。右边"导出会话"
@@ -95,6 +108,12 @@
            title="同一段聊天在「AI 控制」里的会话">在 AI 控制打开</a>
         <button type="button" class="chat-export-btn" data-chat-export
                 title="导出这个会话为 .md" aria-label="导出这个会话为 .md">⬇ 导出会话</button>
+        <form method="post" class="d-inline"{{ away }}
+              action="/l/{{ slug_and_id }}/works/{{ work.id }}/chat/threads/{{ active_thread.id }}/end{{ embed_q }}"
+              onsubmit="return confirm('结束这场对话？AI 会把聊天内容总结一下，存进这篇的备注。')">
+          <button type="submit" class="chat-export-btn"
+                  title="AI 总结这场对话，存进这篇的备注">🔚 结束对话</button>
+        </form>
         {% if telegram_handoff %}
           <form method="post" class="d-inline"{{ away }}
                 action="/l/{{ slug_and_id }}/works/{{ work.id }}/chat/threads/{{ active_thread.id }}/to-telegram">
