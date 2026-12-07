@@ -24,6 +24,7 @@ from app.bot.config import BotConfig, get_bot_settings
 from app.bot.exe_client import ExeClient
 from app.bot.memory import DbMemory
 from app.bot.runner import AccountBot, ensure_api_token
+from app.shell.tenant import scan_accounts
 from domain.ai_control import (
     RoomNotFound,
     accounts_with_pending,
@@ -39,7 +40,7 @@ from domain.ai_control import (
 )
 from features.ai_enrichment import NO_AI_PROFILE_ERROR, default_ai_profile_id, resolve_ai_profile
 from features.command_planner import PlannerError, describe_segment
-from infra.db import SessionFactory
+from infra.db import SessionFactory, bind_account
 
 log = logging.getLogger(__name__)
 
@@ -118,6 +119,7 @@ class WebSession(AccountBot):
     def _new_topic(self):
         def cut() -> None:
             with SessionFactory() as db:
+                bind_account(db, self.config.account_id)
                 post_topic_break(db, account_id=self.config.account_id)
                 db.commit()
 
@@ -127,6 +129,7 @@ class WebSession(AccountBot):
         """处理完消息后：把收口的对话切段进目录，顺手给一段还没卡片的写卡片（一次最多一段，不拖慢回话）。"""
         account_id = self.config.account_id
         with SessionFactory() as db:
+            bind_account(db, account_id)
             sync_segments(db, account_id=account_id)
             db.commit()
             pending = segments_to_describe(db, account_id=account_id, limit=1)
@@ -140,10 +143,12 @@ class WebSession(AccountBot):
         except Exception:  # noqa: BLE001 — 没配 AI/调用失败：保留首句标题，之后再试
             log.warning("账号 %s 写对话目录卡片失败", account_id, exc_info=True)
             with SessionFactory() as db:
+                bind_account(db, account_id)
                 note_describe_failure(db, account_id=account_id, segment_id=segment.id)
                 db.commit()
             return
         with SessionFactory() as db:
+            bind_account(db, account_id)
             set_segment_card(db, account_id=account_id, segment_id=segment.id, title=card.title,
                              summary=card.summary, tags=card.tags)
             db.commit()
@@ -153,6 +158,7 @@ class WebSession(AccountBot):
 
         def describe(dialogue: str):
             with SessionFactory() as db:
+                bind_account(db, account_id)
                 connection_id = default_ai_profile_id(db, account_id=account_id)
                 if connection_id is None:
                     raise PlannerError(NO_AI_PROFILE_ERROR)
@@ -168,6 +174,7 @@ class WebSession(AccountBot):
         if room_id is None or room_id in self.agent.chats:
             return
         with SessionFactory() as db:
+            bind_account(db, self.config.account_id)
             try:
                 room = get_room(db, account_id=self.config.account_id, room_id=room_id)
             except RoomNotFound:
@@ -216,6 +223,7 @@ class WebSession(AccountBot):
 def _fail_pending(account_id: int, reason: str) -> None:
     """Agent 建不起来（没令牌、API 不通…）：把待处理的消息消掉，回一句人话，别每秒重试刷屏。"""
     with SessionFactory() as db:
+        bind_account(db, account_id)
         for row in claim_pending(db, account_id=account_id):
             post_agent_message(db, account_id=account_id, room_id=row.room_id, text=f"⚠️ {reason}")
         db.commit()
@@ -228,12 +236,13 @@ def run_web_dispatcher(stop: threading.Event, *, api_base: str, **transports: An
     while not stop.is_set():
         try:
             with SessionFactory() as db:
-                pending = accounts_with_pending(db)
+                pending = scan_accounts(db, accounts_with_pending)
             for account_id in pending:
                 if account_id in sessions:
                     continue
                 try:
                     with SessionFactory() as db:
+                        bind_account(db, account_id)
                         idle = get_bot_settings(db, account_id).idle_minutes
                     sessions[account_id] = WebSession(
                         account_id, idle, api_base=api_base, stop=stop, executor=executor, **transports)

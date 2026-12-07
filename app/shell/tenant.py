@@ -2,13 +2,26 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 
 from sqlalchemy.orm import Session
 
+from domain.accounts import list_account_ids
 from domain.chat_threads import ChatThreadNotFound, get_thread
 from domain.libraries import list_libraries_for_account
-from infra.db import bind_library
+from infra.db import bind_account, bind_library, is_routed
+
+
+def scan_accounts(session: Session, query: Callable[[Session], list[int]]) -> list[int]:
+    """「哪些账号需要处理」这类跨账号的查询：单库时一条查完；分库时挨个账号库问。
+    （常驻进程改成每账号独立单元之后，这个函数只剩启动时用。）"""
+    if not is_routed(session):
+        return query(session)
+    found: set[int] = set()
+    for account_id in list_account_ids(session):
+        bind_account(session, account_id)
+        found.update(query(session))
+    return sorted(found)
 
 
 def each_library(session: Session, account_id: int) -> Iterator[int]:

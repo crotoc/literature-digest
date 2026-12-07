@@ -30,6 +30,7 @@ from domain.works import (
     find_by_identifier,
     find_candidates_by_title_year_key,
 )
+from infra.db import bind_library
 
 router = APIRouter(tags=["extension-works"])
 
@@ -138,6 +139,7 @@ async def library_add(
 ) -> AddWorkResponse:
     """把当前页面检测出的文章加入文献库。已经在库里就直接返回那条，不建重复。"""
     library = default_library_for_account(session, auth["account_id"])
+    bind_library(session, library.id)
     existing = _find_existing(session, library_id=library.id, payload=payload)
     if existing is not None:
         summary = _work_summary(session, existing, library)
@@ -194,6 +196,7 @@ async def library_state(
 ) -> LibraryStateResponse:
     """查当前页面是否已经在库里。顺序：标题+年份 → DOI → PMID，见文件头注释。"""
     library = default_library_for_account(session, auth["account_id"])
+    bind_library(session, library.id)
     query = LibraryStateQuery(title=title, year=year, doi=doi, pmid=pmid)
     work = _find_existing(session, library_id=library.id, payload=query)
     if work is None:

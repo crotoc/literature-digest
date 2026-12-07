@@ -1,5 +1,6 @@
 """面板发消息不等回答：占位、轮询、不许插问、超时、同步到 AI 控制、等模型时不锁库。"""
 
+
 import re
 import sqlite3
 from datetime import timedelta
@@ -14,13 +15,13 @@ from app.shell.deps import db as db_dependency
 from domain.ai_control import list_messages as list_room_messages
 from domain.ai_control import list_rooms
 from domain.chat_threads import append_message, create_thread, list_messages
-from infra.db import Base, session_for_url
+from infra.db import Base, bind_test_tenant, session_for_url
 
 from .test_chat import _answer_transport, _chat_thread, _create_ai_profile, _register
 
 
 def _session(client):
-    return next(client.app.dependency_overrides[db_dependency]())
+    return bind_test_tenant(next(client.app.dependency_overrides[db_dependency]()))
 
 
 def _poll_url(post_url: str, html: str) -> str:

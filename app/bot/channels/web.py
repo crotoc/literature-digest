@@ -17,7 +17,7 @@ from domain.ai_control import (
     open_room,
     post_agent_message,
 )
-from infra.db import SessionFactory
+from infra.db import SessionFactory, bind_account
 
 #: 「这个账号有没有开着 Telegram」每次发消息都要问；缓存几秒，设置页里开关一下很快就生效
 MIRROR_CACHE_SECONDS = 10
@@ -39,6 +39,7 @@ class WebChannel:
 
     def _db_lookup(self) -> MirrorTarget | None:
         with SessionFactory() as db:
+            bind_account(db, self.account_id)
             return mirror_target(db, self.account_id)
 
     def mirror(self) -> MirrorTarget | None:
@@ -50,6 +51,7 @@ class WebChannel:
 
     def poll(self, *, busy: bool) -> list[Event]:
         with SessionFactory() as db:
+            bind_account(db, self.account_id)
             rows = claim_pending(db, account_id=self.account_id)
             db.commit()
         events = []
@@ -62,12 +64,14 @@ class WebChannel:
 
     def send(self, text: str, buttons: Buttons | None = None, room: int | None = None) -> None:
         with SessionFactory() as db:
+            bind_account(db, self.account_id)
             post_agent_message(db, account_id=self.account_id, room_id=room, text=text, buttons=buttons,
                                mirror=self.mirror() is not None)
             db.commit()
 
     def open_room(self, title: str) -> int:
         with SessionFactory() as db:
+            bind_account(db, self.account_id)
             target = self.mirror()
             room = open_room(db, account_id=self.account_id, title=title,
                              mirror=target is not None and target.rooms)
@@ -77,6 +81,7 @@ class WebChannel:
     def bind_room(self, room: int, chat_thread_id: int) -> None:
         """会话和「聊文献」会话绑上了：Telegram 那边的话题要凭它登记，之后才会去建话题。"""
         with SessionFactory() as db:
+            bind_account(db, self.account_id)
             bind_chat_thread(db, account_id=self.account_id, room_id=room, chat_thread_id=chat_thread_id)
             db.commit()
 
@@ -86,6 +91,7 @@ class WebChannel:
 
     def close_room(self, room: int) -> None:
         with SessionFactory() as db:
+            bind_account(db, self.account_id)
             close_room(db, account_id=self.account_id, room_id=room)
             db.commit()
 

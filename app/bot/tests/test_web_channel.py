@@ -1,5 +1,6 @@
 """桌面「AI 控制」通道：收发箱 ↔ Agent 的整条链，用内存库 + 假 exe + 脚本规划器。"""
 
+
 import threading
 
 import pytest
@@ -15,7 +16,7 @@ from domain.ai_control import (
     post_user_text,
 )
 from features.command_planner import Plan
-from infra.db import new_file_session_factory, new_memory_session_factory
+from infra.db import bind_test_tenant, new_file_session_factory, new_memory_session_factory
 
 ACCOUNT = 7
 
@@ -76,12 +77,14 @@ def _session(factory, exe, *plans, idle=30):
 
 def _say(factory, text, room=None):
     with factory() as db:
+        bind_test_tenant(db)
         post_user_text(db, account_id=ACCOUNT, room_id=room, text=text)
         db.commit()
 
 
 def _bodies(factory, room=None):
     with factory() as db:
+        bind_test_tenant(db)
         return [(m.direction, m.body) for m in list_messages(db, account_id=ACCOUNT, room_id=room)]
 
 
@@ -92,6 +95,7 @@ def test_a_typed_command_gets_a_reply_in_the_inbox(factory, tmp_path, monkeypatc
     session.step()
     assert _bodies(factory) == [("in", "在吗"), ("out", "你好，我在")]
     with factory() as db:
+        bind_test_tenant(db)
         assert accounts_with_pending(db) == []      # 已取走，不会重复处理
 
 
@@ -106,6 +110,7 @@ def test_irreversible_asks_with_buttons_and_runs_after_the_click(factory, tmp_pa
     _say(factory, "清空回收站")
     session.step()
     with factory() as db:
+        bind_test_tenant(db)
         asked = [m for m in list_messages(db, account_id=ACCOUNT, room_id=None) if m.buttons][0]
         assert exe.calls == []                        # 点确认之前什么都没执行
         ok = asked.buttons[0][0][1]
@@ -127,6 +132,7 @@ def test_chat_opens_a_room_tab_and_the_conversation_lives_there(factory, tmp_pat
     _say(factory, "聊聊某篇")
     session.step()
     with factory() as db:
+        bind_test_tenant(db)
         rooms = list_rooms(db, account_id=ACCOUNT)
         assert [r.title for r in rooms] == ["💬 一篇文献"]
         room = rooms[0].id
@@ -151,6 +157,7 @@ def test_failing_to_start_answers_instead_of_retrying_forever(factory, monkeypat
     _fail_pending(ACCOUNT, "没令牌")
     assert _bodies(factory) == [("in", "在吗"), ("out", "⚠️ 没令牌")]
     with factory() as db:
+        bind_test_tenant(db)
         assert accounts_with_pending(db) == []
 
 
@@ -204,6 +211,7 @@ def test_saying_change_topic_cuts_the_directory_and_cards_get_written(factory, m
     session.step()
     session.step()                                             # 没有新消息：不重复切
     with factory() as db:
+        bind_test_tenant(db)
         segments, total = list_segments(db, account_id=ACCOUNT)
     assert total == 1 and segments[0].title == "认知韧性" and segments[0].tags == ["AD"]
     assert any("换个话题" in body for _d, body in _bodies(factory))
@@ -262,6 +270,7 @@ def test_a_slow_paper_chat_does_not_block_the_command_bar(file_factory, monkeypa
             return super().call(cmd, params)
 
     with factory() as db:
+        bind_test_tenant(db)
         room = open_room(db, account_id=ACCOUNT, title="聊文献")
         bind_chat_thread(db, account_id=ACCOUNT, room_id=room.id, chat_thread_id=7)
         db.commit()

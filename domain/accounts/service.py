@@ -274,6 +274,11 @@ def revoke_session(db: Session, session_id: int) -> None:
         db.flush()
 
 
+def list_account_ids(db: Session) -> list[int]:
+    """全部账号 id，给后台进程枚举用。"""
+    return list(db.scalars(select(Account.id).order_by(Account.id)))
+
+
 def list_sessions(db: Session, account_id: int) -> list[SessionDTO]:
     rows = db.scalars(
         select(AccountSession)

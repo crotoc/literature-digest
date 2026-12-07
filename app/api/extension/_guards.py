@@ -15,11 +15,13 @@ from sqlalchemy.orm import Session
 from domain.libraries import default_library_for_account
 from domain.tags import list_tags_for_work, list_work_tags
 from domain.works import WorkDTO, get_work
+from infra.db import bind_library
 
 
 def require_work_in_account_library(session, account_id: int, work_id: int) -> WorkDTO:
     """`get_work` 本身不认账号——没这一步，账号 A 的令牌就能读/改账号 B 的文献。"""
     library = default_library_for_account(session, account_id)
+    bind_library(session, library.id)
     work = get_work(session, work_id)
     if work.library_id != library.id:
         raise HTTPException(status_code=404, detail="work not found")

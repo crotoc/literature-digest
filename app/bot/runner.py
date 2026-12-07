@@ -25,7 +25,7 @@ from domain.accounts import create_api_token, list_api_tokens, revoke_api_token
 from features.ai_enrichment import NO_AI_PROFILE_ERROR, default_ai_profile_id, resolve_ai_profile
 from features.command_planner import PlannerError, plan_command, summarize_dialogue
 from infra.config import settings
-from infra.db import SessionFactory
+from infra.db import SessionFactory, bind_account
 
 log = logging.getLogger(__name__)
 
@@ -53,6 +53,7 @@ def ensure_api_token(account_id: int, api_base: str, *, transport=None) -> str:
         except Exception:  # noqa: BLE001 — 任何失败都走重发
             log.info("账号 %s 的 bot 令牌失效，重发", account_id)
     with SessionFactory() as db:
+        bind_account(db, account_id)
         for old in list_api_tokens(db, account_id):
             if old.name == TOKEN_NAME and not old.revoked:
                 revoke_api_token(db, old.id, account_id=account_id)
@@ -127,6 +128,7 @@ class AccountBot:
 
         def plan(messages, commands):
             with SessionFactory() as db:
+                bind_account(db, account_id)
                 connection_id = default_ai_profile_id(db, account_id=account_id)
                 if connection_id is None:
                     raise PlannerError(NO_AI_PROFILE_ERROR)
@@ -144,6 +146,7 @@ class AccountBot:
 
         def summarize(prior: str, text: str) -> str:
             with SessionFactory() as db:
+                bind_account(db, account_id)
                 connection_id = default_ai_profile_id(db, account_id=account_id)
                 if connection_id is None:
                     raise PlannerError(NO_AI_PROFILE_ERROR)

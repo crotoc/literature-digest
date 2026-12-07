@@ -5,6 +5,7 @@
 真正行为变化，必须有测试盯着，不然退回"只查 DOI"不会有任何测试变红。
 """
 
+
 import json
 import re
 
@@ -13,6 +14,7 @@ import httpx
 from app.shell.deps import ai_llm_transport as ai_llm_transport_dependency
 from app.shell.deps import db as db_dependency
 from domain.attachments import create_attachment
+from infra.db import bind_test_tenant
 
 PASSWORD = "correct-horse-battery-staple"
 
@@ -158,6 +160,7 @@ def test_state_reports_main_pdf_view_url_once_a_main_attachment_exists(client):
 
     gen = client.app.dependency_overrides[db_dependency]()
     session = next(gen)
+    bind_test_tenant(session)
     create_attachment(
         session, library_id=library_id, work_id=work_id, filename="paper.pdf",
         digest="deadbeef", size=123, role="main", content_type="application/pdf",

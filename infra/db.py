@@ -209,6 +209,10 @@ def _bind_tenant(session: Session, kind: str, key: int) -> None:
     session.info[f"{kind}_id"] = int(key)
 
 
+def is_routed(session: Session) -> bool:
+    return isinstance(session, RoutedSession)
+
+
 def bind_account(session: Session, account_id: int) -> None:
     """之后访问账号库的表都落在这个账号的库上。单库布局下是空操作。"""
     _bind_tenant(session, ACCOUNT, account_id)

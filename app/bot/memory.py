@@ -13,7 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from domain.ai_control import load_memory, post_memory_summary, post_memory_turn
-from infra.db import SessionFactory
+from infra.db import SessionFactory, bind_account
 
 
 @dataclass
@@ -43,11 +43,13 @@ class DbMemory:
     def __init__(self, account_id: int) -> None:
         self.account_id = account_id
         with SessionFactory() as db:
+            bind_account(db, account_id)
             self.summary, rows = load_memory(db, account_id=account_id)
         self.turns = [Turn(user, note, turn_id) for turn_id, user, note in rows]
 
     def append(self, user: str, note: str) -> Turn:
         with SessionFactory() as db:
+            bind_account(db, self.account_id)
             turn_id = post_memory_turn(db, account_id=self.account_id, user_text=user, note=note)
             db.commit()
         turn = Turn(user, note, turn_id)
@@ -57,6 +59,7 @@ class DbMemory:
     def fold(self, summary: str, count: int) -> None:
         covered = self.turns[count - 1].id
         with SessionFactory() as db:
+            bind_account(db, self.account_id)
             post_memory_summary(db, account_id=self.account_id, summary=summary, covers_through=covered or 0)
             db.commit()
         self.summary = summary

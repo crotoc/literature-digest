@@ -45,6 +45,7 @@ from domain.libraries import LibraryNotFound, get_library, resolve_scope
 from domain.traces import find_trace_for_job
 from domain.works import get_work
 from features.dedupe_review import list_pending_candidates
+from infra.db import bind_library
 
 #: 类别的 key。给前端当锚点用（哪一类展开了），**不是**给人看的文案。
 CATEGORY_DEDUPE = "dedupe"
@@ -139,6 +140,7 @@ def dedupe_category(db, *, account_id: int, library_id: int | None) -> dict | No
         # 不是他的库（或者压根不存在）：当成"这一类没有东西"，不报错。
         # 报错会让栈那个图标因为一个无关的 library 参数整个瘫掉。
         return None
+    bind_library(db, library_id)
     pairs = list_pending_candidates(db, library_id=library_id)
     if not pairs:
         return None

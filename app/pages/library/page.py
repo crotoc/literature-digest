@@ -18,6 +18,7 @@ from domain.accounts import AccountDTO
 from domain.libraries import LibraryNotFound, default_library_for_account
 from domain.tags import aggregate_states
 from features.library_browse import DEFAULT_SORT_BY, DEFAULT_SORT_DIR, DEFAULT_VIEW, FACETS, SORT_KEYS, VIEWS
+from infra.db import bind_library
 
 router = APIRouter()
 
@@ -39,6 +40,7 @@ def _to_default_library(account: AccountDTO | None, session):
         # 「默认库是哪个」只有一个住处（domain/libraries）——`app/api/v1` 也用它，
         # 不然网页落在 A 库、脚本往 B 库灌东西这种不一致没人会发现。
         default = default_library_for_account(session, account.id)
+        bind_library(session, default.id)
     except LibraryNotFound:
         # 注册时必然自动建一个同名个人库（features/accounts_auth.register），
         # 走到这里说明数据状态本身坏了，不是用户能自己恢复的场景。

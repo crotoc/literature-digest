@@ -1,5 +1,6 @@
 """`/ai`：登录门槛、收发、按钮、会话归属。机器人那一侧另见 app/bot/tests/test_web_channel.py。"""
 
+
 from app.shell.deps import db as db_dependency
 from domain.accounts import AccountNotFound, get_account
 from domain.ai_control import (
@@ -17,6 +18,7 @@ from domain.ai_control import (
 from domain.chat_threads import create_thread
 from domain.libraries import default_library_for_account
 from domain.works import create_work, soft_delete_work
+from infra.db import bind_test_tenant
 
 PASSWORD = "correct-horse-battery-staple"
 
@@ -30,7 +32,7 @@ def _register(client, name):
 
 def _db(client):
     """测试里直接拿一个落在同一个内存库上的 Session，扮演机器人那一侧。"""
-    return next(client.app.dependency_overrides[db_dependency]())
+    return bind_test_tenant(next(client.app.dependency_overrides[db_dependency]()))
 
 
 def _account_id(client, name="alice"):

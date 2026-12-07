@@ -33,6 +33,7 @@ from domain.libraries import default_library_for_account
 from domain.tags import TagDTO, add_tag_to_work, list_tags, remove_tag_from_work
 from features.organizing import create_tag_and_apply
 from features.uploading import upload_file
+from infra.db import bind_library
 
 router = APIRouter(tags=["extension-attachments"])
 
@@ -79,6 +80,7 @@ async def list_tags_for_picker(
 ) -> TagListResponse:
     """面板里"从已有标签池选"的下拉数据源。"""
     library = default_library_for_account(session, auth["account_id"])
+    bind_library(session, library.id)
     tags: list[TagDTO] = list_tags(session, library_id=library.id)
     return TagListResponse(tags=[{"id": t.id, "name": t.name, "color": t.color} for t in tags])
 
@@ -160,6 +162,7 @@ async def list_folders_for_picker(
 ) -> FolderListResponse:
     """面板里"选已有文件夹"的下拉数据源，`path` 是给用户看的完整路径。"""
     library = default_library_for_account(session, auth["account_id"])
+    bind_library(session, library.id)
     pairs: list[tuple[FolderDTO, str]] = list_folder_paths(session, library_id=library.id)
     return FolderListResponse(folders=[{"id": folder.id, "path": path} for folder, path in pairs])
 

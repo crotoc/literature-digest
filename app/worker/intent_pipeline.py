@@ -56,6 +56,7 @@ from features.importing import import_parsed_records
 from features.organizing import bulk_add_to_folder, create_tag_and_apply
 from features.query_planner import RelevanceJudgeFailed, judge_relevance
 from infra.config import settings
+from infra.db import bind_library
 
 _SCHEDULE_TARGET_KIND = "intent"
 
@@ -303,6 +304,7 @@ def run_intent_pipeline_job(db, job: JobDTO, *, transport=None, resolve=None) ->
     intent = get_intent(db, intent_id)
     provider, model, base_url, api_key = resolve_ai_profile(db, connection_id)
     library = default_library_for_account(db, account_id)
+    bind_library(db, library.id)
     citation_style = resolve_citation_style(db, account_id=account_id)
 
     # ★ `resolve` 不能无条件转发：`run_discovery` 自己的默认值是

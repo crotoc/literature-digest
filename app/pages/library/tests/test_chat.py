@@ -6,6 +6,7 @@
 分工。
 """
 
+
 import json
 import re
 
@@ -17,6 +18,7 @@ from app.shell.deps import blob_store as blob_store_dependency
 from app.shell.deps import db as db_dependency
 from domain.attachments import create_attachment
 from domain.pdf_chunks import list_chunks_for_work
+from infra.db import bind_test_tenant
 
 PASSWORD = "correct-horse-battery-staple"
 
@@ -104,6 +106,7 @@ def _attach_main_pdf(client, *, library_id, work_id, text="gene expression pathw
     digest = store.put(_make_pdf(text)).digest
     gen = client.app.dependency_overrides[db_dependency]()
     session = next(gen)
+    bind_test_tenant(session)
     try:
         create_attachment(
             session, library_id=library_id, work_id=work_id, filename="paper.pdf",
@@ -437,6 +440,7 @@ def test_handoff_opens_one_mirrored_room_bound_to_the_thread_and_is_idempotent(c
                         follow_redirects=False)
     assert first.status_code == 303 and first.headers["location"].startswith("/ai?room=")
     session = next(client.app.dependency_overrides[db_dependency]())
+    bind_test_tenant(session)
     rooms = list_rooms(session, account_id=1)
     assert [(r.chat_thread_id, r.telegram_state) for r in rooms] == [(thread_id, "pending")]
     welcome = list_messages(session, account_id=1, room_id=rooms[0].id)
@@ -532,7 +536,7 @@ def test_deleting_the_ai_control_room_deletes_the_shared_chat_too(client):
 
 
 def _session(client):
-    return next(client.app.dependency_overrides[db_dependency]())
+    return bind_test_tenant(next(client.app.dependency_overrides[db_dependency]()))
 
 
 def _attach_main_bytes(client, *, library_id, work_id, data: bytes, content_type="application/pdf"):

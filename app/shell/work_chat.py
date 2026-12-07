@@ -35,6 +35,7 @@ from domain.pdf_chunks import list_chunks_for_work
 from features.ai_chat import AiChatError, ask
 from features.ai_enrichment import NO_AI_PROFILE_ERROR, default_ai_profile_id, resolve_ai_profile
 from features.pdf_index import find_main_pdf_for_index, index_attachment, index_is_stale
+from infra.db import bind_account, bind_library
 
 log = logging.getLogger(__name__)
 
@@ -187,6 +188,8 @@ def generate_reply(
     _running.add(_key(asked))
     try:
         with contextmanager(open_db)() as session:
+            bind_account(session, account_id)
+            bind_library(session, work.library_id)
             try:
                 reply = _answer(
                     session, account_id, work, thread, asked,

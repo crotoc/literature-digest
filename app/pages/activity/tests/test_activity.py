@@ -18,6 +18,7 @@ from domain.accounts import AccountDTO, verify_password
 from domain.jobs import create_job, transition, update_counts
 from features.ai_enrichment import JOB_KIND_BULK_ASSESS
 from features.metadata_lookup import JOB_KIND_BULK_REFRESH_METADATA
+from infra.db import bind_test_tenant
 
 PASSWORD = "pw-activity-1"
 
@@ -53,6 +54,7 @@ def _account_id(client, username: str) -> int:
     """
     gen = _session(client)
     session = next(gen)
+    bind_test_tenant(session)
     try:
         account = verify_password(session, username_or_email=username, password=PASSWORD)
         assert isinstance(account, AccountDTO)
@@ -64,6 +66,7 @@ def _account_id(client, username: str) -> int:
 def _queue_job(client, *, account_id, kind, counts=None, status=None, library_id=None) -> int:
     gen = _session(client)
     session = next(gen)
+    bind_test_tenant(session)
     try:
         job = create_job(
             session, account_id=account_id, kind=kind, library_id=library_id, counts=counts
@@ -152,6 +155,7 @@ def test_a_finished_job_disappears(client):
 
     gen = _session(client)
     session = next(gen)
+    bind_test_tenant(session)
     try:
         transition(session, job_id, "succeeded", allowed=_STATES)
         session.commit()
@@ -181,6 +185,7 @@ def test_the_fingerprint_moves_when_the_counts_move(client):
 
     gen = _session(client)
     session = next(gen)
+    bind_test_tenant(session)
     try:
         update_counts(session, job_id, {"total": 9, "done": 4, "failed": 1})
         session.commit()
@@ -404,6 +409,7 @@ def test_a_category_disappears_when_it_is_emptied(client):
 
     gen = _session(client)
     session = next(gen)
+    bind_test_tenant(session)
     try:
         transition(session, job_id, "failed", allowed=_STATES)
         session.commit()
@@ -428,6 +434,7 @@ def test_the_fingerprint_covers_the_things_waiting_on_me_too(client):
 
     gen = _session(client)
     session = next(gen)
+    bind_test_tenant(session)
     try:
         transition(session, job_id, "running", allowed=_STATES)
         session.commit()
@@ -451,6 +458,7 @@ def _library_with_a_duplicate_pair(client, account_id, *, name="dup-lib") -> tup
 
     gen = _session(client)
     session = next(gen)
+    bind_test_tenant(session)
     try:
         library = create_library(session, owner_account_id=account_id, name=name)
         left = create_work(session, library_id=library.id, title="同一篇 A")
@@ -552,6 +560,7 @@ def test_the_dedupe_category_disappears_when_the_last_pair_is_resolved(client):
 
     gen = _session(client)
     session = next(gen)
+    bind_test_tenant(session)
     try:
         resolve_duplicate_candidate(session, candidate_id, status="dismissed")
         session.commit()
@@ -584,6 +593,7 @@ def test_a_blocked_fetch_carries_a_clickable_resolve_url(client):
 
     gen = _session(client)
     session = next(gen)
+    bind_test_tenant(session)
     try:
         library = create_library(session, owner_account_id=account_id, name="wall lib")
         work = create_work(session, library_id=library.id, title="被挡住的那篇")

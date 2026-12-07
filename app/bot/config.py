@@ -12,12 +12,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from app.shell.tenant import scan_accounts
 from domain.settings import (
     delete_account_setting,
     get_account_setting,
     list_account_ids_with_setting,
     set_account_setting,
 )
+from infra.db import bind_account
 
 MODULE = "telegram_bot"
 DEFAULT_IDLE_MINUTES = 30
@@ -86,7 +88,8 @@ def forget_destination(db, account_id: int, destination_id: int) -> bool:
 def load_active_configs(db) -> list[BotConfig]:
     """此刻应该有 bot 在跑的账号：开关开着且选了命令频道。"""
     out = []
-    for account_id in list_account_ids_with_setting(db, module=MODULE, key="enabled"):
+    for account_id in scan_accounts(db, lambda s: list_account_ids_with_setting(s, module=MODULE, key="enabled")):
+        bind_account(db, account_id)
         settings = get_bot_settings(db, account_id)
         if settings.enabled and settings.destination_id is not None:
             out.append(BotConfig(account_id, settings.destination_id, settings.idle_minutes))

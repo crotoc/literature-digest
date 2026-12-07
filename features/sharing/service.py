@@ -25,6 +25,7 @@ from domain.attachments import AttachmentDTO, list_attachments_for_work
 from domain.notes import list_notes_for_works
 from domain.shares import ShareDTO, find_share_by_token, list_share_work_ids
 from domain.works import IdentifierDTO, WorkDTO, list_identifiers, list_works
+from infra.db import bind_library
 
 #: 打包下载的总字节上限。
 #:
@@ -79,6 +80,7 @@ def open_share(db: Session, token: str) -> SharedViewDTO | None:
     share = find_share_by_token(db, token)
     if share is None:
         return None
+    bind_library(db, share.library_id)      # 链接本身就是授权；分享行在控制库，内容在那个文库库
 
     ordered_ids = list_share_work_ids(db, share.id)
     # 一次查回来，再按分享铸造时的顺序排——`list_works` 有自己的默认排序

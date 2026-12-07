@@ -41,7 +41,7 @@ from domain.ai_control import (
 )
 from domain.rooms import KIND_CHAT, set_room
 from features.chat_delivery import destination_credentials
-from infra.db import SessionFactory
+from infra.db import SessionFactory, bind_account
 
 log = logging.getLogger(__name__)
 
@@ -73,6 +73,7 @@ class TelegramSurface(threading.Thread):
 
     def connect(self) -> None:
         with SessionFactory() as db:
+            bind_account(db, self.config.account_id)
             destination, bot_token = destination_credentials(
                 db, account_id=self.config.account_id, destination_id=self.config.destination_id)
         self.destination = destination
@@ -97,6 +98,7 @@ class TelegramSurface(threading.Thread):
         if topic is None:
             return _IGNORE      # 开了话题的群里的「General」，不是命令话题
         with SessionFactory() as db:
+            bind_account(db, self.config.account_id)
             room = get_room_by_topic(db, account_id=self.config.account_id, thread_id=topic)
         return room.id if room else _IGNORE
 
@@ -107,6 +109,7 @@ class TelegramSurface(threading.Thread):
             if room_id is _IGNORE:
                 return
             with SessionFactory() as db:
+                bind_account(db, self.config.account_id)
                 post_user_text(db, account_id=account_id, room_id=room_id, text=event.text,
                                origin="telegram", mirror=True)
                 db.commit()
@@ -114,6 +117,7 @@ class TelegramSurface(threading.Thread):
             hint = "执行中"
             try:
                 with SessionFactory() as db:
+                    bind_account(db, self.config.account_id)
                     post_telegram_button(db, account_id=account_id, tg_message_id=event.ack[2], data=event.data)
                     db.commit()
             except RoomNotFound:
@@ -137,6 +141,7 @@ class TelegramSurface(threading.Thread):
             return
         account_id = self.config.account_id
         with SessionFactory() as db:
+            bind_account(db, self.config.account_id)
             pending = rooms_pending_topic(db, account_id=account_id)
         for room in pending:
             try:
@@ -148,6 +153,7 @@ class TelegramSurface(threading.Thread):
                 log.warning("建话题失败：%s", exc)
                 continue
             with SessionFactory() as db:
+                bind_account(db, self.config.account_id)
                 link_room(db, account_id=account_id, room_id=room.id, thread_id=topic,
                           destination_id=self.destination.id)
                 # 登记进 rooms 表：之后 `rooms-rm` 才找得到这个话题、删得掉
@@ -165,6 +171,7 @@ class TelegramSurface(threading.Thread):
     def _mirror_messages(self) -> None:
         account_id = self.config.account_id
         with SessionFactory() as db:
+            bind_account(db, self.config.account_id)
             items = list_unmirrored(db, account_id=account_id)
         blocked: set[int | None] = set()
         for item in items:
@@ -176,6 +183,7 @@ class TelegramSurface(threading.Thread):
                 continue
             if item.room_state != "linked":
                 with SessionFactory() as db:
+                    bind_account(db, self.config.account_id)
                     mark_mirrored(db, message_id=message.id)
                     db.commit()
                 continue
@@ -188,6 +196,7 @@ class TelegramSurface(threading.Thread):
                     sent_id = self.channel.deliver(part, message.buttons if last else None, topic)
             except ChannelError as exc:
                 with SessionFactory() as db:
+                    bind_account(db, self.config.account_id)
                     if message.room_id is not None and _is_gone(exc):
                         unlink_telegram(db, account_id=account_id, thread_id=topic)
                         mark_mirrored(db, message_id=message.id)
@@ -199,12 +208,14 @@ class TelegramSurface(threading.Thread):
                     break       # 保持先后顺序：这条没发出去，后面的也先别发
                 continue
             with SessionFactory() as db:
+                bind_account(db, self.config.account_id)
                 mark_mirrored(db, message_id=message.id, tg_message_id=sent_id)
                 db.commit()
 
     def _close_topics(self) -> None:
         account_id = self.config.account_id
         with SessionFactory() as db:
+            bind_account(db, self.config.account_id)
             rooms = rooms_to_close_topic(db, account_id=account_id)
         for room in rooms:
             try:
@@ -214,16 +225,19 @@ class TelegramSurface(threading.Thread):
                     log.warning("关话题失败：%s", exc)
                     continue
             with SessionFactory() as db:
+                bind_account(db, self.config.account_id)
                 mark_topic_closed(db, account_id=account_id, room_id=room.id)
                 db.commit()
 
     def _clear_buttons(self) -> None:
         account_id = self.config.account_id
         with SessionFactory() as db:
+            bind_account(db, self.config.account_id)
             todo = list_buttons_to_clear(db, account_id=account_id)
         for message_id, tg_message_id in todo:
             self.channel.clear_buttons(tg_message_id)
             with SessionFactory() as db:
+                bind_account(db, self.config.account_id)
                 mark_buttons_cleared(db, message_id=message_id)
                 db.commit()
 
