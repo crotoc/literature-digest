@@ -10,7 +10,7 @@ from adapters.sources.pubmed import (
     search,
     title_term,
 )
-from adapters.sources.pubmed_testing import efetch_xml
+from adapters.sources.tests.pubmed_xml import efetch_xml
 
 _FAKE_RESOLVE = lambda host: ["130.14.29.110"]  # noqa: E731
 

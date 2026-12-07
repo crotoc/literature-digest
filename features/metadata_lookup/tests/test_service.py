@@ -3,7 +3,7 @@ from urllib.parse import quote
 import httpx
 import pytest
 
-from adapters.sources.pubmed_testing import efetch_xml
+from adapters.sources.tests.pubmed_xml import efetch_xml
 from caps.secrets import derive_key
 from domain.connections import create_connection
 from domain.jobs import claim_next_job, list_jobs
