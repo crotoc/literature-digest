@@ -226,6 +226,18 @@ def new_memory_session_factory() -> sessionmaker:
     return sessionmaker(bind=_new_memory_engine(), autoflush=False, expire_on_commit=False)
 
 
+def new_file_session_factory(path: str) -> sessionmaker:
+    """给**并发**测试用：文件型 SQLite（WAL），每个 Session 拿自己的连接，和生产一样。
+
+    内存库那两个口子用 `StaticPool`，全部线程共用一个连接：一个线程收会话时的 rollback 会把
+    另一个线程还没提交的写入一起丢掉——并发测试在它上面时过时不过，测的不是被测代码。
+    """
+    engine = create_engine(f"sqlite:///{path}", future=True, connect_args={"check_same_thread": False})
+    _enable_sqlite_wal(engine)
+    Base.metadata.create_all(engine)
+    return sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+
+
 @contextmanager
 def session_for_url(url: str) -> Iterator[Session]:
     """临时打开**另一个**数据库文件的 Session（迁移包里的快照、待导入的库），用完连引擎一起释放。

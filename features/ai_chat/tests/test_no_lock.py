@@ -49,22 +49,18 @@ def _ok(body: dict) -> httpx.Response:
     return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(body)}}]})
 
 
-def test_others_can_write_while_both_llm_calls_are_in_progress(file_db):
+def test_others_can_write_while_the_llm_call_is_in_progress(file_db):
     session, thread, path = file_db
-    replies = [
-        {"answer": None, "need_sections": [], "search_keywords": ["baicalin"]},
-        {"answer": "回答"},
-    ]
     seen = []
 
     def handler(request):
         _write_from_elsewhere(path)
         with sqlite3.connect(path) as raw:  # 用户消息这时已经落库，别处看得见
             seen.append(raw.execute("SELECT role FROM chat_messages").fetchall())
-        return _ok(replies[len(seen) - 1])
+        return _ok({"answer": "回答"})
 
     assert _ask(session, thread, handler).content == "回答"
-    assert seen == [[("user",)], [("user",)]]
+    assert seen == [[("user",)]]
 
 
 def test_llm_failure_keeps_the_user_message(file_db):
@@ -74,19 +70,10 @@ def test_llm_failure_keeps_the_user_message(file_db):
         _write_from_elsewhere(path)
         return httpx.Response(500)
 
-    # 判断材料那一步失败走诚实兜底；回答那一步失败才抛 AiChatError
-    assert _ask(session, thread, handler).role == "system"
-
-    def answer_fails(request):
-        body = json.loads(request.content)
-        if "search_keywords" in json.dumps(body):
-            return _ok({"answer": None, "need_sections": [], "search_keywords": ["baicalin"]})
-        return httpx.Response(500)
-
     with pytest.raises(AiChatError):
-        _ask(session, thread, answer_fails)
+        _ask(session, thread, handler)
     session.rollback()
-    assert [m.role for m in list_messages(session, thread.id)] == ["user", "system", "user"]
+    assert [m.role for m in list_messages(session, thread.id)] == ["user"]
 
 
 def test_thread_deleted_while_generating_gets_no_orphan_answer(file_db):

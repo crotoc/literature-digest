@@ -23,7 +23,7 @@ from domain.ai_control import (
     post_user_text,
 )
 from domain.rooms import KIND_CHAT, list_rooms
-from infra.db import Base, new_memory_session_factory
+from infra.db import new_memory_session_factory
 
 ACCOUNT = 7
 CHAT = "-1001234567890"
@@ -65,7 +65,6 @@ class FakeDestination:
 @pytest.fixture()
 def factory(monkeypatch):
     f = new_memory_session_factory()
-    Base.metadata.create_all(f.kw["bind"])
     monkeypatch.setattr(surface_module, "SessionFactory", f)
     return f
 

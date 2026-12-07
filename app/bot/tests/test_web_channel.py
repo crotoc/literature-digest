@@ -15,7 +15,7 @@ from domain.ai_control import (
     post_user_text,
 )
 from features.command_planner import Plan
-from infra.db import Base, new_memory_session_factory
+from infra.db import new_file_session_factory, new_memory_session_factory
 
 ACCOUNT = 7
 
@@ -51,9 +51,18 @@ class Script:
 
 
 @pytest.fixture()
+def file_factory(monkeypatch, tmp_path):
+    """并发测试用文件库：每个线程自己的连接（内存库全线程共用一个连接，结果不可信）。"""
+    f = new_file_session_factory(str(tmp_path / "concurrent.sqlite3"))
+    monkeypatch.setattr(web_channel, "SessionFactory", f)
+    monkeypatch.setattr(web_runner, "SessionFactory", f)
+    monkeypatch.setattr("app.bot.memory.SessionFactory", f)
+    return f
+
+
+@pytest.fixture()
 def factory(monkeypatch):
     f = new_memory_session_factory()
-    Base.metadata.create_all(f.kw["bind"])
     monkeypatch.setattr(web_channel, "SessionFactory", f)
     monkeypatch.setattr(web_runner, "SessionFactory", f)
     monkeypatch.setattr("app.bot.memory.SessionFactory", f)     # 对话记忆也落在同一个测试库
@@ -237,7 +246,8 @@ def test_lanes_keep_order_within_a_room_and_run_rooms_in_parallel():
     assert done.index("slow") < done.index("after-slow")
 
 
-def test_a_slow_paper_chat_does_not_block_the_command_bar(factory, monkeypatch, tmp_path):
+def test_a_slow_paper_chat_does_not_block_the_command_bar(file_factory, monkeypatch, tmp_path):
+    factory = file_factory
     from concurrent.futures import ThreadPoolExecutor
 
     from domain.ai_control import bind_chat_thread, open_room

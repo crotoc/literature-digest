@@ -145,19 +145,26 @@ def list_sections_for_work(db: Session, work_id: int) -> list[str]:
 
 
 def list_chunks_for_section(
-    db: Session, work_id: int, section: str, *, limit: int = 20
+    db: Session, work_id: int, section: str, *, limit: int | None = None
 ) -> list[PdfChunkDTO]:
-    """这篇文献里标了这个章节的块，按页/页内偏移排序（文中原本的顺序），最多
-    `limit` 个——不走 FTS5，是精确相等的普通查询。给"已经确定要看哪个章节，
-    不是按关键词检索"这种场景用（`features/ai_chat` 的章节退路）；要按关键词
-    检索且可选限定章节，用 `search(..., section=...)`。
+    """这篇文献里标了这个章节的块，按页/页内偏移排序（文中原本的顺序）——不走
+    FTS5，是精确相等的普通查询。给"已经确定要看哪个章节，要的是这一节的
+    全部正文，不是按关键词挑一部分"这种场景用（`features/ai_chat` 的章节
+    路由）；要按关键词检索且可选限定章节，用 `search(..., section=...)`。
+
+    `limit` 默认不限——"要整节"这个语义本身就是"全部"，不该在这里悄悄
+    截断（一个 Results 这样的长章节可以有几十个块，截断到个位数会丢掉
+    后半节的内容，调用方却看不出少了）；真要限（比如只是想看看这节大概
+    有什么），显式传一个数。
     """
-    rows = db.scalars(
+    stmt = (
         select(PdfChunk)
         .where(PdfChunk.work_id == work_id, PdfChunk.section == section)
         .order_by(PdfChunk.page, PdfChunk.char_start)
-        .limit(limit)
     )
+    if limit is not None:
+        stmt = stmt.limit(limit)
+    rows = db.scalars(stmt)
     return [_chunk_dto(row) for row in rows]
 
 
