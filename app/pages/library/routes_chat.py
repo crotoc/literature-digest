@@ -33,11 +33,13 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
+from app.bot.config import mirror_target
 from app.pages.library.guards import _require_library, _require_work_in_library
 from app.shell.deps import ai_llm_resolve, ai_llm_transport, blob_store, current_account, db
 from app.shell.templating import templates
 from app.shell.work_chat import chat_turn, ensure_indexed
 from domain.accounts import AccountDTO
+from domain.ai_control import bind_chat_thread, find_open_room_for_chat, open_room, post_agent_message
 from domain.chat_threads import (
     ChatThreadDTO,
     ChatThreadNotFound,
@@ -162,8 +164,49 @@ def chat_view(
             "thread_labels": thread_labels,
             "active_thread": active_thread,
             "messages": messages,
+            "telegram_handoff": _handoff_available(session, account.id),
         },
     )
+
+
+def _handoff_available(session, account_id: int) -> bool:
+    """能不能「转到 Telegram 继续聊」：开着命令机器人，且命令频道是开了话题的群（每场聊天要有自己的话题）。"""
+    target = mirror_target(session, account_id)
+    return target is not None and target.rooms
+
+
+@router.post("/l/{slug_and_id}/works/{work_id}/chat/threads/{thread_id}/to-telegram")
+def hand_off_to_telegram_route(
+    slug_and_id: str,
+    work_id: int,
+    thread_id: int,
+    account: AccountDTO | None = Depends(current_account),
+    session=Depends(db),
+):
+    """把这场聊天转到「AI 控制」+ Telegram 继续：开一个 AI 控制会话绑定这个聊天会话，Telegram 那边
+    自动建话题。之后两边同步（聊天记录本身仍是同一个会话，这里随时能回看）。幂等：已经转过就直接过去。"""
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+    library_id = _require_library(session, account.id, slug_and_id)
+    _require_work_in_library(session, library_id, work_id)
+    try:
+        thread = get_thread(session, thread_id, account_id=account.id)
+    except ChatThreadNotFound:
+        raise HTTPException(status_code=404, detail="会话不存在") from None
+    if not _handoff_available(session, account.id):
+        raise HTTPException(
+            status_code=409, detail="先在设置页开启 Telegram 命令机器人，并选一个开了话题的群作为命令频道。")
+    room = find_open_room_for_chat(session, account_id=account.id, chat_thread_id=thread.id)
+    if room is None:
+        title = f"💬 {_thread_label(session, thread)}"
+        room = open_room(session, account_id=account.id, title=title, mirror=True)
+        bind_chat_thread(session, account_id=account.id, room_id=room.id, chat_thread_id=thread.id)
+        post_agent_message(
+            session, account_id=account.id, room_id=room.id, mirror=True,
+            text=f"💬 已从文献库转到这里继续：《{_thread_label(session, thread)}》\n"
+                 "之前的聊天记录在文献库那一篇的聊天面板里；直接发问，发「聊完了」结束并把摘要写进这篇的备注。")
+        session.commit()
+    return RedirectResponse(f"/ai?room={room.id}", status_code=303)
 
 
 @router.post("/l/{slug_and_id}/works/{work_id}/chat/threads")

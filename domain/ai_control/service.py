@@ -27,6 +27,10 @@ class RoomDTO:
     title: str
     status: str
     created_at: datetime
+    telegram_state: str = "off"
+    telegram_thread_id: int | None = None
+    telegram_destination_id: int | None = None
+    chat_thread_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -39,10 +43,22 @@ class MessageDTO:
     buttons: list[list[tuple[str, str]]] | None
     buttons_used: bool
     created_at: datetime
+    origin: str = "agent"
+    tg_message_id: int | None = None
+
+
+@dataclass(frozen=True)
+class MirrorItem:
+    """镜像线程要发到 Telegram 的一条消息，连同它所在会话的 Telegram 去向。"""
+
+    message: MessageDTO
+    room_state: str            # 命令栏恒为 "linked"
+    room_thread_id: int | None
 
 
 def _room_dto(row: AiControlRoom) -> RoomDTO:
-    return RoomDTO(row.id, row.title, row.status, row.created_at)
+    return RoomDTO(row.id, row.title, row.status, row.created_at, row.telegram_state,
+                   row.telegram_thread_id, row.telegram_destination_id, row.chat_thread_id)
 
 
 def _message_dto(row: AiControlMessage) -> MessageDTO:
@@ -50,7 +66,7 @@ def _message_dto(row: AiControlMessage) -> MessageDTO:
     if row.buttons:
         buttons = [[(label, data) for label, data in line] for line in json.loads(row.buttons)]
     return MessageDTO(row.id, row.room_id, row.direction, row.kind, row.body, buttons,
-                      row.buttons_used, row.created_at)
+                      row.buttons_used, row.created_at, row.origin, row.tg_message_id)
 
 
 def _own_room(db: Session, account_id: int, room_id: int | None) -> None:
@@ -63,11 +79,33 @@ def _own_room(db: Session, account_id: int, room_id: int | None) -> None:
 
 # ── 会话 ────────────────────────────────────────────────────────────────
 
-def open_room(db: Session, *, account_id: int, title: str) -> RoomDTO:
-    row = AiControlRoom(account_id=account_id, title=(title or "新会话").strip()[:200] or "新会话")
+def open_room(db: Session, *, account_id: int, title: str, mirror: bool = False) -> RoomDTO:
+    """`mirror=True`：这个账号开着 Telegram，会话要在那边也开一个话题（镜像线程去建）。"""
+    row = AiControlRoom(account_id=account_id, title=(title or "新会话").strip()[:200] or "新会话",
+                        telegram_state="pending" if mirror else "off")
     db.add(row)
     db.flush()
     return _room_dto(row)
+
+
+def get_room(db: Session, *, account_id: int, room_id: int) -> RoomDTO:
+    _own_room(db, account_id, room_id)
+    return _room_dto(db.get(AiControlRoom, room_id))
+
+
+def find_open_room_for_chat(db: Session, *, account_id: int, chat_thread_id: int) -> RoomDTO | None:
+    """这个「聊文献」会话已经在 AI 控制/Telegram 里开着一场了吗（转过去的幂等判断）。"""
+    row = db.scalars(select(AiControlRoom).where(
+        AiControlRoom.account_id == account_id, AiControlRoom.chat_thread_id == chat_thread_id,
+        AiControlRoom.status == "open").order_by(AiControlRoom.id.desc())).first()
+    return _room_dto(row) if row else None
+
+
+def bind_chat_thread(db: Session, *, account_id: int, room_id: int, chat_thread_id: int) -> None:
+    """记下这场会话聊的是哪个「聊文献」会话；Telegram 话题要凭它登记进 `rooms` 表才删得掉。"""
+    _own_room(db, account_id, room_id)
+    db.get(AiControlRoom, room_id).chat_thread_id = chat_thread_id
+    db.flush()
 
 
 def close_room(db: Session, *, account_id: int, room_id: int) -> None:
@@ -92,28 +130,46 @@ def delete_room(db: Session, *, account_id: int, room_id: int) -> None:
 
 # ── 消息 ────────────────────────────────────────────────────────────────
 
-def _add(db, *, account_id, room_id, direction, kind, body, buttons=None) -> AiControlMessage:
+def _add(
+    db, *, account_id, room_id, direction, kind, body, buttons=None, origin="agent", mirror=False,
+) -> AiControlMessage:
     _own_room(db, account_id, room_id)
+    # 要不要镜像到 Telegram：账号开着 Telegram，且这场会话没有被摘出镜像（`off`）。
+    # 来自 Telegram 的消息天然已经显示在那边了。创建时就定下，免得以后才开 Telegram 时
+    # 把全部历史当成「没发过」刷进去。
+    if origin == "telegram":
+        mirrored = True                     # 本来就是在 Telegram 里说的
+    elif not mirror:
+        mirrored = True                     # 账号没开 Telegram，没有可镜像的地方
+    elif room_id is None:
+        mirrored = False                    # 命令栏 → Telegram 的命令话题
+    else:
+        mirrored = db.get(AiControlRoom, room_id).telegram_state in ("off", "closed")   # 摘出镜像/话题已关的不发
     row = AiControlMessage(
         account_id=account_id, room_id=room_id, direction=direction, kind=kind,
         body=body, buttons=json.dumps(buttons, ensure_ascii=False) if buttons else None,
-        handled=direction == "out",
+        handled=direction == "out", origin=origin, tg_sent=mirrored,
+        tg_buttons_cleared=not (buttons and not mirrored),
     )
     db.add(row)
     db.flush()
     return row
 
 
-def post_user_text(db: Session, *, account_id: int, room_id: int | None, text: str) -> MessageDTO:
+def post_user_text(
+    db: Session, *, account_id: int, room_id: int | None, text: str,
+    origin: str = "web", mirror: bool = False,
+) -> MessageDTO:
     text = (text or "").strip()
     if not text:
         raise ValueError("消息不能为空")
-    return _message_dto(_add(db, account_id=account_id, room_id=room_id, direction="in",
-                             kind="text", body=text[:MAX_TEXT_CHARS]))
+    return _message_dto(_add(db, account_id=account_id, room_id=room_id, direction="in", kind="text",
+                             body=text[:MAX_TEXT_CHARS], origin=origin, mirror=mirror))
 
 
 def post_user_button(
     db: Session, *, account_id: int, room_id: int | None, data: str, message_id: int,
+    mirror: bool = False,
 ) -> MessageDTO:
     """用户点了某条消息上的按钮：记一条待处理事件，并把那条消息的按钮标成已用。"""
     source = db.get(AiControlMessage, message_id)
@@ -126,15 +182,35 @@ def post_user_button(
     source.buttons_used = True
     db.flush()
     return _message_dto(_add(db, account_id=account_id, room_id=room_id, direction="in",
-                             kind="button", body=data))
+                             kind="button", body=data, origin="web", mirror=mirror))
+
+
+def post_telegram_button(
+    db: Session, *, account_id: int, tg_message_id: int, data: str,
+) -> MessageDTO:
+    """用户在 Telegram 里点了按钮：凭那条消息在 Telegram 的 id 找到原消息，校验、标记已用，
+    记一条待处理事件。桌面那一侧因此看到按钮已用。找不到/已点过/数据不是它发出的 → `RoomNotFound`。"""
+    source = db.scalars(select(AiControlMessage).where(
+        AiControlMessage.account_id == account_id, AiControlMessage.direction == "out",
+        AiControlMessage.tg_message_id == tg_message_id)).first()
+    if source is None or source.buttons_used:
+        raise RoomNotFound("这个按钮已失效")
+    allowed = {value for line in json.loads(source.buttons or "[]") for _label, value in line}
+    if data not in allowed:
+        raise RoomNotFound("这个按钮已失效")
+    source.buttons_used = True
+    source.tg_buttons_cleared = True       # 点的就是 Telegram 这条，调用方自己摘按钮
+    db.flush()
+    return _message_dto(_add(db, account_id=account_id, room_id=source.room_id, direction="in",
+                             kind="button", body=data, origin="telegram"))
 
 
 def post_agent_message(
     db: Session, *, account_id: int, room_id: int | None, text: str,
-    buttons: list[list[tuple[str, str]]] | None = None,
+    buttons: list[list[tuple[str, str]]] | None = None, mirror: bool = False,
 ) -> MessageDTO:
     return _message_dto(_add(db, account_id=account_id, room_id=room_id, direction="out",
-                             kind="text", body=text, buttons=buttons))
+                             kind="text", body=text, buttons=buttons, origin="agent", mirror=mirror))
 
 
 def list_messages(
@@ -166,3 +242,109 @@ def claim_pending(db: Session, *, account_id: int) -> list[MessageDTO]:
         row.handled = True
     db.flush()
     return [_message_dto(r) for r in rows]
+
+
+# ── Telegram 镜像（桌面和 Telegram 是同一份对话的两个窗口）────────────────────
+
+MAX_MIRROR_ATTEMPTS = 5
+
+
+def list_unmirrored(db: Session, *, account_id: int, limit: int = 50) -> list[MirrorItem]:
+    rows = db.scalars(select(AiControlMessage).where(
+        AiControlMessage.account_id == account_id, AiControlMessage.tg_sent.is_(False))
+        .order_by(AiControlMessage.id).limit(limit)).all()
+    out = []
+    for row in rows:
+        if row.room_id is None:
+            state, thread = "linked", None
+        else:
+            room = db.get(AiControlRoom, row.room_id)
+            state, thread = room.telegram_state, room.telegram_thread_id
+        out.append(MirrorItem(_message_dto(row), state, thread))
+    return out
+
+
+def mark_mirrored(db: Session, *, message_id: int, tg_message_id: int | None = None) -> None:
+    row = db.get(AiControlMessage, message_id)
+    row.tg_sent = True
+    if tg_message_id is not None:
+        row.tg_message_id = tg_message_id
+    db.flush()
+
+
+def note_mirror_failure(db: Session, *, message_id: int) -> bool:
+    """镜像失败一次。超过 `MAX_MIRROR_ATTEMPTS` 就放弃（标成已镜像），免得一条永久失败的消息
+    卡死后面所有消息；返回是否放弃了。"""
+    row = db.get(AiControlMessage, message_id)
+    row.tg_attempts += 1
+    gave_up = row.tg_attempts >= MAX_MIRROR_ATTEMPTS
+    if gave_up:
+        row.tg_sent = True
+    db.flush()
+    return gave_up
+
+
+def list_buttons_to_clear(db: Session, *, account_id: int) -> list[tuple[int, int]]:
+    """桌面上已经点过、但 Telegram 那条消息上按钮还在的：(消息 id, Telegram 消息 id)。"""
+    rows = db.scalars(select(AiControlMessage).where(
+        AiControlMessage.account_id == account_id, AiControlMessage.buttons_used.is_(True),
+        AiControlMessage.tg_buttons_cleared.is_(False), AiControlMessage.tg_message_id.is_not(None))).all()
+    return [(r.id, r.tg_message_id) for r in rows]
+
+
+def mark_buttons_cleared(db: Session, *, message_id: int) -> None:
+    db.get(AiControlMessage, message_id).tg_buttons_cleared = True
+    db.flush()
+
+
+def rooms_pending_topic(db: Session, *, account_id: int) -> list[RoomDTO]:
+    """等着在 Telegram 建话题的会话。要等 `chat_thread_id` 绑上才建（话题登记要用它）。"""
+    rows = db.scalars(select(AiControlRoom).where(
+        AiControlRoom.account_id == account_id, AiControlRoom.telegram_state == "pending",
+        AiControlRoom.chat_thread_id.is_not(None)).order_by(AiControlRoom.id)).all()
+    return [_room_dto(r) for r in rows]
+
+
+def link_room(db: Session, *, account_id: int, room_id: int, thread_id: int, destination_id: int) -> None:
+    _own_room(db, account_id, room_id)
+    row = db.get(AiControlRoom, room_id)
+    row.telegram_state, row.telegram_thread_id, row.telegram_destination_id = "linked", thread_id, destination_id
+    db.flush()
+
+
+def get_room_by_topic(db: Session, *, account_id: int, thread_id: int) -> RoomDTO | None:
+    row = db.scalars(select(AiControlRoom).where(
+        AiControlRoom.account_id == account_id, AiControlRoom.telegram_state == "linked",
+        AiControlRoom.telegram_thread_id == thread_id)).first()
+    return _room_dto(row) if row else None
+
+
+def unlink_telegram(db: Session, *, account_id: int, thread_id: int) -> int:
+    """Telegram 里的这个话题没了（被 `rooms-rm` 删了）：对应会话不再镜像，桌面上的记录保留。
+    返回动了几个会话。"""
+    rows = db.scalars(select(AiControlRoom).where(
+        AiControlRoom.account_id == account_id, AiControlRoom.telegram_thread_id == thread_id)).all()
+    for row in rows:
+        row.telegram_state, row.telegram_thread_id = "off", None
+    db.flush()
+    return len(rows)
+
+
+def rooms_to_close_topic(db: Session, *, account_id: int) -> list[RoomDTO]:
+    """聊完了（桌面会话已结束）、话题还开着、且这场的消息都已镜像过去的会话——该去关话题了。"""
+    rows = db.scalars(select(AiControlRoom).where(
+        AiControlRoom.account_id == account_id, AiControlRoom.status == "closed",
+        AiControlRoom.telegram_state == "linked")).all()
+    out = []
+    for row in rows:
+        unsent = db.scalars(select(AiControlMessage.id).where(
+            AiControlMessage.room_id == row.id, AiControlMessage.tg_sent.is_(False)).limit(1)).first()
+        if unsent is None:
+            out.append(_room_dto(row))
+    return out
+
+
+def mark_topic_closed(db: Session, *, account_id: int, room_id: int) -> None:
+    _own_room(db, account_id, room_id)
+    db.get(AiControlRoom, room_id).telegram_state = "closed"
+    db.flush()

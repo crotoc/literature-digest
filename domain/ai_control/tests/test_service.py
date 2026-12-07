@@ -92,3 +92,90 @@ def test_close_keeps_history_delete_removes_it(db):
     assert len(list_messages(db, account_id=A, room_id=room.id)) == 1
     delete_room(db, account_id=A, room_id=room.id)
     assert list_rooms(db, account_id=A) == []
+
+
+# ── Telegram 镜像 ────────────────────────────────────────────────────────
+
+from domain.ai_control import (  # noqa: E402
+    bind_chat_thread,
+    get_room,
+    get_room_by_topic,
+    link_room,
+    list_buttons_to_clear,
+    list_unmirrored,
+    mark_buttons_cleared,
+    mark_mirrored,
+    note_mirror_failure,
+    post_telegram_button,
+    rooms_pending_topic,
+    unlink_telegram,
+)
+
+
+def test_nothing_is_queued_for_telegram_when_the_account_has_no_telegram(db):
+    post_user_text(db, account_id=A, room_id=None, text="桌面说")
+    post_agent_message(db, account_id=A, room_id=None, text="回复")
+    assert list_unmirrored(db, account_id=A) == []
+
+
+def test_web_and_agent_messages_queue_for_telegram_but_telegram_origin_does_not(db):
+    post_user_text(db, account_id=A, room_id=None, text="桌面说", mirror=True)
+    post_agent_message(db, account_id=A, room_id=None, text="回复", mirror=True)
+    post_user_text(db, account_id=A, room_id=None, text="电报说", origin="telegram", mirror=True)
+    queued = list_unmirrored(db, account_id=A)
+    assert [(q.message.origin, q.message.body) for q in queued] == [("web", "桌面说"), ("agent", "回复")]
+    assert all(q.room_state == "linked" for q in queued)       # 命令栏随时可发
+    mark_mirrored(db, message_id=queued[0].message.id)
+    assert [q.message.body for q in list_unmirrored(db, account_id=A)] == ["回复"]
+
+
+def test_a_room_waits_for_its_topic_and_a_room_taken_off_mirroring_is_not_queued(db):
+    room = open_room(db, account_id=A, title="💬 文献", mirror=True)
+    assert rooms_pending_topic(db, account_id=A) == []          # 还没绑聊文献会话，先不建话题
+    bind_chat_thread(db, account_id=A, room_id=room.id, chat_thread_id=42)
+    assert [r.id for r in rooms_pending_topic(db, account_id=A)] == [room.id]
+    post_agent_message(db, account_id=A, room_id=room.id, text="房间里", mirror=True)
+    waiting = list_unmirrored(db, account_id=A)
+    assert [(w.message.body, w.room_state, w.room_thread_id) for w in waiting] == [("房间里", "pending", None)]
+    link_room(db, account_id=A, room_id=room.id, thread_id=900, destination_id=3)
+    assert list_unmirrored(db, account_id=A)[0].room_thread_id == 900
+    assert get_room_by_topic(db, account_id=A, thread_id=900).id == room.id
+    # 话题被删：不再镜像，历史保留
+    assert unlink_telegram(db, account_id=A, thread_id=900) == 1
+    assert get_room(db, account_id=A, room_id=room.id).telegram_state == "off"
+    assert get_room_by_topic(db, account_id=A, thread_id=900) is None
+    later = post_agent_message(db, account_id=A, room_id=room.id, text="之后", mirror=True)
+    assert later.id not in [q.message.id for q in list_unmirrored(db, account_id=A)]
+
+
+def test_telegram_button_click_marks_it_used_for_the_desktop_too(db):
+    asked = post_agent_message(db, account_id=A, room_id=None, text="确认？",
+                               buttons=[[("确认", "ok:k1")]], mirror=True)
+    mark_mirrored(db, message_id=asked.id, tg_message_id=777)
+    event = post_telegram_button(db, account_id=A, tg_message_id=777, data="ok:k1")
+    assert (event.kind, event.origin, event.body) == ("button", "telegram", "ok:k1")
+    assert claim_pending(db, account_id=A)[0].body == "ok:k1"
+    assert list_messages(db, account_id=A, room_id=None)[0].buttons_used is True
+    assert list_buttons_to_clear(db, account_id=A) == []          # 点的就是 Telegram 那条，不用再摘
+    with pytest.raises(RoomNotFound):                              # 再点一次/点别人的都不行
+        post_telegram_button(db, account_id=A, tg_message_id=777, data="ok:k1")
+    with pytest.raises(RoomNotFound):
+        post_telegram_button(db, account_id=B, tg_message_id=777, data="ok:k1")
+
+
+def test_desktop_click_leaves_the_telegram_buttons_to_be_cleared(db):
+    asked = post_agent_message(db, account_id=A, room_id=None, text="确认？",
+                               buttons=[[("确认", "ok:k1")]], mirror=True)
+    mark_mirrored(db, message_id=asked.id, tg_message_id=777)
+    assert list_buttons_to_clear(db, account_id=A) == []           # 还没人点
+    post_user_button(db, account_id=A, room_id=None, data="ok:k1", message_id=asked.id, mirror=True)
+    assert list_buttons_to_clear(db, account_id=A) == [(asked.id, 777)]
+    mark_buttons_cleared(db, message_id=asked.id)
+    assert list_buttons_to_clear(db, account_id=A) == []
+
+
+def test_a_message_that_keeps_failing_is_given_up_on(db):
+    msg = post_agent_message(db, account_id=A, room_id=None, text="x", mirror=True)
+    gave_up = [note_mirror_failure(db, message_id=msg.id) for _ in range(5)]
+    assert gave_up == [False, False, False, False, True]
+    assert list_unmirrored(db, account_id=A) == []

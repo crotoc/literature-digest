@@ -16,12 +16,12 @@ import threading
 import time
 from typing import Any
 
-from app.bot.agent import Agent
+from app.bot.agent import Agent, ChatMode
 from app.bot.channels import ChannelError, WebChannel
 from app.bot.config import BotConfig, get_bot_settings
 from app.bot.exe_client import ExeClient
 from app.bot.runner import AccountBot, ensure_api_token
-from domain.ai_control import accounts_with_pending, claim_pending, post_agent_message
+from domain.ai_control import accounts_with_pending, claim_pending, list_rooms, post_agent_message
 from infra.db import SessionFactory
 
 log = logging.getLogger(__name__)
@@ -35,17 +35,32 @@ class WebSession(AccountBot):
 
     STATE_PREFIX = "web_state"
 
-    def __init__(self, account_id: int, idle_minutes: int, *, exe=None, **kwargs: Any) -> None:
+    def __init__(
+        self, account_id: int, idle_minutes: int, *, exe=None, mirror_lookup=None, **kwargs: Any,
+    ) -> None:
         super().__init__(BotConfig(account_id, 0, idle_minutes), **kwargs)
-        self.channel = WebChannel(account_id)
+        self.channel = WebChannel(account_id, mirror_lookup=mirror_lookup)
         if exe is None:   # 测试可以直接注入假的 exe
             token = ensure_api_token(account_id, self.api_base, transport=self.exe_transport)
             exe = ExeClient(self.api_base, token, transport=self.exe_transport)
         self.agent: Agent = self._make_agent(exe, self.channel, self._load_state(self.channel))
         self.last_active = time.time()
 
+    def _adopt_rooms(self) -> None:
+        """库里已经绑好聊天会话、但 Agent 还不知道的开着的会话，接过来当聊天通道。
+
+        两种来源：从文献库聊天面板「转到 Telegram 继续聊」的（路由直接建的会话，Agent 没经手），
+        以及 Agent 重建后（重启/闲置被丢弃）状态文件里没有的。以数据库为准，Agent 的聊天状态
+        因此是可恢复的，不只靠状态文件。"""
+        with SessionFactory() as db:
+            rooms = list_rooms(db, account_id=self.config.account_id)
+        for room in rooms:
+            if room.status == "open" and room.chat_thread_id is not None and room.id not in self.agent.chats:
+                self.agent.chats[room.id] = ChatMode(room.chat_thread_id, room.title, time.time())
+
     def step(self) -> None:
         """处理收发箱里的新消息，再跑一次 Agent 的定时活（聊天空闲收口、任务观察）。"""
+        self._adopt_rooms()
         try:
             events = self.channel.poll(busy=self.agent.busy())
         except ChannelError as exc:

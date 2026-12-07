@@ -95,7 +95,7 @@ def _clip(text: str, limit: int = RESULT_CHARS) -> str:
     return text if len(text) <= limit else text[:limit] + "…（已截断）"
 
 
-def _chunks(text: str, limit: int = DEFAULT_MAX_TEXT) -> list[str]:
+def split_message(text: str, limit: int = DEFAULT_MAX_TEXT) -> list[str]:
     text = text.strip() or "（空）"
     out = []
     while len(text) > limit:
@@ -116,6 +116,7 @@ class Agent:
         open_room: Callable[[str], int] | None = None, close_room: Callable[[int], None] | None = None,
         room_link: Callable[[int], str | None] | None = None,
         room_destination: int | None = None,
+        room_bound: Callable[[int, int], None] | None = None,
     ) -> None:
         """`command_room`：命令话题 id（开了话题的群）；None = 普通频道/不分话题。
         `open_room`/`close_room`：给了就是「每场聊文献自动开一个话题、聊完关掉」模式；
@@ -132,6 +133,7 @@ class Agent:
         self.close_room = close_room
         self.room_link = room_link
         self.room_destination = room_destination   # 话题开在哪个目的地（记下来才删得掉）
+        self.room_bound = room_bound               # (房间, 聊文献会话 id)：房间和聊天会话绑上时通知通道
         self.chats: dict[int | None, ChatMode] = dict(chats or {})
         if chat is not None:
             self.chats[None] = chat
@@ -158,7 +160,7 @@ class Agent:
 
     def say(self, text: str, buttons: list[list[tuple[str, str]]] | None = None, *, room=_CURRENT) -> None:
         target = self.room if room is _CURRENT else room
-        parts = _chunks(text, self.max_text)
+        parts = split_message(text, self.max_text)
         for index, part in enumerate(parts):
             self._send(part, buttons if index == len(parts) - 1 else None, target)
 
@@ -394,6 +396,8 @@ class Agent:
                 self._feed(messages, log, "chat_start", params, error=f"建话题失败：{exc}")
                 return
         self.chats[key] = ChatMode(result["thread_id"], title, self.now())
+        if key is not None and self.room_bound is not None:
+            self.room_bound(key, result["thread_id"])
         if key is not None and self.room_destination is not None:
             try:   # 记不下来只是之后没法一键删，不该挡住聊天
                 self.exe.call("chatroom", {"thread_id": result["thread_id"], "room": key,

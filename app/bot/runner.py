@@ -1,8 +1,9 @@
-"""命令机器人的进程层：每个开了开关的账号一个线程，长轮询自己的命令频道。
+"""命令机器人的进程层：Agent 的组装（`AccountBot`）+ 开着 Telegram 的账号的监督线程。
 
-`agent.py` 是纯逻辑、`channels/` 是各聊天平台的收发；这里负责「接真东西」的活：读账号配置/
-解密 bot token、给 bot 自己要一个 API 令牌、按目的地类型造通道、落轮询游标和聊天模式
-（重启不重放已处理的消息、聊到一半重启不丢通道）、把通道的事件喂给 Agent。
+整个系统一份对话记录、一个 Agent：Agent 跑在 `web_runner.py`（桌面和 Telegram 共用），
+Telegram 只是它的第二个显示窗口（`telegram_surface.py`）。这里负责「接真东西」的活：
+给 bot 自己要一个 API 令牌（`ensure_api_token`）、造规划器和 Agent（`AccountBot`，被
+`web_runner.WebSession` 继承）、落聊天模式（重启不丢聊天通道）、监督 Telegram 窗口线程。
 
 白名单（只认配置的那个频道）在通道里做，见 `channels/telegram.py`。
 """
@@ -16,12 +17,11 @@ from pathlib import Path
 from typing import Any
 
 from app.bot.agent import Agent, ChatMode
-from app.bot.channels import Channel, ChannelError, Event, TelegramChannel
+from app.bot.channels import Channel, Event
 from app.bot.config import BotConfig, load_active_configs
 from app.bot.exe_client import ExeClient
 from domain.accounts import create_api_token, list_api_tokens, revoke_api_token
 from features.ai_enrichment import NO_AI_PROFILE_ERROR, default_ai_profile_id, resolve_ai_profile
-from features.chat_delivery import destination_credentials
 from features.command_planner import PlannerError, plan_command
 from infra.config import settings
 from infra.db import SessionFactory
@@ -62,15 +62,17 @@ def ensure_api_token(account_id: int, api_base: str, *, transport=None) -> str:
     return plaintext
 
 
-class AccountBot(threading.Thread):
-    #: 状态文件名前缀：Telegram 与桌面页（`web_runner.py` 的子类）各自一份，互不覆盖
+class AccountBot:
+    """一个账号的 Agent 组装件：规划器、聊天状态落盘、`_make_agent`、`_handle`。
+    不是线程；`web_runner.WebSession` 继承它来跑真正的 Agent。"""
+
+    #: 状态文件名前缀（`web_runner` 的子类用 `web_state`，Telegram 窗口自己存收信偏移用 `state`）
     STATE_PREFIX = "state"
 
     def __init__(
         self, config: BotConfig, *, api_base: str, stop: threading.Event,
         telegram_transport=None, exe_transport=None, ai_transport=None, ai_resolve=None, planner=None,
     ) -> None:
-        super().__init__(name=f"bot-{config.account_id}", daemon=True)
         self.config = config
         self.api_base = api_base
         self.stop_event = stop
@@ -127,34 +129,6 @@ class AccountBot(threading.Thread):
 
         return plan
 
-    def _make_channel(self, destination, bot_token: str) -> Channel:
-        """按目的地类型造通道。以后加平台就在这里分支（目前只有 Telegram）。"""
-        return TelegramChannel(
-            bot_token=bot_token, chat_id=str(destination.config.get("chat_id") or ""),
-            command_room=destination.config.get("thread_id") or None, transport=self.tg_transport,
-        )
-
-    # ── 主循环 ──────────────────────────────────────────────────────────
-
-    def run(self) -> None:
-        cfg = self.config
-        while not self.stop_event.is_set():
-            try:
-                with SessionFactory() as db:
-                    destination, bot_token = destination_credentials(
-                        db, account_id=cfg.account_id, destination_id=cfg.destination_id)
-                channel = self._make_channel(destination, bot_token)
-                token = ensure_api_token(cfg.account_id, self.api_base, transport=self.exe_transport)
-                exe = ExeClient(self.api_base, token, transport=self.exe_transport)
-                chats = self._load_state(channel)
-                agent = self._make_agent(exe, channel, chats)
-                log.info("账号 %s 的命令机器人开始收消息（%s）", cfg.account_id, channel.name)
-                self._poll_forever(agent, channel)
-                return
-            except Exception:  # noqa: BLE001 — 配置/网络问题都不该让线程静默死掉
-                log.exception("账号 %s 的命令机器人出错，稍后重试", cfg.account_id)
-                self.stop_event.wait(ERROR_BACKOFF_SECONDS * 6)
-
     def _make_agent(self, exe, channel: Channel, chats=None) -> Agent:
         """通道支持分房间（Telegram 开了话题的群）→ 每场聊文献自动开一个房间、聊完关掉；
         否则单通道聊天。"""
@@ -167,28 +141,8 @@ class AccountBot(threading.Thread):
             close_room=channel.close_room if rooms else None,
             # 话题开在哪个目的地要记下来才删得掉；没有目的地概念的通道（桌面页）不记
             room_destination=getattr(channel, "room_destination", self.config.destination_id) if rooms else None,
+            room_bound=getattr(channel, "bind_room", None) if rooms else None,
         )
-
-    def _poll_forever(self, agent: Agent, channel: Channel) -> None:
-        while not self.stop_event.is_set():
-            try:
-                events = channel.poll(busy=agent.busy())
-            except ChannelError as exc:
-                log.warning("%s", exc)
-                self.stop_event.wait(ERROR_BACKOFF_SECONDS)
-                continue
-            for event in events:
-                try:
-                    self._handle(agent, channel, event)
-                except Exception:  # noqa: BLE001
-                    log.exception("处理事件出错")
-                    agent.say("⚠️ 内部出错了，已记日志。")
-            if events or not self.stop_event.is_set():
-                self._save_state(agent, channel)
-            try:
-                agent.tick()
-            except Exception:  # noqa: BLE001
-                log.exception("tick 出错")
 
     def _handle(self, agent: Agent, channel: Channel, event: Event) -> None:
         if event.kind == "button":
@@ -197,11 +151,12 @@ class AccountBot(threading.Thread):
             agent.on_text(event.text, event.room)
 
 
-def run_supervisor(
-    stop: threading.Event, *, api_base: str, **transports: Any,
-) -> None:
-    """周期性对账：开关开着的账号起线程，关掉/改了配置的停线程重起。"""
-    running: dict[int, tuple[BotConfig, AccountBot, threading.Event]] = {}
+def run_supervisor(stop: threading.Event, *, api_base: str, **transports: Any) -> None:
+    """周期性对账：开着命令机器人的账号起 Telegram 窗口线程，关掉/改了配置的停掉重起。
+    （Agent 不在这里：它跑在 `web_runner.run_web_dispatcher`，对所有账号一视同仁。）"""
+    from app.bot.telegram_surface import TelegramSurface  # noqa: PLC0415 — 它反过来 import 本模块的 state_dir
+
+    running: dict[int, tuple[BotConfig, TelegramSurface, threading.Event]] = {}
     while not stop.is_set():
         try:
             with SessionFactory() as db:
@@ -217,7 +172,8 @@ def run_supervisor(
         for account_id, config in wanted.items():
             if account_id not in running:
                 own_stop = threading.Event()
-                thread = AccountBot(config, api_base=api_base, stop=own_stop, **transports)
+                thread = TelegramSurface(config, stop=own_stop,
+                                         telegram_transport=transports.get("telegram_transport"))
                 thread.start()
                 running[account_id] = (config, thread, own_stop)
         stop.wait(CONFIG_REFRESH_SECONDS)

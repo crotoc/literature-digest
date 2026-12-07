@@ -91,3 +91,24 @@ def load_active_configs(db) -> list[BotConfig]:
         if settings.enabled and settings.destination_id is not None:
             out.append(BotConfig(account_id, settings.destination_id, settings.idle_minutes))
     return out
+
+
+@dataclass(frozen=True)
+class MirrorTarget:
+    """桌面对话要镜像到哪：哪条 Telegram 目的地、能不能给每场聊天开独立话题。"""
+
+    destination_id: int
+    rooms: bool            # 目的地配了话题 id = 开了话题的群，才能给每场聊天开话题
+
+
+def mirror_target(db, account_id: int) -> MirrorTarget | None:
+    """这个账号开着 Telegram 命令机器人吗？开着就返回镜像去向，否则 None（只用桌面）。"""
+    settings = get_bot_settings(db, account_id)
+    if not settings.enabled or settings.destination_id is None:
+        return None
+    from features.chat_delivery import list_destinations  # noqa: PLC0415 — 配置模块保持轻量
+
+    for destination in list_destinations(db, account_id=account_id):
+        if destination.id == settings.destination_id:
+            return MirrorTarget(destination.id, bool(destination.config.get("thread_id")))
+    return None

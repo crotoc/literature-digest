@@ -95,7 +95,7 @@ def test_closed_room_refuses_new_messages_but_still_shows_history(client):
     assert client.post("/ai/send", data={"text": "还想问", "room": room.id}).status_code == 409
     shown = client.get(f"/ai/poll?room={room.id}").json()
     assert [m["body"] for m in shown["messages"]] == ["历史"]
-    assert shown["rooms"] == [{"id": room.id, "title": "💬 某篇", "status": "closed"}]
+    assert shown["rooms"] == [{"id": room.id, "title": "💬 某篇", "status": "closed", "telegram": False}]
 
 
 def test_delete_room_removes_it_and_its_messages(client):

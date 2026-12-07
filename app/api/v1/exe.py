@@ -67,6 +67,7 @@ from app.shell.push_routing import resolve_destinations
 from app.shell.work_chat import chat_turn
 from app.worker.intent_pipeline import enqueue_run_intent
 from caps.bibformats import SUPPORTED_FORMATS
+from domain.ai_control import unlink_telegram
 from domain.chat_threads import (
     ChatThreadNotFound,
     create_thread,
@@ -1473,6 +1474,8 @@ def _run_rooms_rm(ctx: Ctx, p: RoomsRmParams) -> Any:
             failed.append({**r, "error": str(exc)})
         else:
             forget_room(ctx.session, r["id"], account_id=ctx.account_id)
+            # 桌面「AI 控制」里对应的会话：话题没了就不再镜像到 Telegram，桌面上的记录保留
+            unlink_telegram(ctx.session, account_id=ctx.account_id, thread_id=r["room"])
             deleted.append(r)
     return {"deleted": deleted, "failed": failed}
 

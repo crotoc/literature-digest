@@ -390,3 +390,64 @@ def test_the_card_links_to_the_chat_page(client):
     # `data-chat-trigger`：JS 把点击拦下来改成抽屉，没有它点击就是普通导航——
     # 两者都在同一个属性上，漏了它抽屉/独立页面哪条都测不出区别。
     assert "data-chat-trigger" in response.text
+
+
+# ── 转到 Telegram 继续聊 ────────────────────────────────────────────────
+
+def _chat_thread(client):
+    library_url = _library_url(client)
+    work_id = _import_sample(client)
+    created = client.post(f"{library_url}works/{work_id}/chat/threads")
+    thread_id = int(re.search(r"thread_id=(\d+)", str(created.url)).group(1))
+    return library_url, work_id, thread_id
+
+
+def _telegram_on(monkeypatch, *, rooms=True):
+    from app.bot.config import MirrorTarget
+    from app.pages.library import routes_chat
+    monkeypatch.setattr(routes_chat, "mirror_target", lambda session, account_id: MirrorTarget(3, rooms))
+
+
+def test_handoff_button_only_shows_when_telegram_topics_are_available(client, monkeypatch):
+    _register(client, username="ho1", email="ho1@example.org")
+    library_url, work_id, thread_id = _chat_thread(client)
+    page = client.get(f"{library_url}works/{work_id}/chat?thread_id={thread_id}")
+    assert "转到 Telegram 继续聊" not in page.text
+    _telegram_on(monkeypatch, rooms=False)                       # 开了机器人但命令频道不是话题群
+    assert "转到 Telegram 继续聊" not in client.get(f"{library_url}works/{work_id}/chat").text
+    _telegram_on(monkeypatch)
+    page = client.get(f"{library_url}works/{work_id}/chat?thread_id={thread_id}")
+    assert f"chat/threads/{thread_id}/to-telegram" in page.text
+
+
+def test_handoff_opens_one_mirrored_room_bound_to_the_thread_and_is_idempotent(client, monkeypatch):
+    from domain.ai_control import list_messages, list_rooms
+    _register(client, username="ho2", email="ho2@example.org")
+    library_url, work_id, thread_id = _chat_thread(client)
+    _telegram_on(monkeypatch)
+    first = client.post(f"{library_url}works/{work_id}/chat/threads/{thread_id}/to-telegram",
+                        follow_redirects=False)
+    assert first.status_code == 303 and first.headers["location"].startswith("/ai?room=")
+    session = next(client.app.dependency_overrides[db_dependency]())
+    rooms = list_rooms(session, account_id=1)
+    assert [(r.chat_thread_id, r.telegram_state) for r in rooms] == [(thread_id, "pending")]
+    welcome = list_messages(session, account_id=1, room_id=rooms[0].id)
+    assert len(welcome) == 1 and "已从文献库转到这里继续" in welcome[0].body
+    second = client.post(f"{library_url}works/{work_id}/chat/threads/{thread_id}/to-telegram",
+                         follow_redirects=False)
+    assert second.headers["location"] == first.headers["location"]       # 再点不会再开一个
+    assert len(list_rooms(session, account_id=1)) == 1
+
+
+def test_handoff_refuses_when_telegram_is_not_set_up_and_checks_ownership(client, monkeypatch):
+    _register(client, username="ho3", email="ho3@example.org")
+    library_url, work_id, thread_id = _chat_thread(client)
+    refused = client.post(f"{library_url}works/{work_id}/chat/threads/{thread_id}/to-telegram")
+    assert refused.status_code == 409
+    _telegram_on(monkeypatch)
+    missing = client.post(f"{library_url}works/{work_id}/chat/threads/99999/to-telegram")
+    assert missing.status_code == 404
+    client.cookies.clear()
+    anon = client.post(f"{library_url}works/{work_id}/chat/threads/{thread_id}/to-telegram",
+                       follow_redirects=False)
+    assert anon.headers["location"] == "/login"

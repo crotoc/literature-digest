@@ -1,6 +1,6 @@
 [project]
 name = "literature-digest-v2"
-version = "0.2.0b2"
+version = "0.2.0b3"
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.115",

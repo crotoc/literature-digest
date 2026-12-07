@@ -22,6 +22,7 @@
   .aic-btns { margin-top: .35rem; display: flex; gap: .4rem; flex-wrap: wrap; }
   .aic-form { display: flex; gap: .5rem; margin-top: .6rem; }
   .aic-form textarea { flex: 1; resize: none; }
+  .aic-from { font-size: .72rem; opacity: .55; margin-bottom: .1rem; }
   .aic-hint { font-size: .85rem; opacity: .7; margin: .4rem 0 0; }
   .aic-typing { opacity: .6; font-style: italic; margin: .4rem .2rem; }
 </style>
@@ -49,7 +50,7 @@
   var typing = document.getElementById('aic-typing');
   var form = document.getElementById('aic-form');
   var text = document.getElementById('aic-text');
-  var after = 0, lastDir = '', rooms = {{ rooms | tojson }}, timer = null;
+  var after = 0, lastDir = '', rooms = {{ rooms | tojson }}, timer = null, mirrored = {{ 'true' if mirror else 'false' }};
 
   function api(path, body) {
     var opts = body ? { method: 'POST', body: new URLSearchParams(body), credentials: 'same-origin' }
@@ -73,6 +74,10 @@
 
   function draw(m) {
     var box = document.createElement('div'); box.className = 'aic-msg ' + m.direction; box.dataset.id = m.id;
+    if (m.origin === 'telegram' || (m.origin === 'web' && telegramOn())) {
+      var tag = document.createElement('div'); tag.className = 'aic-from';
+      tag.textContent = m.origin === 'telegram' ? '📱 来自 Telegram' : '🖥 桌面'; box.appendChild(tag);
+    }
     var b = document.createElement('div'); b.className = 'aic-bubble'; linkify(b, m.body); box.appendChild(b);
     if (m.buttons && !m.buttons_used) {
       var row = document.createElement('div'); row.className = 'aic-btns';
@@ -91,15 +96,18 @@
     after = Math.max(after, m.id); lastDir = m.direction;
   }
 
+  /* 账号开着 Telegram（有任何一个会话被镜像）时，才给用户的话标「来自哪里」。 */
+  function telegramOn() { return mirrored; }
+
   function alertErr(e) { if (e && e.message) { alert(e.message); } }
 
   function drawTabs() {
     tabs.innerHTML = '';
-    function tab(id, title, closed) {
+    function tab(id, title, closed, tg) {
       var a = document.createElement('a');
       a.className = 'aic-tab' + (id === room ? ' active' : '') + (closed ? ' closed' : '');
       a.href = id ? '/ai?room=' + id : '/ai';
-      var t = document.createElement('span'); t.textContent = title; a.appendChild(t);
+      var t = document.createElement('span'); t.textContent = (tg ? '📱 ' : '') + title; a.appendChild(t);
       if (id) {
         var d = document.createElement('button'); d.className = 'del'; d.type = 'button'; d.title = '删除这个会话';
         d.textContent = '✕';
@@ -114,8 +122,8 @@
       }
       tabs.appendChild(a);
     }
-    tab(0, '⌘ 命令', false);
-    rooms.forEach(function (r) { tab(r.id, r.title, r.status === 'closed'); });
+    tab(0, '⌘ 命令', false, mirrored);
+    rooms.forEach(function (r) { tab(r.id, r.title, r.status === 'closed', r.telegram); });
   }
 
   function poll() {

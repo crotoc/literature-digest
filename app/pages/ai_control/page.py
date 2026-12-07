@@ -5,6 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, Form, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
+from app.bot.config import mirror_target
 from app.shell.deps import current_account, db
 from app.shell.registry import NavItem
 from app.shell.templating import templates
@@ -12,11 +13,15 @@ from domain.accounts import AccountDTO
 from domain.ai_control import (
     RoomNotFound,
     delete_room,
+    get_room,
     list_messages,
     list_rooms,
     post_user_button,
     post_user_text,
 )
+from domain.rooms import KIND_CHAT, forget_room
+from domain.rooms import list_rooms as list_platform_rooms
+from features.chat_delivery import delete_topic_for_destination
 
 router = APIRouter()
 nav = NavItem(key="ai_control", label="AI 控制", path="/ai", icon="chat", order=5)
@@ -30,8 +35,14 @@ def _room_param(value: int | None) -> int | None:
 
 
 def _rooms_json(session, account_id: int) -> list[dict]:
-    return [{"id": r.id, "title": r.title, "status": r.status}
+    return [{"id": r.id, "title": r.title, "status": r.status,
+             "telegram": r.telegram_state in ("linked", "closed")}
             for r in list_rooms(session, account_id=account_id)]
+
+
+def _mirror(session, account_id: int) -> bool:
+    """账号开着 Telegram 命令机器人 → 桌面上说的话要同时显示到 Telegram。"""
+    return mirror_target(session, account_id) is not None
 
 
 @router.get("/ai", response_class=HTMLResponse)
@@ -48,7 +59,7 @@ def ai_control_page(
         return RedirectResponse("/ai", status_code=303)
     return templates.TemplateResponse(request, "ai_control/index.html", {
         "active_nav": "ai_control", "room_id": room_id or 0,
-        "rooms": _rooms_json(session, account.id),
+        "rooms": _rooms_json(session, account.id), "mirror": _mirror(session, account.id),
     })
 
 
@@ -64,7 +75,7 @@ def ai_control_poll(
     except RoomNotFound:
         return JSONResponse({"detail": "会话不存在"}, status_code=404)
     return {
-        "messages": [{"id": m.id, "direction": m.direction, "body": m.body,
+        "messages": [{"id": m.id, "direction": m.direction, "body": m.body, "origin": m.origin,
                       "buttons": m.buttons, "buttons_used": m.buttons_used} for m in messages],
         "rooms": _rooms_json(session, account.id),
     }
@@ -83,7 +94,8 @@ def ai_control_send(
             rooms = {r.id: r for r in list_rooms(session, account_id=account.id)}
             if room_id in rooms and rooms[room_id].status == "closed":
                 return JSONResponse({"detail": "这个会话已结束，回「命令」栏重新开聊"}, status_code=409)
-        message = post_user_text(session, account_id=account.id, room_id=room_id, text=text)
+        message = post_user_text(session, account_id=account.id, room_id=room_id, text=text,
+                                 mirror=_mirror(session, account.id))
     except RoomNotFound:
         return JSONResponse({"detail": "会话不存在"}, status_code=404)
     except ValueError as exc:
@@ -101,7 +113,7 @@ def ai_control_button(
         return _UNAUTHORIZED
     try:
         post_user_button(session, account_id=account.id, room_id=_room_param(room),
-                         data=data, message_id=message_id)
+                         data=data, message_id=message_id, mirror=_mirror(session, account.id))
     except RoomNotFound as exc:
         return JSONResponse({"detail": str(exc)}, status_code=409)
     session.commit()
@@ -115,8 +127,21 @@ def ai_control_delete_room(
     if account is None:
         return _UNAUTHORIZED
     try:
-        delete_room(session, account_id=account.id, room_id=room_id)
+        room = get_room(session, account_id=account.id, room_id=room_id)
     except RoomNotFound:
         return JSONResponse({"detail": "会话不存在"}, status_code=404)
+    # 同一份对话的另一个窗口：Telegram 里的话题也一起删（失败就保留会话，让用户能重试）
+    if room.telegram_thread_id is not None and room.telegram_destination_id is not None:
+        try:
+            delete_topic_for_destination(
+                session, account_id=account.id, destination_id=room.telegram_destination_id,
+                thread_id=room.telegram_thread_id)
+        except Exception as exc:  # noqa: BLE001 — 没权限/目的地没了等；原话给用户看
+            return JSONResponse({"detail": f"Telegram 里的话题没删掉：{exc}。会话先保留，处理后再删。"},
+                                status_code=502)
+        for record in list_platform_rooms(session, account.id, owner_kind=KIND_CHAT, owner_id=room.chat_thread_id):
+            if record.room_id == room.telegram_thread_id:
+                forget_room(session, record.id, account_id=account.id)
+    delete_room(session, account_id=account.id, room_id=room_id)
     session.commit()
     return {"ok": True}

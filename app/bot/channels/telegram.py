@@ -87,17 +87,30 @@ class TelegramChannel:
             return None
         return Event("text", message.get("message_thread_id"), text=message["text"])
 
-    def send(self, text: str, buttons: Buttons | None = None, room: int | None = None) -> None:
+    def deliver(self, text: str, buttons: Buttons | None = None, room: int | None = None) -> int | None:
+        """发一条消息，返回它在 Telegram 里的 `message_id`；失败抛 `ChannelError`。
+        镜像线程要靠返回的 id 之后摘按钮，也要靠异常决定重试还是放弃。"""
         markup = None
         if buttons:
             markup = {"inline_keyboard": [
                 [{"text": label, "callback_data": data} for label, data in row] for row in buttons
             ]}
         try:
-            send_message(self.bot_token, chat_id=self.chat_id, text=text, reply_markup=markup,
-                         thread_id=room, transport=self.transport)
+            result = send_message(self.bot_token, chat_id=self.chat_id, text=text, reply_markup=markup,
+                                  thread_id=room, transport=self.transport)
         except TelegramError as exc:
+            raise ChannelError(str(exc)) from exc
+        return (result or {}).get("message_id")
+
+    def send(self, text: str, buttons: Buttons | None = None, room: int | None = None) -> None:
+        try:
+            self.deliver(text, buttons, room)
+        except ChannelError as exc:
             log.warning("发消息失败：%s", exc)
+
+    def clear_buttons(self, message_id: int) -> None:
+        """摘掉某条消息上的按钮（在桌面上点过之后）；消息没了/已无按钮时静默。"""
+        remove_buttons(self.bot_token, chat_id=self.chat_id, message_id=message_id, transport=self.transport)
 
     def open_room(self, title: str) -> int:
         return create_forum_topic(

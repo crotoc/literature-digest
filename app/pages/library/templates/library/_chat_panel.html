@@ -74,6 +74,13 @@
       {% if active_thread %}
         <button type="button" class="chat-export-btn" data-chat-export
                 title="导出这个会话为 .md" aria-label="导出这个会话为 .md">⬇ 导出会话</button>
+        {% if telegram_handoff %}
+          <form method="post" class="d-inline"
+                action="/l/{{ slug_and_id }}/works/{{ work.id }}/chat/threads/{{ active_thread.id }}/to-telegram">
+            <button type="submit" class="chat-export-btn"
+                    title="转到「AI 控制」和 Telegram 继续聊：两边同步，聊天记录仍是这一个会话">📱 转到 Telegram 继续聊</button>
+          </form>
+        {% endif %}
       {% endif %}
     </div>
     {% if not active_thread %}

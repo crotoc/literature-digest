@@ -26,6 +26,14 @@ class AiControlRoom(Base):
     account_id: Mapped[int] = mapped_column(index=True)   # 跨 domain 引用，刻意不建 FK
     title: Mapped[str] = mapped_column(String(200))
     status: Mapped[str] = mapped_column(String(8), default="open")   # "open" | "closed"
+    #: 这场会话在 Telegram 里的话题：`off` 不镜像（没配 Telegram / 话题被删）、`pending` 等着建、
+    #: `linked` 已建好（`telegram_thread_id` 非空）。桌面和 Telegram 是同一份对话的两个窗口。
+    telegram_state: Mapped[str] = mapped_column(String(8), default="off")
+    telegram_thread_id: Mapped[int | None] = mapped_column(nullable=True)
+    telegram_destination_id: Mapped[int | None] = mapped_column(nullable=True)
+    #: 这场会话对应的「聊文献」会话（chat_threads.id，跨 domain 引用，不建 FK）——话题要登记进
+    #: `rooms` 表才能被 `rooms-rm` 删掉，登记的主人 id 就是它
+    chat_thread_id: Mapped[int | None] = mapped_column(nullable=True)
     created_at: Mapped[datetime] = mapped_column(insert_default=_utcnow)
 
 
@@ -41,4 +49,10 @@ class AiControlMessage(Base):
     buttons: Mapped[str | None] = mapped_column(Text, nullable=True)   # out：JSON，行→[标签, 数据]
     buttons_used: Mapped[bool] = mapped_column(Boolean, default=False)  # out：按钮点过了，页面不再显示
     handled: Mapped[bool] = mapped_column(Boolean, default=False)       # in：机器人取走了
+    origin: Mapped[str] = mapped_column(String(8), default="agent")     # "web" | "telegram" | "agent"
+    #: 已经显示在 Telegram 那一侧了（来自 Telegram 的天然为真；其余由镜像线程发出去后置真）
+    tg_sent: Mapped[bool] = mapped_column(Boolean, default=False)
+    tg_message_id: Mapped[int | None] = mapped_column(nullable=True)    # 镜像到 Telegram 后的消息 id（摘按钮要用）
+    tg_attempts: Mapped[int] = mapped_column(default=0)                 # 镜像失败次数，超限放弃，别无限重试
+    tg_buttons_cleared: Mapped[bool] = mapped_column(Boolean, default=False)  # Telegram 那条消息上的按钮已摘
     created_at: Mapped[datetime] = mapped_column(insert_default=_utcnow)
