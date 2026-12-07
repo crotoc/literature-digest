@@ -67,7 +67,7 @@ from app.shell.deps import (
     telegram_transport,
 )
 from app.shell.push_routing import resolve_destinations
-from app.shell.work_chat import chat_turn
+from app.shell.work_chat import chat_turn, end_chat
 from app.worker.intent_pipeline import enqueue_run_intent
 from caps.bibformats import SUPPORTED_FORMATS
 from domain.accounts import get_account
@@ -90,7 +90,6 @@ from domain.chat_threads import (
     delete_thread,
     get_thread,
     list_threads_for_account,
-    rename_thread,
     search_thread_messages,
 )
 from domain.chat_threads import list_messages as list_chat_messages
@@ -126,7 +125,7 @@ from domain.rooms import (
 from domain.schedules import delete_schedule, get_schedule, upsert_schedule
 from domain.tags import delete_tag, list_tags
 from domain.works import find_by_identifier, get_work, metadata_field_count
-from features.ai_chat import AiChatError, summarize_thread
+from features.ai_chat import AiChatError
 from features.ai_enrichment import (
     NO_AI_PROFILE_ERROR,
     AiEnrichmentError,
@@ -1510,16 +1509,11 @@ class ChatTagParams(Params):
     library: str | None = Field(None, description="文库 id 或名字；不给就是默认库")
 
 
-def _note_marker(thread_id: int) -> str:
-    return f"【AI 聊文献 · 会话 #{thread_id}】"
-
-
 def _run_chatend(ctx: Ctx, p: ChatEndParams) -> Any:
     """聊完了：AI 把会话整理成摘要，**追加**进文献备注（不覆盖用户原有的笔记），
-    顺手给出建议标签（**只建议，不打**——要不要打由用户说了算）。
-
-    幂等：同一个会话重复收尾，备注里那段（以 `_note_marker` 开头）原地换成最新摘要，
-    不会越追加越多。会话还没有标题就用摘要开头给它起一个，电脑上的聊天页才认得出是哪场。
+    顺手给出建议标签（**只建议，不打**——要不要打由用户说了算）。收尾本身
+    （总结、补标题、幂等写备注）是 `app.shell.work_chat.end_chat`，网页聊天页
+    的「结束对话」按钮共用同一处。
     """
     resolved = resolve_library(ctx.session, ctx.account_id, p.library)
     thread, work = _thread_in_library(ctx, library_id=resolved.id, thread_id=p.thread_id)
@@ -1529,35 +1523,19 @@ def _run_chatend(ctx: Ctx, p: ChatEndParams) -> Any:
         raise HTTPException(status_code=400, detail=NO_AI_PROFILE_ERROR)
     provider, model, base_url, api_key = resolve_ai_profile(ctx.session, connection_id)
     try:
-        out = summarize_thread(
-            ctx.session, thread, provider=provider, model=model, api_key=api_key,
-            base_url=base_url, transport=ctx.ai_transport, resolve=ctx.ai_resolve,
+        out = end_chat(
+            ctx.session, ctx.account_id, resolved.id, work, thread,
+            provider=provider, model=model, api_key=api_key, base_url=base_url,
+            transport=ctx.ai_transport, resolve=ctx.ai_resolve, write_note=p.write_note,
         )
     except AiChatError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from None
 
-    result: dict[str, Any] = {
+    return {
         "thread_id": thread.id, "title": work.title,
-        "summary": out.summary, "suggested_tags": out.tags, "note_written": False,
+        "summary": out.summary, "suggested_tags": out.tags,
+        "note_written": p.write_note and out.summary != "没有实质讨论",
     }
-    if thread.title is None and out.summary and out.summary != "没有实质讨论":
-        rename_thread(ctx.session, thread.id, account_id=ctx.account_id, title=out.summary[:30])
-    if p.write_note and out.summary != "没有实质讨论":
-        marker = _note_marker(thread.id)
-        block = f"{marker}\n{out.summary}"
-        existing = get_work_note(ctx.session, work.id)
-        old = existing.content if existing and existing.content else ""
-        if marker in old:
-            # 同一场会话再次收尾：换掉那一段（到下一个 marker 或结尾）
-            head, _, tail = old.partition(marker)
-            _, sep, rest = tail.partition("\n\n【AI 聊文献 · 会话 #")
-            new = head + block + (("\n\n【AI 聊文献 · 会话 #" + rest) if sep else "")
-        else:
-            new = (old.rstrip() + "\n\n" if old.strip() else "") + block
-        with as_http():
-            set_work_note(ctx.session, library_id=resolved.id, work_id=work.id, content=new)
-        result["note_written"] = True
-    return result
 
 
 def _run_chattag(ctx: Ctx, p: ChatTagParams) -> Any:

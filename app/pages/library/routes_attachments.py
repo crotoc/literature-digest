@@ -8,7 +8,7 @@ Range）——直接把文件对象交给 StreamingResponse 会按**行**迭代�
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Request, UploadFile
-from fastapi.responses import RedirectResponse
+from fastapi.responses import RedirectResponse, Response
 
 from app.pages.library.guards import (
     _require_attachment_in_library,
@@ -20,6 +20,7 @@ from app.shell.deps import blob_store, current_account, db
 from app.shell.files import blob_response
 from domain.accounts import AccountDTO
 from domain.attachments import set_main_attachment
+from features.exporting import export_attachments_zip
 from features.pdf_reading import NotViewable, open_for_view
 from features.uploading import (
     FilenameConflict,
@@ -154,6 +155,28 @@ def download_attachment_route(
         filename=attachment.filename,
         content_type=attachment.content_type,
         inline=False,
+    )
+
+
+@router.get("/l/{slug_and_id}/works/{work_id}/attachments/zip")
+def download_attachments_zip_route(
+    slug_and_id: str,
+    work_id: int,
+    account: AccountDTO | None = Depends(current_account),
+    session=Depends(db),
+    store=Depends(blob_store),
+):
+    """这篇文献的所有附件原文件打成一个 zip 下载——聊天面板"打包下载"用，
+    给外部工具批量拿全文分析。"""
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+    library_id = _require_library(session, account.id, slug_and_id)
+    _require_work_in_library(session, library_id, work_id)
+
+    body = export_attachments_zip(session, work_id=work_id, blob_store=store)
+    return Response(
+        content=body, media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="work-{work_id}-attachments.zip"'},
     )
 
 

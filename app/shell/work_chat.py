@@ -30,10 +30,12 @@ from domain.chat_threads import (
     ChatThreadNotFound,
     append_message,
     list_messages,
+    rename_thread,
 )
 from domain.pdf_chunks import list_chunks_for_work
-from features.ai_chat import AiChatError, ask
+from features.ai_chat import AiChatError, ThreadSummary, ask, summarize_thread
 from features.ai_enrichment import NO_AI_PROFILE_ERROR, default_ai_profile_id, resolve_ai_profile
+from features.annotating import get_work_note, set_work_note
 from features.pdf_index import find_main_pdf_for_index, index_attachment, index_is_stale
 
 log = logging.getLogger(__name__)
@@ -210,3 +212,42 @@ def generate_reply(
                 session.rollback()
     finally:
         _running.discard(_key(asked))
+
+
+def _note_marker(thread_id: int) -> str:
+    return f"【AI 聊文献 · 会话 #{thread_id}】"
+
+
+def end_chat(
+    session, account_id: int, library_id: int, work, thread: ChatThreadDTO, *,
+    provider: str, model: str, api_key: str, base_url: str | None,
+    transport, resolve, write_note: bool = True,
+) -> ThreadSummary:
+    """聊完了：把会话总结成摘要+建议标签，给还没取过名的会话补一个标题，
+    摘要追加进文献备注。幂等：同一会话重复收尾，备注里那一段（以
+    `_note_marker` 开头）原地换成最新摘要，不会越追加越多。
+
+    和 `app/api/v1/exe.py` 的 `chatend` 命令、聊天网页的「结束对话」按钮
+    共用——"结束时该做什么"只有一个住处；AI 连接没配好/`AiChatError`
+    两个入口各自习惯不一样（前者回 HTTP 状态码，后者存成聊天里的
+    `role="system"` 消息），留给调用方处理，这里只管总结和写备注本身。
+    """
+    out = summarize_thread(
+        session, thread, provider=provider, model=model, api_key=api_key,
+        base_url=base_url, transport=transport, resolve=resolve,
+    )
+    if thread.title is None and out.summary and out.summary != "没有实质讨论":
+        rename_thread(session, thread.id, account_id=account_id, title=out.summary[:30])
+    if write_note and out.summary != "没有实质讨论":
+        marker = _note_marker(thread.id)
+        block = f"{marker}\n{out.summary}"
+        existing = get_work_note(session, work.id)
+        old = existing.content if existing and existing.content else ""
+        if marker in old:
+            head, _, tail = old.partition(marker)
+            _, sep, rest = tail.partition("\n\n【AI 聊文献 · 会话 #")
+            new = head + block + (("\n\n【AI 聊文献 · 会话 #" + rest) if sep else "")
+        else:
+            new = (old.rstrip() + "\n\n" if old.strip() else "") + block
+        set_work_note(session, library_id=library_id, work_id=work.id, content=new)
+    return out

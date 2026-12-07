@@ -1352,6 +1352,12 @@ button.todo-badge, a.todo-badge { pointer-events: none; }
 .chat-thread-empty { padding: 0.75rem 0.6rem; font-size: 0.85rem; }
 
 .chat-panel-main { flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: 0; }
+/* 这篇的实体文件下载链接，面板最上面一条——方便直接下载丢给别的工具分析。 */
+.chat-files-bar {
+  flex: 0 0 auto; font-size: 0.78rem; padding: 0.4rem 1.5rem; color: var(--tblr-secondary-color);
+  border-bottom: 1px solid var(--tblr-border-color, rgba(0, 0, 0, 0.08));
+  display: flex; flex-wrap: wrap; align-items: center; gap: 0.3rem 0.75rem;
+}
 /* 这篇聊的是全文还是标题/摘要——不让用户猜（2026-11-17）。放在面板最上面，
    新建会话前就看得到。 */
 .chat-grounding-badge {

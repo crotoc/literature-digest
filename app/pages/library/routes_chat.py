@@ -51,6 +51,7 @@ from app.shell.deps import ai_llm_resolve, ai_llm_transport, blob_store, current
 from app.shell.templating import templates
 from app.shell.work_chat import (
     STALE_MESSAGE,
+    end_chat,
     ensure_indexed,
     generate_reply,
     start_turn,
@@ -64,6 +65,7 @@ from domain.attachments import list_attachments_for_work
 from domain.chat_threads import (
     ChatThreadDTO,
     ChatThreadNotFound,
+    append_message,
     create_thread,
     delete_thread,
     get_thread,
@@ -72,6 +74,8 @@ from domain.chat_threads import (
     rename_thread,
 )
 from domain.pdf_chunks import list_chunks_for_work
+from features.ai_chat import AiChatError
+from features.ai_enrichment import NO_AI_PROFILE_ERROR, default_ai_profile_id, resolve_ai_profile
 from features.pdf_index import find_main_pdf_for_index, index_attachment, index_is_stale
 
 router = APIRouter()
@@ -251,6 +255,7 @@ def _panel_context(session, account_id: int, slug_and_id: str, work, active_thre
         "telegram_handoff": _handoff_available(session, account_id),
         "room_url": _room_url(session, account_id, active_thread.id) if active_thread else None,
         "pdf_attachment": _openable_pdf(session, work_id),
+        "attachments": list_attachments_for_work(session, work_id),
         **_turn_context(messages),
     }
 
@@ -445,6 +450,58 @@ def poll_chat_reply_route(
         return Response(status_code=204)
     context["messages"] = newer
     return templates.TemplateResponse(request, "library/_chat_turn.html", context)
+
+
+@router.post("/l/{slug_and_id}/works/{work_id}/chat/threads/{thread_id}/end")
+def end_chat_thread_route(
+    slug_and_id: str,
+    work_id: int,
+    thread_id: int,
+    embed: bool = Query(False),
+    account: AccountDTO | None = Depends(current_account),
+    session=Depends(db),
+    transport=Depends(ai_llm_transport),
+    resolve=Depends(ai_llm_resolve),
+):
+    """「结束对话」：AI 把这场会话总结成摘要（连同建议标签）追加进文献备注，
+    同时在面板里留一条消息提醒已经存下来了——和 Telegram 机器人「聊完了」
+    收尾共用 `app.shell.work_chat.end_chat` 这一个住处。配置/LLM 错误照本文件
+    的惯例存成一条 `role="system"` 消息，不是一次性通知。
+    """
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+    library_id = _require_library(session, account.id, slug_and_id)
+    work = _require_work_in_library(session, library_id, work_id)
+    try:
+        thread = get_thread(session, thread_id, account_id=account.id)
+    except ChatThreadNotFound:
+        raise HTTPException(status_code=404, detail="会话不存在") from None
+
+    connection_id = default_ai_profile_id(session, account_id=account.id)
+    if connection_id is None:
+        append_message(session, thread.id, role="system",
+                        content=f"没有配置 AI 连接，没法总结。{NO_AI_PROFILE_ERROR}")
+    else:
+        provider, model, base_url, api_key = resolve_ai_profile(session, connection_id)
+        try:
+            out = end_chat(
+                session, account.id, library_id, work, thread,
+                provider=provider, model=model, api_key=api_key, base_url=base_url,
+                transport=transport, resolve=resolve,
+            )
+        except AiChatError as exc:
+            append_message(session, thread.id, role="system", content=str(exc))
+        else:
+            if out.summary == "没有实质讨论":
+                note = "这场会话还没有实质讨论，没有写备注。"
+            else:
+                tags_note = f"\n建议标签：{'、'.join(out.tags)}" if out.tags else ""
+                note = f"📝 已总结并存入这篇的备注：\n{out.summary}{tags_note}"
+            append_message(session, thread.id, role="system", content=note)
+    session.commit()
+
+    url = _chat_url(slug_and_id, work_id, thread_id=thread_id, embed=embed)
+    return RedirectResponse(url, status_code=303)
 
 
 @router.post("/l/{slug_and_id}/works/{work_id}/chat/threads/{thread_id}/rename")
