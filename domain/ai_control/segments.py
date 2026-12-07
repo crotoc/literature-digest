@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from domain.ai_control.models import AiControlMessage, AiControlSegment
@@ -84,13 +85,18 @@ def sync_segments(db: Session, *, account_id: int, now: datetime | None = None) 
     for messages, _closed in groups:
         first_user = next((m.body.strip() for m in messages if m.direction == "in"), messages[0].body.strip())
         ids = sorted({int(x) for m in messages for x in _WORK_ID.findall(m.body)})
-        db.add(AiControlSegment(
+        row = AiControlSegment(
             account_id=account_id, first_message_id=messages[0].id, last_message_id=messages[-1].id,
             started_at=messages[0].created_at, ended_at=messages[-1].created_at,
             title=(first_user.splitlines()[0] if first_user else "对话")[:80],
-            work_ids=" ".join(map(str, ids))))
+            work_ids=" ".join(map(str, ids)))
+        try:
+            with db.begin_nested():               # 另一个进程刚好切了同一段：跳过这条，不影响外层事务
+                db.add(row)
+                db.flush()
+        except IntegrityError:
+            continue
         added += 1
-    db.flush()
     return added
 
 

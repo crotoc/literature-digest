@@ -57,6 +57,7 @@ from app.api.v1.errors import as_http
 from app.api.v1.libraries import resolve_library
 from app.api.v1.works import ItemIn, ItemType, add_works_from_items, item_type_of
 from app.shell import backups as backup_service
+from app.shell.chat_rooms import drop_room_for_thread
 from app.shell.deps import (
     ai_llm_resolve,
     ai_llm_transport,
@@ -86,6 +87,7 @@ from domain.backups import note_download as note_backup_download
 from domain.chat_threads import (
     ChatThreadNotFound,
     create_thread,
+    delete_thread,
     get_thread,
     list_threads_for_account,
     rename_thread,
@@ -103,12 +105,16 @@ from domain.folders import (
 from domain.intents import (
     SEARCH_KINDS,
     create_intent,
+    delete_intent,
+    forget_unimported_seen,
     list_intent_destination_ids,
     list_intents,
     set_intent_destinations,
+    update_intent,
 )
 from domain.jobs import JobDTO, get_job
 from domain.libraries import list_libraries_for_account, list_members
+from domain.notes import set_note
 from domain.rooms import (
     KIND_CHAT,
     KIND_INTENT,
@@ -117,8 +123,8 @@ from domain.rooms import (
     list_rooms,
     set_room,
 )
-from domain.schedules import get_schedule, upsert_schedule
-from domain.tags import list_tags
+from domain.schedules import delete_schedule, get_schedule, upsert_schedule
+from domain.tags import delete_tag, list_tags
 from domain.works import find_by_identifier, get_work, metadata_field_count
 from features.ai_chat import AiChatError, summarize_thread
 from features.ai_enrichment import (
@@ -2146,6 +2152,187 @@ def _run_history_read(ctx: Ctx, p: HistoryReadParams) -> Any:
                        "text": m.body} for m in window]}
 
 
+# ── cmd: delete / setintent ──────────────────────────────────────────────────
+# `delete`：**一个删除入口**（用户 2026-12-07：「ai 根据上下文判断删除什么、什么类别」）。`kind` 由调用方/AI
+# 给出；不给就在 文件夹/标签/研究意图/文献 里找，恰好一个才动手，否则列出候选让它说清。一律要 confirm
+# （机器人因此一定先弹确认按钮），GET 是预演：只说会删什么、后果是什么。
+
+DELETE_KINDS = ("work", "folder", "tag", "intent", "note", "chat", "backup")
+_AUTO_KINDS = ("folder", "tag", "intent", "work")        # note/chat/backup 容易和文献标题撞，必须点名 kind
+
+
+class DeleteParams(Params):
+    target: str = Field(description="删谁：文献的 PMID/标题、文件夹完整路径、标签名、研究意图名；"
+                                    "kind=note/chat 给文献的 PMID/标题；kind=backup 给备份记录 id")
+    kind: str | None = Field(None, description=f"类别：{' / '.join(DELETE_KINDS)}；按用户的意思给，别猜不准时才省略")
+    library: str | None = Field(None, description="文库 id 或名字；不给就是默认库")
+    confirm: bool = Field(False, description="必须 true；GET 同一条 URL 是预演")
+
+
+@dataclass(frozen=True)
+class _Doomed:
+    kind: str
+    label: str
+    effect: str
+    run: Callable[[], None]
+
+
+def _find_doomed(ctx: Ctx, p: DeleteParams, library_id: int, kind: str) -> _Doomed | None:
+    """这个类别里 `target` 指到了什么；没有返回 None。"""
+    session, target = ctx.session, p.target.strip()
+    if kind == "folder":
+        paths = list_folder_paths(session, library_id=library_id)
+        hits = ([(f, path) for f, path in paths if path == target]
+                or [(f, path) for f, path in paths if f.name == target])
+        if len(hits) > 1:
+            listing = "、".join(h[1] for h in hits)
+            raise HTTPException(status_code=409, detail=f"有多个同名文件夹，请给完整路径：{listing}")
+        if not hits:
+            return None
+        folder, root = hits[0]
+        children = sum(1 for _f, path in paths if path.startswith(root + "/"))
+        return _Doomed("folder", root,
+                       f"删除这个文件夹和 {children} 个子文件夹；文献不删，只是移出文件夹（归属无法恢复）",
+                       lambda: delete_folder(session, folder.id))
+    if kind == "tag":
+        pool = list_tags(session, library_id=library_id, include_disabled=True)
+        tag = next((t for t in pool if t.name == target), None)
+        if tag is None:
+            return None
+        return _Doomed("tag", tag.name, "删除这个标签并从所有文献上摘掉，不可恢复", lambda: delete_tag(session, tag.id))
+    if kind == "intent":
+        intent = next((i for i in list_intents(session, account_id=ctx.account_id) if i.name == target), None)
+        if intent is None:
+            return None
+
+        def drop_intent() -> None:
+            delete_schedule(session, target_kind=_INTENT_SCHEDULE_TARGET_KIND, target_id=intent.id)
+            delete_intent(session, intent.id)
+
+        return _Doomed("intent", intent.name,
+                       "删除研究意图、它的检索式版本、发现记录和定时任务（已入库的文献保留），不可恢复", drop_intent)
+    if kind == "backup":
+        if not target.isdigit():
+            raise HTTPException(status_code=400, detail="删备份要给备份记录 id（cmd=backups 里的 id）")
+        try:
+            record = get_backup_record(session, account_id=ctx.account_id, record_id=int(target))
+        except BackupNotFound:
+            return None
+        return _Doomed("backup", record.filename, "删除这份备份的文件和记录，不可恢复",
+                       lambda: backup_service.delete_backup(session, ctx.account_id, record.id))
+    try:
+        work = _select_one_work(ctx, library_id=library_id, term=target, type_=None)
+    except HTTPException as exc:
+        # 没指 kind 时「指不到恰好一篇文献」只说明它不是在说文献；指了 kind 就把原因（命中了哪几篇）原样给出
+        if p.kind is None and exc.status_code in (400, 404):
+            return None
+        raise
+    if kind == "work":
+        return _Doomed("work", work.title or str(work.id), "移入回收站（可以用 restore 找回）",
+                       lambda: bulk_soft_delete(session, account_id=ctx.account_id, library_id=library_id,
+                                                work_ids=[work.id]))
+    if kind == "note":
+        return _Doomed("note", work.title or str(work.id), "清空这篇的备注，不可恢复",
+                       lambda: set_note(session, library_id=library_id, work_id=work.id, content=None))
+    threads = [t for t in list_threads_for_account(session, account_id=ctx.account_id) if t.work_id == work.id]
+    if not threads:
+        return None
+
+    def drop_chats() -> None:
+        for thread in threads:
+            drop_room_for_thread(session, ctx.account_id, thread.id)
+            delete_thread(session, thread.id, account_id=ctx.account_id)
+
+    effect = f"删除这篇的 {len(threads)} 场聊天记录（连同 AI 控制里的会话和 Telegram 话题），不可恢复"
+    return _Doomed("chat", work.title or str(work.id), effect, drop_chats)
+
+
+def _resolve_doomed(ctx: Ctx, p: DeleteParams) -> _Doomed:
+    library_id = resolve_library(ctx.session, ctx.account_id, p.library).id
+    if p.kind is not None and p.kind not in DELETE_KINDS:
+        raise HTTPException(status_code=400, detail=f"kind 只能是 {' / '.join(DELETE_KINDS)}")
+    with as_http():
+        found = [d for k in ([p.kind] if p.kind else _AUTO_KINDS) if (d := _find_doomed(ctx, p, library_id, k))]
+    if not found:
+        suffix = f"（类别 {p.kind}）" if p.kind else ""
+        raise HTTPException(status_code=404, detail=f"没找到可删的 {p.target!r}{suffix}")
+    if len(found) > 1:
+        options = "；".join(f"kind={d.kind}：{d.label}" for d in found)
+        raise HTTPException(status_code=409, detail=f"{p.target!r} 同时匹配多类，请指定 kind。{options}")
+    return found[0]
+
+
+def _preview_delete(ctx: Ctx, p: DeleteParams) -> Any:
+    doomed = _resolve_doomed(ctx, p)
+    return {"dry_run": True, "kind": doomed.kind, "target": doomed.label, "effect": doomed.effect}
+
+
+def _run_delete(ctx: Ctx, p: DeleteParams) -> Any:
+    doomed = _resolve_doomed(ctx, p)
+    try:
+        with as_http():
+            doomed.run()
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001 — 比如 Telegram 话题删不掉：整个不删，原话给调用方
+        raise HTTPException(status_code=502, detail=f"没删成：{exc}") from exc
+    return {"deleted": True, "kind": doomed.kind, "target": doomed.label, "effect": doomed.effect}
+
+
+class SetintentParams(Params):
+    intent: str = Field(description="要改哪个研究意图（现在的名字）")
+    name: str | None = Field(None, description="改名")
+    question: str | None = Field(None, description="换一句研究问题（会重新编译检索式）")
+    candidate_limit: int | None = Field(None, ge=1, le=500, description="每轮最多留几条新候选")
+    lookback_days: int | None = Field(None, ge=1, le=3650, description="只看最近多少天发表的")
+    search_kinds: Repeatable | None = Field(None, description=f"搜索类型，可重复：{' / '.join(sorted(SEARCH_KINDS))}")
+    enabled: bool | None = Field(None, description="启用/停用定时发现")
+    cron: str | None = Field(None, description="定时表达式（5 段 cron，如 '0 8 * * 1' = 每周一 8 点）")
+    recompile: bool = Field(False, description="不改问题也重新生成一遍检索式")
+
+
+def _run_setintent(ctx: Ctx, p: SetintentParams) -> Any:
+    """修改一个研究意图；只改给了的那几项。问题/搜索类型变了（或 `recompile=true`）就重新编译检索式。"""
+    intent = _find_intent_by_name(ctx, p.intent)
+    changes = {key: value for key, value in (
+        ("name", p.name), ("question_text", p.question), ("candidate_limit", p.candidate_limit),
+        ("lookback_days", p.lookback_days), ("search_kinds", p.search_kinds or None), ("enabled", p.enabled),
+    ) if value is not None}
+    if not changes and p.cron is None and not p.recompile:
+        raise HTTPException(status_code=400, detail="没说要改什么")
+    try:
+        if changes:
+            intent = update_intent(ctx.session, intent.id, **changes)
+        if p.cron is not None:
+            upsert_schedule(ctx.session, account_id=ctx.account_id, target_kind=_INTENT_SCHEDULE_TARGET_KIND,
+                            target_id=intent.id, cron=p.cron, enabled=True)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    schedule = get_schedule(ctx.session, target_kind=_INTENT_SCHEDULE_TARGET_KIND, target_id=intent.id)
+    result: dict[str, Any] = {
+        "name": intent.name, "enabled": intent.enabled, "question": intent.question_text,
+        "candidate_limit": intent.candidate_limit, "lookback_days": intent.lookback_days,
+        "search_kinds": list(intent.search_kinds), "schedule_cron": schedule.cron if schedule else None,
+        "changed": sorted(changes) + (["cron"] if p.cron is not None else []),
+    }
+    if p.question is not None:
+        # 问题换了：之前判过「不相关」的要按新问题重新判（已入库的不重复）；文件夹、定时、话题、历史都保留
+        result["will_rejudge"] = forget_unimported_seen(ctx.session, intent.id)
+    if p.recompile or p.question is not None or p.search_kinds:
+        connection_id = default_ai_profile_id(ctx.session, account_id=ctx.account_id)
+        if connection_id is None:
+            result["compile_status"], result["compile_error"] = "skipped", NO_AI_PROFILE_ERROR
+        else:
+            provider, model, base_url, api_key = resolve_ai_profile(ctx.session, connection_id)
+            with as_http():
+                version = compile_intent_query(
+                    ctx.session, intent_id=intent.id, provider=provider, model=model, api_key=api_key,
+                    base_url=base_url, transport=ctx.ai_transport, resolve=ctx.ai_resolve)
+            result["compile_status"], result["compile_error"] = version.status, version.error
+            result["query"] = version.query_json.get("query")
+    return result
+
+
 _TABLE: dict[str, Cmd] = {
     cmd.name: cmd
     for cmd in (
@@ -2230,6 +2417,11 @@ _TABLE: dict[str, Cmd] = {
             help="测发信配置（连+登+校验发件人，**不发信**）"),
         Cmd("intents", NoParams, _run_intents, writes=False,
             help="列发现意图的名字，可原样填进 discover 的 intent"),
+        Cmd("setintent", SetintentParams, _run_setintent,
+            help="修改研究意图（改名/换问题/数量/天数/启停/定时）；换问题会重新编译检索式"),
+        Cmd("delete", DeleteParams, _run_delete, confirm=True, preview=_preview_delete,
+            help="删除：按用户的意思给 kind（work 文献→回收站 / folder / tag / intent / note 备注 / chat 论文聊天 / "
+                 "backup）和 target；要 confirm=true（会先让用户点确认），GET 是预演"),
         Cmd("mkintent", MkintentParams, _run_mkintent,
             help="建一个研究意图并顺手编译检索式"),
         Cmd("discover", DiscoverParams, _run_discover,

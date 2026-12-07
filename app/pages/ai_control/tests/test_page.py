@@ -2,7 +2,15 @@
 
 from app.shell.deps import db as db_dependency
 from domain.accounts import AccountNotFound, get_account
-from domain.ai_control import claim_pending, open_room, post_agent_message
+from domain.ai_control import (
+    claim_pending,
+    list_segments,
+    open_room,
+    post_agent_message,
+    post_topic_break,
+    post_user_text,
+    set_segment_card,
+)
 
 PASSWORD = "correct-horse-battery-staple"
 
@@ -38,6 +46,8 @@ def test_anonymous_is_sent_to_login_and_apis_say_401(client):
     assert client.post("/ai/button", data={"data": "ok:k", "message_id": 1}).status_code == 401
     assert client.post("/ai/rooms/1/delete").status_code == 401
     assert client.get("/ai/history?before=1").status_code == 401
+    assert client.get("/ai/segments").status_code == 401
+    assert client.get("/ai/segments/1").status_code == 401
 
 
 def test_page_renders_and_is_in_the_nav(client):
@@ -158,3 +168,63 @@ def test_page_script_never_hands_draw_straight_to_foreach(client):
     表现成命令栏空白/消息一条条蹦（beta5 的 bug）。脚本里必须包一层函数。"""
     _register(client, "foreach")
     assert "forEach(draw)" not in client.get("/ai").text
+
+
+def _two_segments(client, name):
+    """造两段已收口的命令对话（用「换个话题」切开，不用改消息时间）。"""
+    _register(client, name)
+    session, account = _db(client), _account_id(client, name)
+    for topic, reply in (("找认知韧性的文献", "APOE4 风险升高"), ("看看今天的任务", "<b>没有任务</b>")):
+        post_user_text(session, account_id=account, room_id=None, text=topic)
+        post_agent_message(session, account_id=account, room_id=None, text=reply)
+        post_topic_break(session, account_id=account)
+    session.commit()
+    return session, account
+
+
+def test_directory_syncs_lists_searches_and_opens_a_segment(client):
+    session, account = _two_segments(client, "alice")
+    listed = client.get("/ai/segments").json()
+    assert [s["title"] for s in listed["segments"]] == ["看看今天的任务", "找认知韧性的文献"]
+    assert not listed["has_more"] and listed["segments"][0]["date"]
+    # 接口里切的段已经提交：另开的 Session 能读到
+    assert list_segments(_db(client), account_id=account)[1] == 2
+    first = listed["segments"][1]
+    set_segment_card(session, account_id=account, segment_id=first["id"], title="认知韧性",
+                     summary="查了风险基因", tags=["基因"])
+    session.commit()
+    [found] = client.get("/ai/segments", params={"q": " APOE4 "}).json()["segments"]
+    assert (found["title"], found["summary"], found["tags"]) == ("认知韧性", "查了风险基因", ["基因"])
+    assert client.get("/ai/segments", params={"q": "查无此词"}).json() == {"segments": [], "has_more": False}
+    opened = client.get(f"/ai/segments/{first['id']}").json()
+    assert [(m["direction"], m["body"]) for m in opened["messages"]] == [
+        ("in", "找认知韧性的文献"), ("out", "APOE4 风险升高")]
+
+
+def test_directory_pages_with_offset(client, monkeypatch):
+    from app.pages.ai_control import page
+    monkeypatch.setattr(page, "SEGMENT_PAGE_SIZE", 1)
+    _two_segments(client, "alice")
+    first = client.get("/ai/segments").json()
+    assert [s["title"] for s in first["segments"]] == ["看看今天的任务"] and first["has_more"]
+    second = client.get("/ai/segments?offset=1").json()
+    assert [s["title"] for s in second["segments"]] == ["找认知韧性的文献"] and not second["has_more"]
+    assert client.get("/ai/segments?offset=-1").status_code == 422
+
+
+def test_directory_is_private_to_the_account(client):
+    _two_segments(client, "alice")
+    segment_id = client.get("/ai/segments").json()["segments"][0]["id"]
+    _register(client, "bob")
+    assert client.get("/ai/segments").json()["segments"] == []
+    assert client.get("/ai/segments", params={"q": "APOE4"}).json()["segments"] == []
+    assert client.get(f"/ai/segments/{segment_id}").status_code == 404
+
+
+def test_directory_button_is_only_on_the_command_tab(client):
+    _register(client, "alice")
+    session, account = _db(client), _account_id(client)
+    room = open_room(session, account_id=account, title="聊")
+    session.commit()
+    assert 'id="aic-dir-open"' in client.get("/ai").text
+    assert "aic-dir-open" not in client.get(f"/ai?room={room.id}").text

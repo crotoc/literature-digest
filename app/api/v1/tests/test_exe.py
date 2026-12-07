@@ -22,7 +22,7 @@ CMDS = {"import", "ls", "dirs", "libs", "tags", "job",
         "cite", "export", "note", "note-set", "rename-files",
         "proxy-test", "mail-test", "intents", "mkintent", "discover", "mktopic", "dests", "route", "dups", "dismiss",
         "chat", "chatend", "chatroom", "rooms", "rooms-rm", "chattag", "aitag",
-        "backup", "backups", "backup-file", "backup-import", "backup-rm", "history", "chats", "chat-log", "history-index", "history-read"}
+        "backup", "backups", "backup-file", "backup-import", "backup-rm", "history", "chats", "chat-log", "history-index", "history-read", "delete", "setintent"}
 
 
 def _post(client, token, params):
@@ -1885,7 +1885,7 @@ def test_help_gives_every_cmd_a_level_derived_from_writes_and_confirm(client, mo
     listed = {row["name"]: row for row in _get(client, token).json()["result"]["commands"]}
     assert all(row["level"] in ("read", "write", "irreversible") for row in listed.values())
     assert {n for n, r in listed.items() if r["level"] == "irreversible"} == {
-        "rmdir", "purge", "rename-files", "merge", "rooms-rm", "backup-import", "backup-rm"}
+        "rmdir", "purge", "rename-files", "merge", "rooms-rm", "backup-import", "backup-rm", "delete"}
     assert listed["ls"]["level"] == "read" and listed["import"]["level"] == "write"
     assert listed["chat"]["level"] == "write" and listed["chattag"]["level"] == "write"
     for row in listed.values():  # 不另存一份：level 和 writes/needs_confirm 永远对得上
@@ -2309,3 +2309,72 @@ def test_history_index_then_read_a_segment(client, monkeypatch):
     read = _get(client, token, {"cmd": "history-read", "id": found["items"][0]["id"]}).json()["result"]
     assert [m["who"] for m in read["items"]] == ["用户", "机器人"] and "1640" in read["items"][1]["text"]
     assert _get(client, token, {"cmd": "history-read", "id": 9999}).status_code == 404
+
+
+# ── cmd: delete / setintent ────────────────────────────────────────────────
+
+
+def _world(client, monkeypatch, username):
+    from domain.folders import ensure_folder_path
+    from domain.intents import create_intent
+    from domain.tags import create_tag
+    from domain.works import create_work
+    token, _url, library_id = setup(client, monkeypatch, username=username)
+    session = next(client.app.dependency_overrides[db_dependency_for_history]())
+    work = create_work(session, library_id=library_id, title="Deletable Paper")
+    create_tag(session, library_id=library_id, name="临时")
+    ensure_folder_path(session, library_id=library_id, path="项目/旧的")
+    create_intent(session, account_id=1, name="认知韧性", question_text="找认知韧性研究")
+    session.commit()
+    return token, library_id, session, work
+
+
+def test_delete_previews_first_and_needs_confirm(client, monkeypatch):
+    token, _lib, _session, _work = _world(client, monkeypatch, "del1")
+    preview = _get(client, token, {"cmd": "delete", "target": "认知韧性"}).json()["result"]
+    assert preview["dry_run"] and preview["kind"] == "intent" and "不可恢复" in preview["effect"]
+    assert _post(client, token, {"cmd": "delete", "target": "认知韧性"}).status_code in (400, 409, 422)
+    done = _post(client, token, {"cmd": "delete", "target": "认知韧性", "confirm": "true"})
+    assert done.status_code == 200 and done.json()["result"]["kind"] == "intent"
+    assert _get(client, token, {"cmd": "intents"}).json()["result"] == []
+
+
+def test_delete_each_kind_and_works_only_go_to_the_trash(client, monkeypatch):
+    token, library_id, _session, work = _world(client, monkeypatch, "del2")
+    for kind, target in (("tag", "临时"), ("folder", "项目/旧的"), ("work", work.title)):
+        response = _post(client, token, {"cmd": "delete", "kind": kind, "target": target, "confirm": "true"})
+        assert response.status_code == 200, (kind, response.text)
+    trash = _get(client, token, {"cmd": "ls", "view": "trash"}).json()["result"]
+    assert [i["title"] for i in trash["items"]] == [work.title]
+
+
+def test_delete_asks_for_kind_when_ambiguous_and_404_when_nothing(client, monkeypatch):
+    from domain.tags import create_tag
+    token, library_id, session, _work = _world(client, monkeypatch, "del3")
+    create_tag(session, library_id=library_id, name="认知韧性")
+    session.commit()
+    ambiguous = _get(client, token, {"cmd": "delete", "target": "认知韧性"})
+    assert ambiguous.status_code == 409 and "kind=tag" in ambiguous.json()["detail"] and "kind=intent" in ambiguous.json()["detail"]
+    assert _get(client, token, {"cmd": "delete", "target": "没有这个东西"}).status_code == 404
+    assert _get(client, token, {"cmd": "delete", "target": "x", "kind": "planet"}).status_code == 400
+
+
+def test_setintent_changes_in_place_and_rejudges_only_the_unimported(client, monkeypatch):
+    from domain.intents import is_seen, list_intents, mark_seen, set_seen_outcome
+    token, _lib, session, _work = _world(client, monkeypatch, "set1")
+    [intent] = list_intents(session, account_id=1)
+    for source_id in ("kept", "dropped"):
+        mark_seen(session, intent_id=intent.id, source="pubmed", source_id=source_id)
+    set_seen_outcome(session, intent_id=intent.id, source="pubmed", source_id="kept", outcome="imported")
+    set_seen_outcome(session, intent_id=intent.id, source="pubmed", source_id="dropped", outcome="dismissed")
+    session.commit()
+    result = _post(client, token, {"cmd": "setintent", "intent": "认知韧性", "question": "只要单细胞研究",
+                                   "lookback_days": 30, "cron": "0 8 * * 1"}).json()["result"]
+    assert result["question"] == "只要单细胞研究" and result["lookback_days"] == 30
+    assert result["schedule_cron"] == "0 8 * * 1" and result["will_rejudge"] == 1
+    [after] = list_intents(session, account_id=1)
+    assert after.id == intent.id                                    # 原地改，不是删了重建
+    assert is_seen(session, intent_id=intent.id, source="pubmed", source_id="kept")
+    assert not is_seen(session, intent_id=intent.id, source="pubmed", source_id="dropped")
+    assert _post(client, token, {"cmd": "setintent", "intent": "认知韧性"}).status_code == 400
+    assert _post(client, token, {"cmd": "setintent", "intent": "认知韧性", "cron": "bad"}).status_code == 400

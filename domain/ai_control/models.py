@@ -9,7 +9,7 @@
 
 from datetime import UTC, datetime
 
-from sqlalchemy import Boolean, ForeignKey, String, Text
+from sqlalchemy import Boolean, ForeignKey, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from infra.db import Base
@@ -69,6 +69,8 @@ class AiControlSegment(Base):
     """
 
     __tablename__ = "ai_control_segments"
+    #: 网页和机器人可能同时在切段：同一段只许落一次
+    __table_args__ = (UniqueConstraint("account_id", "first_message_id", name="uq_ai_control_segment_start"),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
     account_id: Mapped[int] = mapped_column(index=True)

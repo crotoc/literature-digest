@@ -25,12 +25,54 @@
   .aic-from { font-size: .72rem; opacity: .55; margin-bottom: .1rem; }
   .aic-hint { font-size: .85rem; opacity: .7; margin: .4rem 0 0; }
   .aic-typing { opacity: .6; font-style: italic; margin: .4rem .2rem; }
+  .aic-main { position: relative; }
+  .aic-bar { display: flex; justify-content: flex-end; margin-bottom: .4rem; }
+  .aic-panel { position: absolute; inset: 0; z-index: 5; display: flex; flex-direction: column; gap: .5rem;
+               padding: .6rem; background: var(--tblr-body-bg, #fff); border: 1px solid rgba(128,128,128,.3);
+               border-radius: .5rem; }
+  .aic-view { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: .5rem; }
+  .aic-panel[hidden], .aic-view[hidden] { display: none; }
+  .aic-row { display: flex; align-items: center; gap: .5rem; }
+  .aic-scroll { flex: 1; overflow-y: auto; }
+  .aic-seg { display: block; width: 100%; text-align: left; border: 0; border-bottom: 1px solid rgba(128,128,128,.2);
+             background: none; color: inherit; padding: .5rem .3rem; cursor: pointer; }
+  .aic-seg:hover { background: rgba(128,128,128,.1); }
+  .aic-seg div { word-break: break-word; }
 </style>
 {% endblock %}
 {% block content %}
 <div class="aic" id="aic" data-room="{{ room_id }}">
   <nav class="aic-tabs" id="aic-tabs"></nav>
   <section class="aic-main">
+    {% if not room_id %}
+    <div class="aic-bar">
+      <button class="btn btn-sm btn-outline-secondary" type="button" id="aic-dir-open">目录</button>
+    </div>
+    <div class="aic-panel" id="aic-dir" hidden>
+      <div class="aic-view" id="aic-dir-list-view">
+        <form class="aic-row" id="aic-dir-search">
+          <input class="form-control" type="search" id="aic-dir-q" maxlength="200" placeholder="搜标题、摘要、标签和原文">
+          <button class="btn btn-outline-primary text-nowrap" type="submit">搜索</button>
+          <button class="btn btn-outline-secondary text-nowrap" type="button" id="aic-dir-close">关闭</button>
+        </form>
+        <div class="aic-from">停顿超过 30 分钟（或换了话题）的对话才会进目录；正在聊的这段看下面的对话框。</div>
+        <div class="aic-scroll" id="aic-dir-scroll">
+          <div id="aic-dir-list"></div>
+          <div class="aic-hint" id="aic-dir-status"></div>
+          <div class="text-center my-2">
+            <button class="btn btn-sm btn-outline-secondary" type="button" id="aic-dir-more" hidden>加载更多</button>
+          </div>
+        </div>
+      </div>
+      <div class="aic-view" id="aic-dir-detail-view" hidden>
+        <div class="aic-row">
+          <button class="btn btn-sm btn-outline-secondary text-nowrap" type="button" id="aic-dir-back">← 返回目录</button>
+          <strong id="aic-dir-title"></strong>
+        </div>
+        <div class="aic-scroll" id="aic-dir-messages"></div>
+      </div>
+    </div>
+    {% endif %}
     <div class="aic-log" id="aic-log"></div>
     <div class="aic-typing" id="aic-typing" hidden>AI 正在处理…</div>
     <form class="aic-form" id="aic-form">
@@ -198,4 +240,92 @@
   poll().then(schedule);
 })();
 </script>
+{% if not room_id %}
+<script>
+/* 命令对话的目录面板：盖在对话框上面、只读，和上面收发消息的脚本互不相干。数据一律用 textContent。 */
+(function () {
+  function $(id) { return document.getElementById(id); }
+  var panel = $('aic-dir'), listView = $('aic-dir-list-view'), detailView = $('aic-dir-detail-view');
+  var list = $('aic-dir-list'), status = $('aic-dir-status'), more = $('aic-dir-more');
+  var input = $('aic-dir-q'), scroller = $('aic-dir-scroll'), title = $('aic-dir-title'), body = $('aic-dir-messages');
+  var query = '', offset = 0, shown = {}, listSeq = 0, detailSeq = 0, savedTop = 0;
+
+  function get(path) {
+    return fetch(path, { credentials: 'same-origin' }).then(function (r) {
+      if (r.status === 401) { location.href = '/login'; }
+      return r.json().then(function (j) { if (!r.ok) { throw new Error(j.detail || r.status); } return j; });
+    });
+  }
+  function el(tag, cls, content) {
+    var node = document.createElement(tag); node.className = cls; node.textContent = content; return node;
+  }
+
+  function addSegment(s) {
+    if (shown[s.id]) { return; }     // 翻页之间又切出了新段时，偏移会挪位，别重复列
+    shown[s.id] = true;
+    var item = el('button', 'aic-seg', ''); item.type = 'button';
+    item.appendChild(el('div', 'aic-from', s.date));
+    item.appendChild(el('div', 'fw-bold', s.title));
+    if (s.summary) { item.appendChild(el('div', '', s.summary)); }
+    if (s.tags.length) {
+      item.appendChild(el('div', 'aic-from', s.tags.map(function (t) { return '#' + t; }).join(' ')));
+    }
+    item.onclick = function () { openSegment(s); };
+    list.appendChild(item);
+  }
+
+  function loadPage() {
+    var seq = ++listSeq;     // 换了关键词后，晚到的旧结果丢掉
+    more.disabled = true; status.textContent = '读取中…';
+    get('/ai/segments?q=' + encodeURIComponent(query) + '&offset=' + offset).then(function (j) {
+      if (seq !== listSeq) { return; }
+      offset += j.segments.length;
+      j.segments.forEach(function (s) { addSegment(s); });
+      more.hidden = !j.has_more; more.disabled = false;
+      status.textContent = list.firstChild ? '' : (query ? '没有找到匹配的段落' : '目录里还没有内容');
+    }).catch(function (e) {
+      if (seq !== listSeq) { return; }
+      more.disabled = false; status.textContent = '读取失败：' + e.message;
+    });
+  }
+
+  function reload() {
+    query = input.value.trim(); offset = 0; shown = {};
+    list.textContent = ''; more.hidden = true;
+    loadPage();
+  }
+
+  function showList() {
+    detailSeq++;
+    detailView.hidden = true; listView.hidden = false; scroller.scrollTop = savedTop;
+  }
+
+  function openSegment(s) {
+    var seq = ++detailSeq;
+    savedTop = scroller.scrollTop;
+    listView.hidden = true; detailView.hidden = false;
+    title.textContent = s.date + ' · ' + s.title;
+    body.textContent = '读取中…';
+    get('/ai/segments/' + s.id).then(function (j) {
+      if (seq !== detailSeq) { return; }
+      body.textContent = '';
+      j.messages.forEach(function (m) {
+        var box = el('div', 'aic-msg ' + m.direction, '');
+        box.appendChild(el('div', 'aic-bubble', m.body));
+        body.appendChild(box);
+      });
+      body.scrollTop = 0;
+    }).catch(function (e) {
+      if (seq === detailSeq) { body.textContent = '读取失败：' + e.message; }
+    });
+  }
+
+  $('aic-dir-open').onclick = function () { panel.hidden = false; savedTop = 0; showList(); reload(); };
+  $('aic-dir-close').onclick = function () { panel.hidden = true; };
+  $('aic-dir-back').onclick = showList;
+  more.onclick = loadPage;
+  $('aic-dir-search').addEventListener('submit', function (ev) { ev.preventDefault(); reload(); });
+})();
+</script>
+{% endif %}
 {% endblock %}

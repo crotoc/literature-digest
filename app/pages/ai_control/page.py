@@ -1,4 +1,4 @@
-"""`/ai`：桌面 AI 控制页 + 它的四个小接口（轮询、发消息、点按钮、删会话）。"""
+"""`/ai`：桌面 AI 控制页 + 它的小接口（轮询、发消息、点按钮、删会话、命令对话目录）。"""
 
 from __future__ import annotations
 
@@ -9,17 +9,23 @@ from app.bot.config import mirror_target
 from app.shell.chat_rooms import drop_room_for_thread
 from app.shell.deps import current_account, db
 from app.shell.registry import NavItem
-from app.shell.templating import templates
+from app.shell.templating import local_time, templates
 from domain.accounts import AccountDTO
 from domain.ai_control import (
     RoomNotFound,
+    SegmentDTO,
+    SegmentNotFound,
     delete_room,
     get_room,
+    get_segment,
     list_messages,
     list_recent,
     list_rooms,
+    list_segments,
     post_user_button,
     post_user_text,
+    segment_messages,
+    sync_segments,
 )
 from domain.chat_threads import ChatThreadNotFound, delete_thread
 from features.chat_delivery import delete_topic_for_destination
@@ -31,6 +37,7 @@ _UNAUTHORIZED = JSONResponse({"detail": "请先登录"}, status_code=401)
 
 
 PAGE_SIZE = 50   # 一次给浏览器多少条；命令栏会一直变长，不能每次读全部
+SEGMENT_PAGE_SIZE = 30   # 目录一次给多少段
 
 
 def _message_json(m) -> dict:
@@ -108,6 +115,42 @@ def ai_control_history(
     except RoomNotFound:
         return JSONResponse({"detail": "会话不存在"}, status_code=404)
     return {"messages": [_message_json(m) for m in messages], "has_more": has_more}
+
+
+def _segment_json(s: SegmentDTO) -> dict:
+    return {"id": s.id, "date": local_time(s.started_at), "title": s.title, "summary": s.summary,
+            "tags": s.tags}
+
+
+@router.get("/ai/segments")
+def ai_control_segments(
+    q: str = Query("", max_length=200), offset: int = Query(0, ge=0),
+    account: AccountDTO | None = Depends(current_account), session=Depends(db),
+):
+    """命令对话的目录，最新的在前；`q` 同时搜卡片和段内原文。"""
+    if account is None:
+        return _UNAUTHORIZED
+    sync_segments(session, account_id=account.id)     # 切段是惰性的：读目录前补齐
+    session.commit()
+    segments, total = list_segments(session, account_id=account.id, query=q.strip() or None,
+                                    limit=SEGMENT_PAGE_SIZE, offset=offset)
+    return {"segments": [_segment_json(s) for s in segments],
+            "has_more": offset + len(segments) < total}
+
+
+@router.get("/ai/segments/{segment_id}")
+def ai_control_segment(
+    segment_id: int, account: AccountDTO | None = Depends(current_account), session=Depends(db),
+):
+    """目录里某一段的原文（只读）。"""
+    if account is None:
+        return _UNAUTHORIZED
+    try:
+        segment = get_segment(session, account_id=account.id, segment_id=segment_id)
+        messages = segment_messages(session, account_id=account.id, segment_id=segment_id)
+    except SegmentNotFound:
+        return JSONResponse({"detail": "这一段不存在"}, status_code=404)
+    return {"segment": _segment_json(segment), "messages": [_message_json(m) for m in messages]}
 
 
 @router.post("/ai/send")

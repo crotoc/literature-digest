@@ -17,7 +17,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from domain.intents.models import (
@@ -471,6 +471,18 @@ def mark_seen(db: Session, *, intent_id: int, source: str, source_id: str) -> No
     row = IntentSeen(intent_id=intent_id, source=source, source_id=source_id)
     db.add(row)
     db.flush()
+
+
+def forget_unimported_seen(db: Session, intent_id: int) -> int:
+    """忘掉「见过但没入库」的记录（判过不相关的、还没判完的），让下一轮按**新的**问题重新判一遍。
+    已入库的保留（不重复推送）。研究问题改了才需要——用户的原话是「一次可能说不准，边做边改」。返回忘了几条。"""
+    rows = list(db.scalars(select(IntentSeen).where(
+        IntentSeen.intent_id == intent_id,
+        or_(IntentSeen.outcome.is_(None), IntentSeen.outcome != "imported"))))
+    for row in rows:
+        db.delete(row)
+    db.flush()
+    return len(rows)
 
 
 def set_seen_outcome(
