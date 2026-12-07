@@ -23,7 +23,7 @@ from domain.ai_control import (
     post_user_text,
 )
 from domain.rooms import KIND_CHAT, list_rooms
-from infra.db import new_memory_session_factory
+from infra.db import bind_test_tenant, new_memory_session_factory
 
 ACCOUNT = 7
 CHAT = "-1001234567890"
@@ -86,7 +86,7 @@ def surface(factory, tg, tmp_path, monkeypatch):
 
 
 def _db(factory):
-    return factory()
+    return bind_test_tenant(factory(), ACCOUNT)
 
 
 def test_what_you_say_in_the_command_topic_lands_in_the_shared_log(surface, factory):
