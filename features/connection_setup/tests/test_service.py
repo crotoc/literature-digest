@@ -1,6 +1,7 @@
 import httpx
 import pytest
 
+from adapters.sources.pubmed_testing import efetch_xml
 from domain.connections import ConnectionNotFound, create_connection, get_connection
 from features.connection_setup import (
     UnknownSource,
@@ -47,8 +48,8 @@ def _pubmed_transport(status_code: int = 200, seen: dict | None = None):
         if status_code != 200:
             return httpx.Response(status_code, json={})
         summary = {"uid": _PUBMED_PROBE_PMID, "title": "probe"}
-        payload = {"result": {"uids": [_PUBMED_PROBE_PMID], _PUBMED_PROBE_PMID: summary}}
-        return httpx.Response(200, json=payload)
+        payload = efetch_xml({_PUBMED_PROBE_PMID: summary})
+        return httpx.Response(200, text=payload)
 
     return httpx.MockTransport(handler)
 

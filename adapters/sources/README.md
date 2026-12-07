@@ -2,7 +2,7 @@
 
 按标识符（DOI / PMID）查文献元数据、或按关键词搜索候选的可插拔适配器：
 `crossref.py`（Crossref REST API）、`pubmed.py`（NCBI E-utilities
-`esummary`）、`nih_reporter.py`（NIH RePORTER，查的不是文献，是 NIH 资助
+`esearch` + `efetch`）、`nih_reporter.py`（NIH RePORTER，查的不是文献，是 NIH 资助
 项目——2026-11-29 补的，见下面单独一节）。
 
 ## 为什么返回 `caps.bibformats.Record`，不是自己发明的 DTO
@@ -81,16 +81,9 @@ DOI/PMID，`Record.item_type` 固定是 `"grant"`（`ITEM_TYPES` 2026-11-29
 
 ### pubmed.py
 
-- 用 `esummary.fcgi?retmode=json` 而不是 `efetch.fcgi` 的完整 XML 记录，
-  代价是作者名只有 `"Smith JA"` 这种"姓 + 名字缩写"格式，没有逗号分隔、
-  没法像 `caps.bibformats.parse_person`（假设"最后一个词是姓"）那样可靠
-  拆成 family/given——拆了反而会把姓和缩写拆反。诚实地整段存进
-  `Person.literal`，不猜。
-- `esummary` 对"查不到"不用 HTTP 404 表示，而是在响应体里把该 uid 排除在
-  `result.uids` 之外，或者给它一个带 `error` 字段的条目——两种情况本模块
-  都当作"查不到"返回 `None`，判断逻辑必须解析响应体，不能只看状态码。
-- `elocationid` 字段可能是 DOI（`"doi: 10.xxx"`）也可能是别的标识符类型
-  （比如 `"pii: S0140..."`），只在它以 `"doi"` 开头时才提取。
+- 取记录只走 `efetch.fcgi`（XML）。**不要换回 `esummary`**：它没有摘要，曾经让研究意图
+  只凭标题判相关性、「刷新元数据」永远补不到摘要。
+- 查不到的 PMID 不出现在返回的字典里；请求失败或 XML 解析不了才抛 `PubMedError`。
 - `item_type` 固定为 `"journal_article"`——PubMed 索引几乎全是期刊文献，
   v1 不解析 `pubtype` 列表来区分 Review/Case Report 等子类型。
 
@@ -104,7 +97,6 @@ DOI/PMID，`Record.item_type` 固定是 `"grant"`（`ITEM_TYPES` 2026-11-29
 
 | 没做的事 | 原因 |
 |---|---|
-| PubMed 用 `efetch` 拿完整 XML（含拆分好的作者 given/family、完整摘要） | v1 用 `esummary` 够用；真要换成 `efetch`，这是整个 `pubmed.py` 内部实现的事，不影响 `Record` 这个对外契约 |
 | Crossref 完整 JATS abstract 解析（保留格式、处理嵌套标签） | 简单正则剥离够用；真要做，属于可以后续加强的内部实现细节，不影响对外签名 |
 | 批量查询（一次查多个 DOI/PMID） | 两边 API 都支持批量接口，但 v1 的 `features/metadata_lookup` 调用量级不需要；要加是新增一个函数，不改现有签名 |
 | 对结果做缓存 | 缓存策略属于 `features/metadata_lookup` 的职责，不下沉到这层 |

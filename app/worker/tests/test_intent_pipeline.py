@@ -128,8 +128,8 @@ def _combined_transport(
             return httpx.Response(200, json={"status": "ok", "message": message})
         if "esearch.fcgi" in url:
             return httpx.Response(200, json={"esearchresult": {"idlist": []}})
-        if "esummary.fcgi" in url:
-            return httpx.Response(200, json={"result": {"uids": []}})
+        if "efetch.fcgi" in url:
+            return httpx.Response(200, text="<PubmedArticleSet/>")
         if "api.reporter.nih.gov" in url:
             return httpx.Response(200, json={"results": reporter_projects})
         if "chat/completions" in url:

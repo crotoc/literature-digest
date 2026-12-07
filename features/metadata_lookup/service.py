@@ -357,6 +357,9 @@ def refresh_work_metadata(
         scheme = _SOURCE_IDENTIFIER_SCHEME[source]
         known = {row.scheme: row.value for row in list_identifiers(db, work_id)}
         identifier = known.get(scheme)
+        if identifier is None and source == "pubmed" and known.get("doi"):
+            identifier = find_pmid_by_doi(
+                db, account_id=account_id, doi=known["doi"], transport=transport, resolve=resolve)
         if identifier is None:
             raise ValueError(f"work #{work_id} 没有 {scheme} 标识符，且未显式提供 identifier")
 
@@ -376,6 +379,24 @@ def refresh_work_metadata(
         db, work_id=work_id, source=source, source_id=identifier, payload=_record_to_payload(record)
     )
     return updated
+
+
+def find_pmid_by_doi(db, *, account_id: int, doi: str, transport=None, resolve=default_resolve) -> str | None:
+    """DOI → PMID。PubMed 里恰好一条才算数；0 条或多条都返回 `None`（宁可没有，不要认错）。"""
+    connection = _find_source_connection(db, account_id=account_id, source="pubmed")
+    api_key = (
+        get_decrypted_secret(db, connection.id, secret_key=_connections_secret_key())
+        if connection is not None
+        else None
+    )
+    cleaned = "".join(ch for ch in doi if ch not in '[]"()')
+    try:
+        count, pmids = _pubmed_search_ids(
+            f"{cleaned}[AID]", api_key=api_key, retmax=2, rate_limiter=_PUBMED_RATE_LIMITER,
+            transport=transport, resolve=resolve)
+    except PubMedError as exc:
+        raise MetadataLookupFailed(f"按 DOI 查 PMID 失败：{doi}") from exc
+    return pmids[0] if count == 1 and len(pmids) == 1 else None
 
 
 JOB_KIND_BULK_REFRESH_METADATA = "metadata_lookup_batch"
