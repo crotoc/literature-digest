@@ -541,7 +541,7 @@ def test_handoff_to_ai_control_works_without_telegram_and_checks_ownership(clien
     opened = client.post(f"{library_url}works/{work_id}/chat/threads/{thread_id}/to-ai-control",
                          follow_redirects=False)
     assert opened.status_code == 303 and opened.headers["location"].startswith("/ai?room=")
-    session = next(client.app.dependency_overrides[db_dependency]())
+    session = _session(client)
     [room] = list_rooms(session, account_id=1)
     assert room.chat_thread_id == thread_id and room.telegram_state == "off"   # 没配 Telegram：本地会话照样开
 
