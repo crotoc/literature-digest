@@ -1,4 +1,4 @@
-# literature-digest-v2 生产版（Docker + Traefik）。写法沿用已有的 compose（见 ../literature-digest/docker-compose.server.yaml）：
+# ScholarMind 生产版（Docker + Traefik）。写法沿用已有的 compose（见 ../literature-digest/docker-compose.server.yaml）：
 #   - 接外部网络 my-shared-network，由 Traefik 按 labels 路由，不往宿主机映射端口
 #   - 域名走 *.crazystreaming.net（Traefik 已配好通配证书），入口 websecure
 # 和开发环境完全隔离：独立项目名/容器名、独立数据目录 ./prod-data、独立密钥 .env.prod。
@@ -6,17 +6,17 @@
 # 用法（都在本目录下）：
 #   docker compose -f docker-compose.prod.yml up -d --build      # 构建并启动
 #   docker compose -f docker-compose.prod.yml ps
-#   docker compose -f docker-compose.prod.yml logs -f ld2-bot    # ld2-web | ld2-worker | ld2-bot
+#   docker compose -f docker-compose.prod.yml logs -f scholarmind-bot    # scholarmind-web | scholarmind-worker | scholarmind-bot
 #   docker compose -f docker-compose.prod.yml down               # 停（数据留在 ./prod-data）
 # 备份：先 down，再拷贝 ./prod-data（库、文件、bot 令牌都在里面）。
 #
 # Telegram：一个机器人令牌只能有一个进程收消息。生产版的账号请用另一个机器人和另一个群，
 # 否则和开发环境的机器人抢消息。
-name: ld2-prod
+name: scholarmind-prod
 
 x-app: &app
   build: .
-  image: literature-digest-v2:prod
+  image: scholarmind:prod
   restart: unless-stopped
   env_file: .env.prod
   environment: &env
@@ -31,10 +31,10 @@ x-app: &app
     options: {max-size: "10m", max-file: "5"}
 
 services:
-  # 服务名带 ld2- 前缀：它会作为 DNS 别名出现在共享网络里，不能和别的栈的 web/bot 重名
-  ld2-web:
+  # 服务名带 scholarmind- 前缀：它会作为 DNS 别名出现在共享网络里，不能和别的栈的 web/bot 重名
+  scholarmind-web:
     <<: *app
-    container_name: ld2-prod-web
+    container_name: scholarmind-prod-web
     # 先升级数据库结构（幂等），只有它做迁移；worker/bot 等它健康后才起
     command: sh -c "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 18002"
     healthcheck:
@@ -47,29 +47,29 @@ services:
     labels:
       - traefik.enable=true
       - traefik.docker.network=my-shared-network
-      - traefik.http.routers.ld2-prod.rule=Host(`literature-digest-v2.crazystreaming.net`)
-      - traefik.http.routers.ld2-prod.entryPoints=websecure
-      - traefik.http.routers.ld2-prod.tls=true
-      - traefik.http.routers.ld2-prod.tls.certresolver=myresolver
-      - traefik.http.services.ld2-prod.loadbalancer.server.port=18002
+      - traefik.http.routers.scholarmind-prod.rule=Host(`scholarmind.crazystreaming.net`)
+      - traefik.http.routers.scholarmind-prod.entryPoints=websecure
+      - traefik.http.routers.scholarmind-prod.tls=true
+      - traefik.http.routers.scholarmind-prod.tls.certresolver=myresolver
+      - traefik.http.services.scholarmind-prod.loadbalancer.server.port=18002
 
-  ld2-worker:
+  scholarmind-worker:
     <<: *app
-    container_name: ld2-prod-worker
+    container_name: scholarmind-prod-worker
     command: ["python", "-m", "app.worker"]
     depends_on:
-      ld2-web: {condition: service_healthy}
+      scholarmind-web: {condition: service_healthy}
     stop_grace_period: 30s
 
-  ld2-bot:
+  scholarmind-bot:
     <<: *app
-    container_name: ld2-prod-bot
+    container_name: scholarmind-prod-bot
     command: ["python", "-m", "app.bot"]
     environment:
       <<: *env
-      BOT_API_BASE: http://ld2-web:18002   # bot 只经 REST 操作文献库；走本项目内部网络，令牌不出机器
+      BOT_API_BASE: http://scholarmind-web:18002   # bot 只经 REST 操作文献库；走本项目内部网络，令牌不出机器
     depends_on:
-      ld2-web: {condition: service_healthy}
+      scholarmind-web: {condition: service_healthy}
     stop_grace_period: 15s
 
 networks:

@@ -7,7 +7,7 @@
     去复用 library/index.html（那份模板里每一块都挂着批量表单和登录态）。 -#}
 {% extends "base.html" %}
 
-{% block title %}{{ view.owner_name }} 分享的文献 · literature-digest{% endblock %}
+{% block title %}{{ view.owner_name }} 分享的文献 · ScholarMind{% endblock %}
 
 {% block head_extra %}
   {#- 这是一条"知道地址就能看"的链接，不是希望被搜到的页面。
@@ -18,7 +18,7 @@
 {% block nav %}
   <header class="shared-header">
     <div class="container shared-header-inner">
-      <span class="shared-brand">literature-digest</span>
+      <span class="shared-brand">ScholarMind</span>
       <span class="muted shared-header-note">
         {% if view.owner_name %}{{ view.owner_name }}{% else %}有人{% endif %}
         分享了 {{ view.works | length }} 篇文献

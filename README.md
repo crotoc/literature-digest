@@ -1,4 +1,4 @@
-# literature-digest-v2
+# ScholarMind · AI 文献助手（原 literature-digest-v2）
 
 Paperpile 式文献管理工具（服务端 + 浏览器扩展）。第三轮重构，代码零复用。
 

@@ -1,4 +1,4 @@
-# literature-digest-v2：一个镜像，三个进程（web / worker / bot），由 docker-compose.yml 分别起。
+# ScholarMind（原 literature-digest-v2）：一个镜像，三个进程（web / worker / bot），由 docker-compose.prod.yml 分别起。
 FROM python:3.12-slim
 
 ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PROJECT_ROOT=/app TZ=UTC

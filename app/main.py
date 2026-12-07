@@ -19,7 +19,7 @@ def create_app(*, create_tables: bool | None = None) -> FastAPI:
     config = settings()
     app_logging.configure(config.log_level, config.log_file)
 
-    application = FastAPI(title="literature-digest", docs_url=None, redoc_url=None)
+    application = FastAPI(title="ScholarMind", docs_url=None, redoc_url=None)
     application.add_middleware(RequestContextMiddleware)
 
     pages = registry.discover()  # ← 这一步把所有 models import 进来
