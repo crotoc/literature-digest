@@ -11,6 +11,7 @@ from app.shell.deps import current_account, db
 from app.shell.liburl import library_path
 from app.shell.registry import NavItem
 from app.shell.templating import local_time, templates
+from app.shell.tenant import bind_library_of_thread
 from domain.accounts import AccountDTO
 from domain.ai_control import (
     RoomNotFound,
@@ -131,6 +132,7 @@ def ai_control_history(
 
 def _embed_url(session, account_id: int, chat_thread_id: int) -> str | None:
     """文献库里这场聊天的嵌入版地址。聊天会话/论文已删、或账号已经不在那个库里 → `None`。"""
+    bind_library_of_thread(session, account_id, chat_thread_id)
     try:
         thread = get_thread(session, chat_thread_id, account_id=account_id)
         work = get_work(session, thread.work_id)

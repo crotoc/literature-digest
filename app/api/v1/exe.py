@@ -67,6 +67,7 @@ from app.shell.deps import (
     telegram_transport,
 )
 from app.shell.push_routing import resolve_destinations
+from app.shell.tenant import bind_library_of_thread
 from app.shell.work_chat import chat_turn
 from app.worker.intent_pipeline import enqueue_run_intent
 from caps.bibformats import SUPPORTED_FORMATS
@@ -1366,6 +1367,7 @@ class ChatParams(Params):
 def _thread_in_library(ctx: Ctx, *, library_id: int, thread_id: int):
     """会话 + 它的那篇文献。会话按账号私有；文献必须在这个库里。不存在/不是我的/
     不在这个库回同一个 404（不泄露存在性）。"""
+    bind_library_of_thread(ctx.session, ctx.account_id, thread_id)
     try:
         thread = get_thread(ctx.session, thread_id, account_id=ctx.account_id)
     except ChatThreadNotFound:
@@ -1420,6 +1422,7 @@ class ChatRoomParams(Params):
 def _run_chatroom(ctx: Ctx, p: ChatRoomParams) -> Any:
     """命令机器人给一场聊天开了话题之后，把「哪个目的地的哪个话题」记下来，
     以后才能用 `rooms` 删掉。平时是机器人自己调，不用手动跑。"""
+    bind_library_of_thread(ctx.session, ctx.account_id, p.thread_id)
     try:
         get_thread(ctx.session, p.thread_id, account_id=ctx.account_id)
     except ChatThreadNotFound:
@@ -1442,6 +1445,7 @@ def _room_rows(ctx: Ctx, kind: str | None) -> list[dict]:
         if r.owner_kind == KIND_INTENT:
             title = intents.get(r.owner_id)
         else:
+            bind_library_of_thread(ctx.session, ctx.account_id, r.owner_id)
             try:
                 thread = get_thread(ctx.session, r.owner_id, account_id=ctx.account_id)
                 title = thread.title or f"会话 #{r.owner_id}"

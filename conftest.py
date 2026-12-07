@@ -10,6 +10,7 @@ import tempfile
 _TMP = tempfile.mkdtemp(prefix="ld-test-")
 os.environ.setdefault("APP_SECRET_KEY", "test-secret-key-at-least-32-chars-long")
 os.environ.setdefault("APP_ENV", "test")
+os.environ.setdefault("APP_SECRET_SALT", "test-salt-123456")
 os.environ.setdefault("DATABASE_URL", f"sqlite:///{_TMP}/test.sqlite3")
 os.environ.setdefault("BLOB_ROOT", f"{_TMP}/blobs")
 os.environ.setdefault("LOG_FILE", f"{_TMP}/app.log")

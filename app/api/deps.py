@@ -23,6 +23,7 @@ from domain.accounts import (
     get_account,
     verify_api_token,
 )
+from infra.db import bind_account
 
 
 async def get_api_account(request: Request, session: Session = Depends(db)) -> dict:
@@ -61,4 +62,5 @@ async def get_api_account(request: Request, session: Session = Depends(db)) -> d
     # middleware.py` 的 `except Exception` 记日志、回 500），好让调用方知道
     # "不是你的问题，重试大概率会好"。
 
+    bind_account(session, account.id)
     return {"account_id": account.id, "account": account}

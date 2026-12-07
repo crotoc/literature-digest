@@ -19,6 +19,7 @@ from domain.jobs import claim_next_job
 from features.ai_enrichment import resolve_ai_profile
 from features.mail_delivery import SECURITY_MODES
 from features.tag_grouping import JOB_KIND_PROPOSE, run_propose_job
+from infra.db import bind_test_tenant
 
 PASSWORD = "correct-horse-battery-staple"
 
@@ -3270,6 +3271,7 @@ def _tag_session(client):
 def _tag_account_id(client, username: str) -> int:
     gen = _tag_session(client)
     session = next(gen)
+    bind_test_tenant(session)
     try:
         account = verify_password(session, username_or_email=username, password=PASSWORD)
         return account.id
@@ -3295,6 +3297,7 @@ def _run_queued_propose_job(client, response_text, *, transport):
 
     gen = _tag_session(client)
     session = next(gen)
+    bind_test_tenant(session)
     try:
         job = claim_next_job(session, kinds=[JOB_KIND_PROPOSE], worker_id="test", lease_seconds=3600)
         assert job is not None and job.id == job_id, f"没抢到预期的 job（抢到的是 {job!r}）"
@@ -3312,6 +3315,7 @@ def _run_queued_propose_job(client, response_text, *, transport):
 def _tag_template_ids(client, username: str) -> list[int]:
     gen = _tag_session(client)
     session = next(gen)
+    bind_test_tenant(session)
     try:
         account_id = verify_password(
             session, username_or_email=username, password=PASSWORD
@@ -3346,6 +3350,7 @@ def test_a_tag_template_can_be_created_with_only_a_description(client):
 
     gen = _tag_session(client)
     session = next(gen)
+    bind_test_tenant(session)
     try:
         account_id = verify_password(session, username_or_email="ttpl2", password=PASSWORD).id
         template = list_tag_templates(session, account_id=account_id)[0]
@@ -3400,6 +3405,7 @@ def test_compiling_a_tag_template_description_fills_the_box_without_saving_it(cl
     # 编译结果是提案，不落库。
     gen = _tag_session(client)
     session = next(gen)
+    bind_test_tenant(session)
     try:
         account_id = verify_password(session, username_or_email="ttpl5", password=PASSWORD).id
         template = list_tag_templates(session, account_id=account_id)[0]
@@ -3441,6 +3447,7 @@ def test_toggling_a_tag_template_flips_enabled_in_the_database(client):
     client.post(f"/settings/ai-tag-templates/{template_id}/toggle", data={"enabled": "0"})
     gen = _tag_session(client)
     session = next(gen)
+    bind_test_tenant(session)
     try:
         account_id = verify_password(session, username_or_email="ttpl8", password=PASSWORD).id
         assert list_tag_templates(session, account_id=account_id)[0].enabled is False
@@ -3450,6 +3457,7 @@ def test_toggling_a_tag_template_flips_enabled_in_the_database(client):
     client.post(f"/settings/ai-tag-templates/{template_id}/toggle", data={"enabled": "1"})
     gen = _tag_session(client)
     session = next(gen)
+    bind_test_tenant(session)
     try:
         account_id = verify_password(session, username_or_email="ttpl8", password=PASSWORD).id
         assert list_tag_templates(session, account_id=account_id)[0].enabled is True
@@ -3471,6 +3479,7 @@ def test_saving_a_tag_template_edit_does_not_silently_disable_or_reorder(client)
 
     gen = _tag_session(client)
     session = next(gen)
+    bind_test_tenant(session)
     try:
         account_id = verify_password(session, username_or_email="ttpl9", password=PASSWORD).id
         templates_now = list_tag_templates(session, account_id=account_id)

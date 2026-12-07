@@ -16,7 +16,7 @@ from caps.httpfetch import default_resolve
 from domain.accounts import AccountDTO, AccountNotFound, SessionNotFound, SessionRevoked
 from features.accounts_auth import resume_session
 from infra.config import settings
-from infra.db import SessionFactory
+from infra.db import SessionFactory, bind_account
 
 SESSION_COOKIE_NAME = "ld2_session"
 # 30 天——登录 cookie 的 Max-Age 和 resume_session() 校验签名时的
@@ -141,12 +141,14 @@ def current_account(request: Request, session: Session = Depends(db)) -> Account
     if not token:
         return None
     try:
-        return resume_session(
+        account = resume_session(
             session,
             cookie_token=token,
             session_secret=settings().app_secret_key,
             max_age_seconds=SESSION_MAX_AGE_SECONDS,
         )
+        bind_account(session, account.id)          # 之后账号库的表都指到他自己的库
+        return account
     except (TokenExpired, TokenInvalid, SessionNotFound, SessionRevoked, AccountNotFound):
         return None
 

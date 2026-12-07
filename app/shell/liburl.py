@@ -22,6 +22,7 @@ from fastapi import HTTPException
 
 from caps.slug import slugify
 from domain.libraries import LibraryDTO, LibraryNotFound, resolve_scope
+from infra.db import bind_library
 
 
 def library_path(library: LibraryDTO) -> str:
@@ -54,4 +55,5 @@ def require_library(session, account_id: int, slug_and_id: str) -> int:
         resolve_scope(session, account_id=account_id, library_id=library_id)
     except LibraryNotFound:
         raise HTTPException(status_code=404, detail="文库不存在或你不是它的成员") from None
+    bind_library(session, library_id)          # 确认是他的库之后，文库表才指到这个库上
     return library_id

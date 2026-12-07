@@ -26,6 +26,10 @@ class Settings(BaseSettings):
     # 的口令，不保证是合法的 44 字符 base64 Fernet 密钥。
     app_secret_salt: str
     database_url: str = "sqlite:///./data/dev.sqlite3"
+    #: 存储布局：`single` = 一个数据库（`database_url`）；`split` = 控制库 + 每账号一个账号库 +
+    #: 每文库一个文库库（都在 `data_root` 下）。见 `infra/tenancy.py`。
+    tenancy: str = "single"
+    data_root: Path = REPO_ROOT / "data"
     blob_root: Path = REPO_ROOT / "data" / "blobs"
     log_level: str = "INFO"
     # JSON Lines，和 blob_root 一样常驻磁盘而非可选——features/logs_viewer

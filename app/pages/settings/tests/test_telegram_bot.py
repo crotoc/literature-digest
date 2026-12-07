@@ -6,6 +6,8 @@ import re
 import httpx
 import pytest
 
+from infra.db import bind_test_tenant
+
 #: 要借 REST 的测试辅助；规则 7 挪走 app/api/v1 时跳过，不当成收集错误
 _helpers = pytest.importorskip("app.api.v1.tests.helpers")
 api_token, register = _helpers.api_token, _helpers.register
@@ -21,7 +23,7 @@ def _login(client, username):
 
 def _session(client):
     gen = client.app.dependency_overrides[db_dependency]()
-    return next(gen)
+    return bind_test_tenant(next(gen))
 
 
 def _add_destination(client, token, *, chat_id="-100111", bot_token="111:AAA", name="推送"):

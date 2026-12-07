@@ -352,12 +352,16 @@ def delete_template(db: Session, template_id: int) -> None:
     小节靠 `heading` 快照继续显示，可以逐条删（`delete_section`）。
     """
     row = _get_template_row(db, template_id)
+    db.delete(row)
+    db.flush()
+
+
+def detach_template_sections(db: Session, template_id: int) -> None:
+    """删模板前对**每个文库**调一次：小节在文库库里，模板在账号库里，一条语句跨不过去。"""
     for section in db.scalars(
         select(AiReviewSection).where(AiReviewSection.template_id == template_id)
     ).all():
         section.template_id = None
-    db.flush()
-    db.delete(row)
     db.flush()
 
 

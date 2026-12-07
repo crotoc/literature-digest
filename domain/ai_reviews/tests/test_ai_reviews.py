@@ -8,6 +8,7 @@ from domain.ai_reviews import (
     create_template,
     delete_section,
     delete_template,
+    detach_template_sections,
     effective_instruction,
     instruction_is_ai_written,
     instruction_is_stale,
@@ -208,6 +209,7 @@ def test_deleting_a_template_keeps_the_sections_it_produced(db):
     section = _section(db, template)
     save_section_body(db, section.id, body="我花时间改过的")
 
+    detach_template_sections(db, template.id)
     delete_template(db, template.id)
 
     sections = list_sections(db, work_id=11)
@@ -225,7 +227,9 @@ def test_two_orphan_sections_can_coexist_on_one_work(db):
     _section(db, a)
     _section(db, b)
 
+    detach_template_sections(db, a.id)
     delete_template(db, a.id)
+    detach_template_sections(db, b.id)
     delete_template(db, b.id)
 
     assert len(list_sections(db, work_id=11)) == 2

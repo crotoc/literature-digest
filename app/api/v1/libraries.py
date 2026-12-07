@@ -17,9 +17,17 @@ from domain.libraries import (
     default_library_for_account,
     list_libraries_for_account,
 )
+from infra.db import bind_library
 
 
 def resolve_library(session: Session, account_id: int, library: str | None) -> LibraryDTO:
+    """解析出文库并把这个请求的文库表指到它上面（见 `_find_library` 的解析顺序）。"""
+    found = _find_library(session, account_id, library)
+    bind_library(session, found.id)
+    return found
+
+
+def _find_library(session: Session, account_id: int, library: str | None) -> LibraryDTO:
     """把 URL 里那一段解析成一个确定的文库。顺序是定死的，不是试探：
 
     0. **没给**（`POST /api/v1/works` 这种不带库段的写法）→ 账号的**默认库**，

@@ -44,3 +44,64 @@ def test_a_partitioned_session_routes_by_table_and_cross_partition_sql_fails_lou
     assert session.execute(select(accounts)).all() == [] and session.execute(select(works)).all() == []
     with pytest.raises(OperationalError):                 # 一条语句跨了两类库
         session.execute(select(accounts).join(works, accounts.c.id == works.c.library_id))
+
+
+# ── 真路由：每个账号、每个文库各自一个库 ───────────────────────────────────────
+
+
+def _routed():
+    return infra_db.new_routed_memory_factory()
+
+
+def test_each_account_and_library_gets_its_own_database():
+    from domain.libraries import create_library
+    from domain.settings import get_account_setting, set_account_setting
+    from domain.works import create_work, list_works
+    factory = _routed()
+    with factory() as db:
+        first, second = create_library(db, owner_account_id=1, name="甲"), create_library(db, owner_account_id=2, name="乙")
+        db.commit()
+    for account, library, title in ((1, first, "A 的文献"), (2, second, "B 的文献")):
+        with factory() as db:
+            infra_db.bind_account(db, account)
+            infra_db.bind_library(db, library.id)
+            create_work(db, library_id=library.id, title=title)
+            set_account_setting(db, account_id=account, module="m", key="k", value=title)
+            db.commit()
+    with factory() as db:
+        infra_db.bind_account(db, 2)
+        infra_db.bind_library(db, first.id)
+        assert [w.title for w in list_works(db, library_id=first.id)] == ["A 的文献"]
+        assert list_works(db, library_id=second.id) == []                      # B 的数据根本不在这个库里
+        assert get_account_setting(db, account_id=1, module="m", key="k") is None
+        assert get_account_setting(db, account_id=2, module="m", key="k") == "B 的文献"
+
+
+def test_touching_tenant_tables_without_saying_whose_is_an_error():
+    from domain.libraries import create_library, list_libraries_for_account
+    from domain.works import list_works
+    with _routed()() as db:
+        library = create_library(db, owner_account_id=1, name="x")
+        assert [x.id for x in list_libraries_for_account(db, 1)] == [library.id]   # 控制库不用指定
+        with pytest.raises(infra_db.UnboundTenant):
+            list_works(db, library_id=library.id)
+
+
+def test_switching_library_inside_one_session_does_not_mix_up_identical_ids():
+    from domain.works import create_work, get_work
+    with _routed()() as db:
+        infra_db.bind_library(db, 1)
+        a = create_work(db, library_id=1, title="库一")
+        infra_db.bind_library(db, 2)
+        b = create_work(db, library_id=2, title="库二")
+        assert (a.id, b.id) == (infra_db.ID_SPAN + 1, 2 * infra_db.ID_SPAN + 1)   # 各占一段号，不撞
+        assert get_work(db, b.id).title == "库二"
+        infra_db.bind_library(db, 1)
+        assert get_work(db, a.id).title == "库一"
+
+
+def test_binding_is_a_no_op_for_an_ordinary_single_database_session():
+    session = infra_db.new_memory_session()
+    infra_db.bind_account(session, 1)
+    infra_db.bind_library(session, 2)
+    assert "account_id" not in session.info

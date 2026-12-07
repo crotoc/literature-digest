@@ -15,6 +15,7 @@ from app.api.v1.tests.helpers import make_folder, record, register, setup
 from app.shell.deps import ai_llm_transport as ai_llm_transport_dependency
 from app.shell.deps import db as db_dependency_for_history
 from app.shell.deps import telegram_transport as telegram_transport_dependency
+from infra.db import bind_test_tenant
 
 CMDS = {"import", "ls", "dirs", "libs", "tags", "job",
         "mkdir", "mvdir", "rmdir", "cp", "mv", "unfile", "tag", "untag",
@@ -789,6 +790,7 @@ def test_fulltext_only_queues_and_has_no_escalate_switch(client, monkeypatch):
     #: `data/dev.sqlite3`，而且读到的 job 根本不是这次建的。
     gen = client.app.dependency_overrides[db_dep]()
     session = next(gen)
+    bind_test_tenant(session)
     try:
         queued = get_job(session, response.json()["job_id"])
         assert queued.kind == "fulltext_batch", queued.kind
@@ -981,6 +983,7 @@ def test_index_only_queues_it(client, monkeypatch):
 
     gen = client.app.dependency_overrides[db_dep]()
     session = next(gen)
+    bind_test_tenant(session)
     try:
         queued = get_job(session, response.json()["job_id"])
         assert queued.kind == "pdf_index_bulk", queued.kind
@@ -2249,6 +2252,7 @@ def test_history_reads_only_my_own_conversation(client, monkeypatch):
     from domain.ai_control import post_agent_message, post_user_text
     token, _url, _lib = setup(client, monkeypatch, username="hist1")
     session = next(client.app.dependency_overrides[db_dependency_for_history]())
+    bind_test_tenant(session)
     post_user_text(session, account_id=1, room_id=None, text="帮我查阿尔茨海默的文献")
     post_agent_message(session, account_id=1, room_id=None, text="找到 21 篇")
     session.commit()
@@ -2269,6 +2273,7 @@ def test_paper_chats_can_be_listed_searched_and_read(client, monkeypatch):
     from domain.works import create_work
     token, _url, library_id = setup(client, monkeypatch, username="cl1")
     session = next(client.app.dependency_overrides[db_dependency_for_history]())
+    bind_test_tenant(session)
     work = create_work(session, library_id=library_id, title="Cognitive Resilience Paper")
     other = create_work(session, library_id=library_id, title="Unrelated Paper")
     t1 = create_thread(session, work_id=work.id, account_id=1)
@@ -2297,6 +2302,7 @@ def test_history_index_then_read_a_segment(client, monkeypatch):
     from domain.ai_control import post_agent_message, post_topic_break, post_user_text
     token, _url, _lib = setup(client, monkeypatch, username="hx1")
     session = next(client.app.dependency_overrides[db_dependency_for_history]())
+    bind_test_tenant(session)
     post_user_text(session, account_id=1, room_id=None, text="聊聊认知韧性")
     post_agent_message(session, account_id=1, room_id=None, text="结论在 id=1640 那篇")
     post_topic_break(session, account_id=1)
@@ -2321,6 +2327,7 @@ def _world(client, monkeypatch, username):
     from domain.works import create_work
     token, _url, library_id = setup(client, monkeypatch, username=username)
     session = next(client.app.dependency_overrides[db_dependency_for_history]())
+    bind_test_tenant(session)
     work = create_work(session, library_id=library_id, title="Deletable Paper")
     create_tag(session, library_id=library_id, name="临时")
     ensure_folder_path(session, library_id=library_id, path="项目/旧的")

@@ -86,6 +86,7 @@ from app.shell.deps import log_file as log_file_dependency
 from app.shell.registry import NavItem
 from app.shell.tagcolors import TAG_COLOR_LABELS, TAG_COLOR_PALETTE, tag_color_class
 from app.shell.templating import local_time, templates
+from app.shell.tenant import each_library
 from caps.bibformats import NAMING_KEY_HINTS
 from caps.citation import list_styles
 from caps.proxylist import institution_count, search_institutions
@@ -106,6 +107,7 @@ from domain.ai_reviews import (
     TooManyTemplates,
     create_template,
     delete_template,
+    detach_template_sections,
     instruction_is_ai_written,
     instruction_is_stale,
     update_template,
@@ -311,6 +313,7 @@ from features.uploading import (
     pending_rename_job,
     preview_naming,
 )
+from infra.db import bind_library
 from infra.errors import AppError
 
 router = APIRouter()
@@ -548,6 +551,7 @@ def _require_own_library(session, account_id: int, library_id: int) -> int:
         resolve_scope(session, account_id=account_id, library_id=library_id)
     except LibraryNotFound:
         raise HTTPException(status_code=404, detail="文库不存在或你不是它的成员") from None
+    bind_library(session, library_id)
     return library_id
 
 
@@ -566,7 +570,10 @@ def _pick_tag_library(session, account_id: int, requested: int | None) -> tuple[
     libraries = list_libraries_for_account(session, account_id)
     if requested is not None:
         return libraries, _require_own_library(session, account_id, requested)
-    return libraries, libraries[0].id if libraries else None
+    if not libraries:
+        return libraries, None
+    bind_library(session, libraries[0].id)
+    return libraries, libraries[0].id
 
 
 def _tag_group_context(session, library_id: int | None, tags) -> dict:
@@ -2611,6 +2618,8 @@ def delete_review_template_route(
     if account is None:
         return RedirectResponse("/login", status_code=303)
     template = _require_own_template(session, account.id, template_id)
+    for _library_id in each_library(session, account.id):
+        detach_template_sections(session, template_id)
     delete_template(session, template_id)
     session.commit()
     return _back_to_settings(

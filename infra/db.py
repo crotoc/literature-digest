@@ -10,17 +10,19 @@ init_db() 必须在**所有** domain 的 models 被 import 之后调用，否则
 import logging
 import os
 import sys
+import threading
 import time
 import traceback
 from collections.abc import Iterator
 from contextlib import contextmanager
 
-from sqlalchemy import create_engine, event
+from sqlalchemy import Integer, create_engine, event, inspect, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 from sqlalchemy.pool import StaticPool
+from sqlalchemy.sql.util import find_tables
 
 from infra.config import settings
-from infra.tenancy import KINDS, partition_of, tables_in
+from infra.tenancy import ACCOUNT, CONTROL, KINDS, LIBRARY, partition_of, tables_in
 
 log = logging.getLogger(__name__)
 
@@ -127,8 +129,156 @@ def _log_slow_write_transactions(engine) -> None:
         _check(conn, "rollback")
 
 
+# ── 多库路由（`tenancy=split`）────────────────────────────────────────────────
+
+
+class UnboundTenant(RuntimeError):
+    """要访问账号库/文库库里的表，但还没说是哪个账号/哪个文库。宁可当场报错，也不能悄悄连错库。"""
+
+
+class TenantEngines:
+    """按 (哪类库, 哪个账号/文库) 懒打开并缓存引擎。`opener(kind, key)` 负责造引擎和建表。"""
+
+    def __init__(self, opener) -> None:
+        self._opener = opener
+        self._engines: dict[tuple[str, int | None], object] = {}
+        self._lock = threading.Lock()
+
+    def get(self, kind: str, key: int | None = None):
+        with self._lock:
+            engine = self._engines.get((kind, key))
+            if engine is None:
+                engine = self._engines[(kind, key)] = self._opener(kind, key)
+            return engine
+
+    def forget(self, kind: str, key: int | None = None) -> None:
+        with self._lock:
+            engine = self._engines.pop((kind, key), None)
+        if engine is not None:
+            engine.dispose()
+
+    def dispose(self) -> None:
+        with self._lock:
+            engines, self._engines = list(self._engines.values()), {}
+        for engine in engines:
+            engine.dispose()
+
+
+def _statement_partition(mapper, clause) -> str | None:
+    """这条语句落在哪类库。一条语句跨了两类库直接报错（分库后它本来就执行不了）。"""
+    if mapper is not None:
+        return partition_of(inspect(mapper).local_table.name)
+    if clause is None:
+        return None
+    kinds = {partition_of(t.name) for t in find_tables(clause, include_crud=True) if t.name in Base.metadata.tables}
+    if len(kinds) > 1:
+        raise UnboundTenant(f"一条语句同时用到了 {sorted(kinds)} 几类库的表，要拆成两步查询")
+    return next(iter(kinds), None)
+
+
+class RoutedSession(Session):
+    """一个 Session，按表自动选库：控制库固定；账号库看 `info["account_id"]`，文库库看 `info["library_id"]`
+    （由 `bind_account` / `bind_library` 设置）。domain 代码不用知道这件事。"""
+
+    def __init__(self, *args, engines: TenantEngines, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.engines = engines
+
+    def get_bind(self, mapper=None, *, clause=None, bind=None, **_kw):
+        if bind is not None:
+            return bind
+        kind = _statement_partition(mapper, clause)
+        if kind is None:
+            raise UnboundTenant("判断不出这条语句属于哪类库（原生 SQL 要用 bind_arguments 指定）")
+        if kind == CONTROL:
+            return self.engines.get(CONTROL)
+        key = self.info.get(f"{kind}_id")
+        if key is None:
+            raise UnboundTenant(f"还没指定是哪个{'账号' if kind == ACCOUNT else '文库'}（要先 bind_{kind}）")
+        return self.engines.get(kind, key)
+
+
+def _bind_tenant(session: Session, kind: str, key: int) -> None:
+    if not isinstance(session, RoutedSession):
+        return                                      # 单库布局：什么都不用做
+    previous = session.info.get(f"{kind}_id")
+    if previous is not None and previous != key:
+        # 换了一个账号/文库：两个库的主键会撞（都有 id=1），先落盘再清掉身份映射
+        session.flush()
+        session.expunge_all()
+    session.info[f"{kind}_id"] = int(key)
+
+
+def bind_account(session: Session, account_id: int) -> None:
+    """之后访问账号库的表都落在这个账号的库上。单库布局下是空操作。"""
+    _bind_tenant(session, ACCOUNT, account_id)
+
+
+def bind_library(session: Session, library_id: int) -> None:
+    """之后访问文库库的表都落在这个文库的库上。单库布局下是空操作。"""
+    _bind_tenant(session, LIBRARY, library_id)
+
+
+def bind_test_tenant(session: Session, account_id: int = 1, library_id: int = 1) -> Session:
+    """测试直接读库核对结果时用：说清楚读哪个账号、哪个文库（单库布局下什么都不做）。"""
+    bind_account(session, account_id)
+    bind_library(session, library_id)
+    return session
+
+
+def tenant_db_path(root, kind: str, key: int | None):
+    if kind == CONTROL:
+        return root / "control.sqlite3"
+    return root / ("accounts" if kind == ACCOUNT else "libraries") / f"{int(key)}.sqlite3"
+
+
+#: 每个文库库的自增主键各占一段号：文库 N 从 N×ID_SPAN 开始。账号库里按 id 引用文库内容
+#: （聊天窗口→chat_thread_id、任务参数里的 work_id…），各库都从 1 编号会撞号、指错东西。
+ID_SPAN = 1_000_000_000
+
+
+def _create_tenant_schema(engine, kind: str, key: int | None) -> None:
+    tables = tables_in(kind, Base.metadata)
+    numbered = []
+    if kind == LIBRARY:
+        for table in tables:
+            pk = list(table.primary_key.columns)
+            if len(pk) == 1 and isinstance(pk[0].type, Integer) and not pk[0].foreign_keys:
+                table.dialect_options["sqlite"]["autoincrement"] = True
+                numbered.append(table.name)
+    Base.metadata.create_all(engine, tables=tables)        # 已有的表不动
+    if numbered:
+        with engine.begin() as connection:
+            for name in numbered:
+                connection.execute(text(
+                    "INSERT INTO sqlite_sequence (name, seq) SELECT :name, :seq "
+                    "WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = :name)"
+                ), {"name": name, "seq": int(key) * ID_SPAN})
+
+
+def _open_tenant_file(root):
+    def opener(kind: str, key: int | None):
+        path = tenant_db_path(root, kind, key)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        engine = create_engine(f"sqlite:///{path}", future=True, pool_pre_ping=True,
+                               connect_args={"check_same_thread": False})
+        _enable_sqlite_wal(engine)
+        _log_slow_write_transactions(engine)
+        _create_tenant_schema(engine, kind, key)
+        return engine
+
+    return opener
+
+
+def _routed_sessionmaker(engines: TenantEngines) -> sessionmaker:
+    return sessionmaker(class_=RoutedSession, engines=engines, autoflush=False, expire_on_commit=False)
+
+
 ENGINE = _make_engine()
-SessionFactory = sessionmaker(bind=ENGINE, autoflush=False, expire_on_commit=False)
+if settings().tenancy == "split":
+    SessionFactory = _routed_sessionmaker(TenantEngines(_open_tenant_file(settings().data_root)))
+else:
+    SessionFactory = sessionmaker(bind=ENGINE, autoflush=False, expire_on_commit=False)
 
 
 def init_db() -> None:
@@ -208,6 +358,18 @@ def new_memory_session() -> Session:
     return sessionmaker(bind=_new_memory_engine(), autoflush=False, expire_on_commit=False)()
 
 
+def _open_tenant_memory(kind: str, key: int | None):
+    engine = create_engine("sqlite:///:memory:", future=True,
+                           connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    _create_tenant_schema(engine, kind, key)
+    return engine
+
+
+def new_routed_memory_factory() -> sessionmaker:
+    """内存版的真路由：每个账号、每个文库各自一个内存库（`TEST_TENANCY=routed` 时 app 测试用它）。"""
+    return _routed_sessionmaker(TenantEngines(_open_tenant_memory))
+
+
 def new_memory_session_factory() -> sessionmaker:
     """给 `app/` 层 HTTP 测试用：返回绑定在一个独立内存 SQLite 上的
     `sessionmaker` 本身，而不是 `new_memory_session()` 那样的单个 Session。
@@ -221,6 +383,8 @@ def new_memory_session_factory() -> sessionmaker:
     和 `new_memory_session()` 共用同一个 `_new_memory_engine()`，没有在
     本文件之外新开一个 create_engine 调用点。`TEST_DB_SPLIT=1` 时同样是分库布局。
     """
+    if os.environ.get("TEST_TENANCY") == "routed":
+        return new_routed_memory_factory()
     if split_test_mode():
         return _partitioned_sessionmaker(_split_memory_engines())
     return sessionmaker(bind=_new_memory_engine(), autoflush=False, expire_on_commit=False)
