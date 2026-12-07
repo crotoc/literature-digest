@@ -4,6 +4,7 @@
     python -m app.migrate inspect 备份.smb                  # 看包里有什么（要口令）
     python -m app.migrate import 备份.smb --dry-run         # 预览：会新增什么、目标里有没有数据
     python -m app.migrate import 备份.smb [--force]         # 导入。**必须先停掉 web / worker / bot**
+    python -m app.migrate split 新目录                       # 单库拆成 控制库+账号库+文库库（只读源库）
 
 口令：环境变量 `SCHOLARMIND_BUNDLE_PASSPHRASE`，没有就交互输入（导出要输两遍）。至少 12 个字符，
 **丢了没有任何办法找回**。Docker 里：
@@ -15,7 +16,9 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import importlib
 import os
+import pkgutil
 import sys
 import tomllib
 from importlib import metadata
@@ -26,7 +29,9 @@ from alembic.config import Config
 from alembic.script import ScriptDirectory
 from sqlalchemy.engine import make_url
 
+import domain
 from app.shell.migration import MigrationError, export_bundle, import_bundle, read_manifest
+from app.shell.migration.split import SplitError, split_database
 from caps.sealedstream import SealedStreamError
 from caps.secrets import derive_key
 from infra.config import REPO_ROOT, settings
@@ -82,6 +87,30 @@ def _print_manifest(manifest) -> None:
     print(f"  文献文件   {files}")
 
 
+def _load_all_models() -> None:
+    """拆分要按全部表建库：把每个 domain 包 import 一遍，模型就都登记上了。"""
+    for module in pkgutil.iter_modules(domain.__path__):
+        importlib.import_module(f"domain.{module.name}")
+
+
+def _split(args) -> int:
+    _load_all_models()
+    try:
+        report = split_database(args.source or _database_path(), args.out)
+    except (SplitError, MigrationError, OSError) as exc:
+        print(f"失败：{exc}", file=sys.stderr)
+        return 1
+    print(f"拆好了：{len(report.accounts)} 个账号库，{len(report.libraries)} 个文库库 → {args.out}")
+    print(f"  共 {sum(total for total, _c in report.tables.values())} 行，"
+          f"分出去 {sum(copied for _t, copied in report.tables.values())} 行")
+    for table, count in sorted(report.orphans.items()):
+        print(f"  ⚠ {table}: {count} 行找不到归属（父记录已删），没有搬过去")
+    if report.ignored:
+        print(f"  跳过临时表：{', '.join(report.ignored)}")
+    print("源库没有改动。确认无误后设置 TENANCY=split、DATA_ROOT=<新目录> 再启动。")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m app.migrate", description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="action", required=True)
@@ -94,8 +123,13 @@ def main(argv: list[str] | None = None) -> int:
     imp.add_argument("file", type=Path)
     imp.add_argument("--dry-run", action="store_true", help="只预览，不写任何东西")
     imp.add_argument("--force", action="store_true", help="目标里已有数据时覆盖（旧库先改名备份）")
+    spl = sub.add_parser("split", help="把单个数据库拆成每账号、每文库一个文件（先停服务）")
+    spl.add_argument("out", type=Path, help="输出目录（必须不存在或为空）")
+    spl.add_argument("--source", type=Path, help="源数据库文件，默认用当前配置的那个")
     args = parser.parse_args(argv)
     config = settings()
+    if args.action == "split":
+        return _split(args)
     try:
         if args.action == "export":
             if args.file.exists():

@@ -19,6 +19,7 @@ from contextlib import contextmanager
 from sqlalchemy import Integer, create_engine, event, inspect, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 from sqlalchemy.pool import StaticPool
+from sqlalchemy.schema import CreateColumn
 from sqlalchemy.sql.util import find_tables
 
 from infra.config import settings
@@ -251,6 +252,7 @@ def _create_tenant_schema(engine, kind: str, key: int | None) -> None:
                 table.dialect_options["sqlite"]["autoincrement"] = True
                 numbered.append(table.name)
     Base.metadata.create_all(engine, tables=tables)        # 已有的表不动
+    _add_missing_columns(engine, tables)
     if numbered:
         with engine.begin() as connection:
             for name in numbered:
@@ -258,6 +260,22 @@ def _create_tenant_schema(engine, kind: str, key: int | None) -> None:
                     "INSERT INTO sqlite_sequence (name, seq) SELECT :name, :seq "
                     "WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = :name)"
                 ), {"name": name, "seq": int(key) * ID_SPAN})
+
+
+def _add_missing_columns(engine, tables) -> None:
+    """租户库的轻量升级：新版本给表加了列，打开旧库时补上。只做「加列」；改名、改类型、
+    搬数据这类变更得另写脚本。非空且没有数据库端默认值的列补不了，直接报错。"""
+    with engine.begin() as connection:
+        for table in tables:
+            have = {row[1] for row in connection.execute(text(f'PRAGMA table_info("{table.name}")'))}
+            for column in table.columns:
+                if column.name in have:
+                    continue
+                if not column.nullable and column.server_default is None:
+                    raise RuntimeError(f"{table.name}.{column.name} 是非空新列，租户库没法自动升级")
+                ddl = CreateColumn(column).compile(dialect=engine.dialect)
+                connection.execute(text(f'ALTER TABLE "{table.name}" ADD COLUMN {ddl}'))
+                log.info("租户库升级：%s 加列 %s", table.name, column.name)
 
 
 def _open_tenant_file(root):
@@ -274,6 +292,13 @@ def _open_tenant_file(root):
     return opener
 
 
+def create_tenant_database(root, kind: str, key: int | None):
+    """建好（或打开）一个租户库文件并关掉连接，返回它的路径（拆分工具用）。"""
+    engine = _open_tenant_file(root)(kind, key)
+    engine.dispose()
+    return tenant_db_path(root, kind, key)
+
+
 def _routed_sessionmaker(engines: TenantEngines) -> sessionmaker:
     return sessionmaker(class_=RoutedSession, engines=engines, autoflush=False, expire_on_commit=False)
 
@@ -286,7 +311,9 @@ else:
 
 
 def init_db() -> None:
-    """建表。仅 dev 用；生产走 alembic。"""
+    """建表。仅 dev 用；生产走 alembic。分库布局下每个库在第一次打开时自己建。"""
+    if settings().tenancy == "split":
+        return
     Base.metadata.create_all(ENGINE)
 
 
