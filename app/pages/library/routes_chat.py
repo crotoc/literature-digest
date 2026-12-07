@@ -76,6 +76,7 @@ from domain.chat_threads import (
 from domain.pdf_chunks import list_chunks_for_work
 from features.ai_chat import AiChatError
 from features.ai_enrichment import NO_AI_PROFILE_ERROR, default_ai_profile_id, resolve_ai_profile
+from features.annotating import get_work_note
 from features.pdf_index import find_main_pdf_for_index, index_attachment, index_is_stale
 
 router = APIRouter()
@@ -252,10 +253,9 @@ def _panel_context(session, account_id: int, slug_and_id: str, work, active_thre
         "thread_labels": {t.id: _thread_label(session, t) for t in threads},
         "active_thread": active_thread,
         "messages": messages,
-        "telegram_handoff": _handoff_available(session, account_id),
+        "work_note": get_work_note(session, work_id),
         "room_url": _room_url(session, account_id, active_thread.id) if active_thread else None,
         "pdf_attachment": _openable_pdf(session, work_id),
-        "attachments": list_attachments_for_work(session, work_id),
         **_turn_context(messages),
     }
 
@@ -293,21 +293,26 @@ def reindex_work_route(
 
 
 def _handoff_available(session, account_id: int) -> bool:
-    """能不能「转到 Telegram 继续聊」：开着命令机器人，且命令频道是开了话题的群（每场聊天要有自己的话题）。"""
+    """「转到 AI 控制」时要不要**顺手**也在 Telegram 开一个话题镜像：开着命令
+    机器人，且命令频道是开了话题的群。不是转到 AI 控制本身的前提——任何会话
+    任何时候都能转，见 `hand_off_to_ai_control_route`。"""
     target = mirror_target(session, account_id)
     return target is not None and target.rooms
 
 
-@router.post("/l/{slug_and_id}/works/{work_id}/chat/threads/{thread_id}/to-telegram")
-def hand_off_to_telegram_route(
+@router.post("/l/{slug_and_id}/works/{work_id}/chat/threads/{thread_id}/to-ai-control")
+def hand_off_to_ai_control_route(
     slug_and_id: str,
     work_id: int,
     thread_id: int,
     account: AccountDTO | None = Depends(current_account),
     session=Depends(db),
 ):
-    """把这场聊天转到「AI 控制」+ Telegram 继续：开一个 AI 控制会话绑定这个聊天会话，Telegram 那边
-    自动建话题。之后两边同步（聊天记录本身仍是同一个会话，这里随时能回看）。幂等：已经转过就直接过去。"""
+    """把这场聊天转到「AI 控制」继续：开一个 AI 控制会话绑定这个聊天会话（和
+    有没有配 Telegram 无关，一直都能转）。账号开着命令机器人、且命令频道是
+    开了话题的群时，顺手也在 Telegram 开一个话题镜像——那是加分项，不是
+    前提。之后两边同步（聊天记录本身仍是同一个会话，这里随时能回看）。
+    幂等：已经转过就直接过去。"""
     if account is None:
         return RedirectResponse("/login", status_code=303)
     library_id = _require_library(session, account.id, slug_and_id)
@@ -316,13 +321,12 @@ def hand_off_to_telegram_route(
         thread = get_thread(session, thread_id, account_id=account.id)
     except ChatThreadNotFound:
         raise HTTPException(status_code=404, detail="会话不存在") from None
-    if not _handoff_available(session, account.id):
-        raise HTTPException(
-            status_code=409, detail="先在设置页开启 Telegram 命令机器人，并选一个开了话题的群作为命令频道。")
     earlier = list_messages(session, thread.id)
     label = _thread_label(session, thread)
     room = ensure_room(session, account.id, thread, label, earlier)
-    if get_room(session, account_id=account.id, room_id=room.id).telegram_state in ("off", "closed"):
+    if _handoff_available(session, account.id) and get_room(
+        session, account_id=account.id, room_id=room.id
+    ).telegram_state in ("off", "closed"):
         enable_telegram(session, account_id=account.id, room_id=room.id)
         post_agent_message(
             session, account_id=account.id, room_id=room.id, mirror=True,

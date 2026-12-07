@@ -191,20 +191,6 @@ def export_with_attachments_zip(
     return buffer.getvalue()
 
 
-def export_attachments_zip(db, *, work_id: int, blob_store) -> bytes:
-    """单篇文献的所有附件原文件打成一个 ZIP，不带书目/备注——给"喂给别的工具
-    分析"这种只要原文件的场景用，和面向参考文献管理格式的
-    `export_with_attachments_zip` 用途不一样，不合并。"""
-    used: set[str] = set()
-    entries = []
-    for attachment in list_attachments_for_work(db, work_id):
-        name = next_entry_name(attachment.filename, used, on_duplicate="rename")
-        entries.append(entry(name, blob_store.open(attachment.digest)))
-    buffer = io.BytesIO()
-    write_zip_to(buffer, entries, on_duplicate="raise")
-    return buffer.getvalue()
-
-
 def cite_record_text(db, *, work_id: int, format: str) -> str:
     """单条条目的 BibTeX/CSL-JSON/RIS 文本——"复制单条 BibTeX/CSL-JSON"用。"""
     work = get_work(db, work_id)

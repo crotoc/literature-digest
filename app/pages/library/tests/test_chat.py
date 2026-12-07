@@ -497,16 +497,16 @@ def _telegram_on(monkeypatch, *, rooms=True):
     monkeypatch.setattr(routes_chat, "mirror_target", lambda session, account_id: MirrorTarget(3, rooms))
 
 
-def test_handoff_button_only_shows_when_telegram_topics_are_available(client, monkeypatch):
+def test_handoff_button_always_shows_once_a_thread_exists(client, monkeypatch):
     _register(client, username="ho1", email="ho1@example.org")
     library_url, work_id, thread_id = _chat_thread(client)
     page = client.get(f"{library_url}works/{work_id}/chat?thread_id={thread_id}")
-    assert "转到 Telegram 继续聊" not in page.text
+    assert f"chat/threads/{thread_id}/to-ai-control" in page.text   # 没配 Telegram 也能转
     _telegram_on(monkeypatch, rooms=False)                       # 开了机器人但命令频道不是话题群
-    assert "转到 Telegram 继续聊" not in client.get(f"{library_url}works/{work_id}/chat").text
+    assert f"chat/threads/{thread_id}/to-ai-control" in client.get(f"{library_url}works/{work_id}/chat").text
     _telegram_on(monkeypatch)
     page = client.get(f"{library_url}works/{work_id}/chat?thread_id={thread_id}")
-    assert f"chat/threads/{thread_id}/to-telegram" in page.text
+    assert f"chat/threads/{thread_id}/to-ai-control" in page.text
 
 
 def test_handoff_opens_one_mirrored_room_bound_to_the_thread_and_is_idempotent(client, monkeypatch):
@@ -514,7 +514,7 @@ def test_handoff_opens_one_mirrored_room_bound_to_the_thread_and_is_idempotent(c
     _register(client, username="ho2", email="ho2@example.org")
     library_url, work_id, thread_id = _chat_thread(client)
     _telegram_on(monkeypatch)
-    first = client.post(f"{library_url}works/{work_id}/chat/threads/{thread_id}/to-telegram",
+    first = client.post(f"{library_url}works/{work_id}/chat/threads/{thread_id}/to-ai-control",
                         follow_redirects=False)
     assert first.status_code == 303 and first.headers["location"].startswith("/ai?room=")
     session = next(client.app.dependency_overrides[db_dependency]())
@@ -522,22 +522,27 @@ def test_handoff_opens_one_mirrored_room_bound_to_the_thread_and_is_idempotent(c
     assert [(r.chat_thread_id, r.telegram_state) for r in rooms] == [(thread_id, "pending")]
     welcome = list_messages(session, account_id=1, room_id=rooms[0].id)
     assert len(welcome) == 1 and "已从文献库转到这里继续" in welcome[0].body
-    second = client.post(f"{library_url}works/{work_id}/chat/threads/{thread_id}/to-telegram",
+    second = client.post(f"{library_url}works/{work_id}/chat/threads/{thread_id}/to-ai-control",
                          follow_redirects=False)
     assert second.headers["location"] == first.headers["location"]       # 再点不会再开一个
     assert len(list_rooms(session, account_id=1)) == 1
 
 
-def test_handoff_refuses_when_telegram_is_not_set_up_and_checks_ownership(client, monkeypatch):
+def test_handoff_to_ai_control_works_without_telegram_and_checks_ownership(client, monkeypatch):
+    from domain.ai_control import list_rooms
     _register(client, username="ho3", email="ho3@example.org")
     library_url, work_id, thread_id = _chat_thread(client)
-    refused = client.post(f"{library_url}works/{work_id}/chat/threads/{thread_id}/to-telegram")
-    assert refused.status_code == 409
-    _telegram_on(monkeypatch)
-    missing = client.post(f"{library_url}works/{work_id}/chat/threads/99999/to-telegram")
+    opened = client.post(f"{library_url}works/{work_id}/chat/threads/{thread_id}/to-ai-control",
+                         follow_redirects=False)
+    assert opened.status_code == 303 and opened.headers["location"].startswith("/ai?room=")
+    session = next(client.app.dependency_overrides[db_dependency]())
+    [room] = list_rooms(session, account_id=1)
+    assert room.chat_thread_id == thread_id and room.telegram_state == "off"   # 没配 Telegram：本地会话照样开
+
+    missing = client.post(f"{library_url}works/{work_id}/chat/threads/99999/to-ai-control")
     assert missing.status_code == 404
     client.cookies.clear()
-    anon = client.post(f"{library_url}works/{work_id}/chat/threads/{thread_id}/to-telegram",
+    anon = client.post(f"{library_url}works/{work_id}/chat/threads/{thread_id}/to-ai-control",
                        follow_redirects=False)
     assert anon.headers["location"] == "/login"
 
@@ -579,7 +584,7 @@ def test_handoff_keeps_one_history_and_only_new_talk_goes_to_telegram(client, mo
     _register(client, username="sy2", email="sy2@example.org")
     library_url, work_id, thread_id, session = _talk_in_panel(client, "first question")
     _telegram_on(monkeypatch)
-    client.post(f"{library_url}works/{work_id}/chat/threads/{thread_id}/to-telegram")
+    client.post(f"{library_url}works/{work_id}/chat/threads/{thread_id}/to-ai-control")
     [room] = list_rooms(session, account_id=1)
     assert room.telegram_state == "pending"
     queued = [i.message.body for i in list_unmirrored(session, account_id=1)]
@@ -725,35 +730,22 @@ def test_chat_page_offers_the_pdf_like_the_card_does(client):
         assert "📄 PDF" in html and f"works/{work_id}/attachments/" in html
 
 
-def test_chat_panel_files_bar_only_offers_zip_with_more_than_one_attachment(client):
-    _register(client, username="chatfiles", email="chatfiles@example.org")
-    library_id = _library_id(client)
+def test_note_popup_shows_the_current_note_and_updates_after_ending_a_chat(client):
+    _register(client, username="notepopup", email="notepopup@example.org")
     library_url = _library_url(client)
     work_id = _import_sample(client)
+    _create_ai_profile(client)
 
-    # 没有任何附件：不显示这一条
-    assert "chat-files-bar" not in client.get(f"{library_url}works/{work_id}/chat").text
-
-    _attach_main_pdf(client, library_id=library_id, work_id=work_id)
     page = client.get(f"{library_url}works/{work_id}/chat").text
-    assert "paper.pdf" in page and f"works/{work_id}/attachments/" in page
-    assert f"works/{work_id}/attachments/zip" not in page  # 只有一个文件，不用打包
+    assert "还没有备注" in page
 
-    store = client.app.dependency_overrides[blob_store_dependency]()
-    digest = store.put(b"supplementary data").digest
-    gen = client.app.dependency_overrides[db_dependency]()
-    session = next(gen)
-    try:
-        create_attachment(
-            session, library_id=library_id, work_id=work_id, filename="supp.pdf",
-            digest=digest, size=19, role="other", content_type="application/pdf",
-        )
-        session.commit()
-    finally:
-        gen.close()
+    created = client.post(f"{library_url}works/{work_id}/chat/threads")
+    thread_id = int(re.search(r"thread_id=(\d+)", str(created.url)).group(1))
+    client.app.dependency_overrides[ai_llm_transport_dependency] = lambda: _answer_transport("答案")
+    client.post(
+        f"{library_url}works/{work_id}/chat/threads/{thread_id}/messages", data={"question": "问题"})
+    client.app.dependency_overrides[ai_llm_transport_dependency] = lambda: _summary_transport("聊了点东西")
+    client.post(f"{library_url}works/{work_id}/chat/threads/{thread_id}/end")
 
     page2 = client.get(f"{library_url}works/{work_id}/chat").text
-    assert "supp.pdf" in page2 and f"works/{work_id}/attachments/zip" in page2
-
-    zipped = client.get(f"{library_url}works/{work_id}/attachments/zip")
-    assert zipped.status_code == 200 and zipped.headers["content-type"] == "application/zip"
+    assert "还没有备注" not in page2 and "聊了点东西" in page2
