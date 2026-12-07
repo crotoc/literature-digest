@@ -303,6 +303,12 @@ def _routed_sessionmaker(engines: TenantEngines) -> sessionmaker:
     return sessionmaker(class_=RoutedSession, engines=engines, autoflush=False, expire_on_commit=False)
 
 
+def open_tenant_directory(root):
+    """打开一个分库目录，返回 `(engines, 会话工厂)`；用完 `engines.dispose()`。给工具和测试用。"""
+    engines = TenantEngines(_open_tenant_file(root))
+    return engines, _routed_sessionmaker(engines)
+
+
 ENGINE = _make_engine()
 if settings().tenancy == "split":
     SessionFactory = _routed_sessionmaker(TenantEngines(_open_tenant_file(settings().data_root)))

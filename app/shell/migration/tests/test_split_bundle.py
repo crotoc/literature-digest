@@ -19,13 +19,8 @@ PHRASE = "a-long-enough-passphrase"
 OLD_KEY, NEW_KEY = Fernet.generate_key().decode(), Fernet.generate_key().decode()
 
 
-def _factory(root):
-    engines = infra_db.TenantEngines(infra_db._open_tenant_file(root))
-    return engines, infra_db._routed_sessionmaker(engines)
-
-
 def _instance(root, *names):
-    engines, factory = _factory(root)
+    engines, factory = infra_db.open_tenant_directory(root)
     for name in names:
         with factory() as db:
             account = create_account(db, username=name, email=f"{name}@x.org", password="correct-horse-battery")
@@ -54,7 +49,7 @@ def test_the_whole_instance_moves_and_secrets_use_the_new_key(tmp_path):
     report = import_split_bundle(src=io.BytesIO(bundle), passphrase=PHRASE, data_root=tmp_path / "new",
                                  blob_root=tmp_path / "blobs2", secret_key=NEW_KEY)
     assert report.manifest.secrets_count == 2 and report.manifest.tables["works"] == 2
-    engines, factory = _factory(tmp_path / "new")
+    engines, factory = infra_db.open_tenant_directory(tmp_path / "new")
     with factory() as db:
         infra_db.bind_account(db, 2)
         infra_db.bind_library(db, 2)

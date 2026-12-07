@@ -36,8 +36,8 @@ def test_split_keeps_every_row_in_the_right_place(source, tmp_path):
     assert report.accounts == [1, 2] and report.libraries == [1, 2] and report.orphans == {}
     assert report.tables["works"] == (2, 2) and report.tables["settings_account"] == (2, 2)
 
-    engines = infra_db.TenantEngines(infra_db._open_tenant_file(out))
-    with infra_db._routed_sessionmaker(engines)() as db:
+    engines, factory = infra_db.open_tenant_directory(out)
+    with factory() as db:
         infra_db.bind_library(db, 2)
         [work] = list_works(db, library_id=2)
         assert (work.id, work.title) == (2, "bob 的文献")                      # id 原样保留
