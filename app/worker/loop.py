@@ -43,8 +43,10 @@ from sqlalchemy.orm import Session
 
 from app.worker.intent_pipeline import enqueue_due_intents
 from app.worker.registry import Handler, handled_kinds, handler_for
+from app.worker.units import supervise
 from domain.jobs import TERMINAL_STATUSES, JobDTO, claim_next_job, expire_overdue_jobs, get_job, transition
-from infra.db import SessionFactory
+from infra.config import settings
+from infra.db import SessionFactory, bind_library
 
 log = logging.getLogger(__name__)
 
@@ -228,6 +230,8 @@ def run_one_job(db: Session, *, wid: str, lease_seconds: int = LEASE_SECONDS) ->
     #     （2026-10-24 做变异检查时就是这么撞出来的：去掉这一句，两条讲失败处理
     #     的测试跟着一起红。）
     db.commit()
+    if job.library_id is not None:
+        bind_library(db, job.library_id)       # 分库时任务要动哪个文库由 job 说了算
 
     handler = handler_for(job.kind)
     assert handler is not None, "claim 只会抢登记过的 kind"
@@ -287,6 +291,11 @@ def run_forever(*, stopping: Stopping | None = None, idle_seconds: float = IDLE_
     stopping = stopping or Stopping()
     wid = worker_id()
     log.info("worker %s 起来了，认得这些 kind：%s", wid, handled_kinds() or "（还没有）")
+
+    if settings().tenancy == "split":
+        supervise(stopping, idle_seconds=idle_seconds)       # 每个账号自己的子进程
+        log.info("worker %s 退出了", wid)
+        return
 
     while not stopping:
         try:
