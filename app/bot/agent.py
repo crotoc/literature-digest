@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
 import uuid
 from collections.abc import Callable
@@ -217,7 +218,11 @@ class Agent:
         self.chats: dict[int | None, ChatMode] = dict(chats or {})
         if chat is not None:
             self.chats[None] = chat
-        self.room: int | None = command_room   # 此刻正在处理哪个话题的消息
+        # 不同会话可能同时在不同线程里处理（见 web_runner.Lanes）：「此刻在处理哪个话题」按线程记
+        self._local = threading.local()
+        self._memory_lock = threading.RLock()
+        self._watch_lock = threading.Lock()
+        self.active_rooms: Callable[[], set] = set       # 正在被处理的会话（别在它忙着时按闲置收口）
         self.pending: dict[str, _Pending] = {}
         self.watches: list[_Watch] = []
         self.memory = memory if memory is not None else ListMemory()
@@ -225,6 +230,15 @@ class Agent:
         self.context_limit = context_limit
         self.new_topic = new_topic                # 在对话目录里切一刀（有持久记录的通道才给）
         self._commands: list[dict] | None = None
+
+    @property
+    def room(self):
+        """当前线程正在处理哪个话题；没设过就是命令话题。"""
+        return getattr(self._local, "room", self.command_room)
+
+    @room.setter
+    def room(self, value) -> None:
+        self._local.room = value
 
     @property
     def chat(self) -> ChatMode | None:
@@ -319,6 +333,10 @@ class Agent:
         return {c["name"]: c.get("level", "write") for c in self._planner_commands()}
 
     def _history_messages(self) -> list[dict]:
+        with self._memory_lock:
+            return self._history_messages_locked()
+
+    def _history_messages_locked(self) -> list[dict]:
         """压缩摘要（如果有）+ 摘要没覆盖到的各轮原文，总量不超过上限（超了丢最早的）。"""
         budget = self.context_limit - len(self.memory.summary)
         kept = []
@@ -410,8 +428,9 @@ class Agent:
 
     def _remember(self, user_text: str, say: str, log: list[str]) -> None:
         note = say + (("\n（本轮执行：" + "；".join(log[-4:]) + "）") if log else "")
-        self.memory.append(user_text, _clip(note, 1200))
-        self._maybe_compact()
+        with self._memory_lock:
+            self.memory.append(user_text, _clip(note, 1200))
+            self._maybe_compact()
 
     def _memory_chars(self) -> int:
         return len(self.memory.summary) + sum(len(t.user) + len(t.note) for t in self.memory.turns)
@@ -451,13 +470,16 @@ class Agent:
             return
         if isinstance(result, dict) and status in ("succeeded", "failed", "cancelled"):
             return
-        for job_id in ids:
-            self.watches.append(_Watch(job_id, cmd, self.now()))
+        with self._watch_lock:
+            for job_id in ids:
+                self.watches.append(_Watch(job_id, cmd, self.now()))
 
     def _poll_watches(self) -> None:
         now = self.now()
         remaining = []
-        for watch in self.watches:
+        with self._watch_lock:
+            snapshot = list(self.watches)
+        for watch in snapshot:
             if now - watch.started > WATCH_MAX_AGE_SECONDS:
                 self.say(f"⌛ 任务 #{watch.job_id}（{watch.label}）等太久了，我不再盯了；去网页看。")
                 continue
@@ -492,7 +514,9 @@ class Agent:
                 )
             else:
                 remaining.append(watch)
-        self.watches = remaining
+        with self._watch_lock:     # 盯任务期间别的线程可能又排了新任务，别把它们覆盖掉
+            seen = {id(w) for w in snapshot}
+            self.watches = remaining + [w for w in self.watches if id(w) not in seen]
 
     # ── 聊天通道 ─────────────────────────────────────────────────────────
 
@@ -555,7 +579,9 @@ class Agent:
         self.say(answer + tail, room=room)
 
     def _expire_idle(self) -> None:
-        for room in [t for t, c in self.chats.items() if self.now() - c.last_activity > self.idle_seconds]:
+        busy = self.active_rooms() - {self.room}
+        for room in [t for t, c in list(self.chats.items())
+                     if t not in busy and self.now() - c.last_activity > self.idle_seconds]:
             self.end_chat(room, auto=True)
 
     def end_chat(self, room: int | None = None, *, auto: bool = False) -> None:
@@ -586,8 +612,9 @@ class Agent:
             self.say(f"✅ 聊天《{chat.title}》已结束，摘要已写入备注。", room=self.command_room)
         self._close(room)
         done = f"聊天已结束并写入备注。摘要：{result['summary']}"
-        self.memory.append(f"（聊完了《{chat.title}》）", _clip(done, 600))
-        self._maybe_compact()
+        with self._memory_lock:
+            self.memory.append(f"（聊完了《{chat.title}》）", _clip(done, 600))
+            self._maybe_compact()
 
     def _close(self, room: int | None) -> None:
         """话题模式下聊完关掉那个话题（保留历史，不能再发消息）。关不掉不影响收尾。"""

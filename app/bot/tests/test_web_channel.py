@@ -198,3 +198,73 @@ def test_saying_change_topic_cuts_the_directory_and_cards_get_written(factory, m
         segments, total = list_segments(db, account_id=ACCOUNT)
     assert total == 1 and segments[0].title == "认知韧性" and segments[0].tags == ["AD"]
     assert any("换个话题" in body for _d, body in _bodies(factory))
+
+
+# ── 并行：一个回答没生成完，别处照常处理 ──────────────────────────────────
+
+
+def _wait(predicate, seconds=5.0):
+    import time
+    end = time.time() + seconds
+    while time.time() < end:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def test_lanes_keep_order_within_a_room_and_run_rooms_in_parallel():
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.bot.web_runner import Lanes
+    release, done = threading.Event(), []
+
+    def run(item):
+        if item == "slow":
+            release.wait(5)
+        done.append(item)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        lanes = Lanes(pool, run)
+        lanes.submit(1, "slow")
+        lanes.submit(1, "after-slow")          # 同一会话：必须排在 slow 后面
+        lanes.submit(2, "other-room")
+        lanes.submit(None, "command")
+        assert _wait(lambda: {"other-room", "command"} <= set(done))
+        assert "slow" not in done and "after-slow" not in done and lanes.active() == {1}
+        release.set()
+        assert _wait(lambda: not lanes.active())
+    assert done.index("slow") < done.index("after-slow")
+
+
+def test_a_slow_paper_chat_does_not_block_the_command_bar(factory, monkeypatch, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from domain.ai_control import bind_chat_thread, open_room
+    monkeypatch.setattr("app.bot.runner.state_dir", lambda: tmp_path)
+    release = threading.Event()
+
+    class SlowChatExe(FakeExe):
+        def call(self, cmd, params=None):
+            if cmd == "chat":
+                release.wait(5)
+                return {"result": {"answer": "慢吞吞的回答", "role": "assistant", "citations": []}}
+            return super().call(cmd, params)
+
+    with factory() as db:
+        room = open_room(db, account_id=ACCOUNT, title="聊文献")
+        bind_chat_thread(db, account_id=ACCOUNT, room_id=room.id, chat_thread_id=7)
+        db.commit()
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        session = WebSession(ACCOUNT, 30, api_base="http://x", stop=threading.Event(), exe=SlowChatExe(),
+                             planner=Script(Plan(action="reply", say="命令栏秒回")), executor=pool)
+        _say(factory, "问论文", room=room.id)
+        session.step()                                              # 立即返回，不等回答
+        _say(factory, "查一下任务")
+        session.step()
+        assert _wait(lambda: any("命令栏秒回" in b for _d, b in _bodies(factory)))
+        assert not any("慢吞吞" in b for _d, b in _bodies(factory, room.id))
+        assert not session.idle_for_eviction()
+        release.set()
+        assert _wait(lambda: any("慢吞吞" in b for _d, b in _bodies(factory, room.id)))
+        assert _wait(lambda: not session.lanes.active())

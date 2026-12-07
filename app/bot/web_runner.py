@@ -14,6 +14,8 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from app.bot.agent import Agent, ChatMode
@@ -45,13 +47,58 @@ LOOP_SECONDS = 1.0
 EVICT_SECONDS = 600
 
 
+#: 同时生成中的回答上限（一个回答占一个线程，多半在等 AI 服务）
+WORKER_THREADS = 8
+
+
+class Lanes:
+    """每个会话一条队：**会话内按先后，会话之间并行**——一场聊天在等 AI 回答时，命令栏和别的聊天照常处理。
+    `executor=None` 就地执行（测试和单线程场景）。"""
+
+    def __init__(self, executor, run) -> None:
+        self._executor = executor
+        self._run = run
+        self._lock = threading.Lock()
+        self._queues: dict[int | None, deque] = {}
+        self._running: set = set()
+
+    def submit(self, room: int | None, event) -> None:
+        with self._lock:
+            self._queues.setdefault(room, deque()).append(event)
+            if room in self._running:
+                return
+            self._running.add(room)
+        if self._executor is None:
+            self._drain(room)
+        else:
+            self._executor.submit(self._drain, room)
+
+    def _drain(self, room: int | None) -> None:
+        while True:
+            with self._lock:
+                queue = self._queues.get(room)
+                if not queue:
+                    self._queues.pop(room, None)
+                    self._running.discard(room)
+                    return
+                event = queue.popleft()
+            try:
+                self._run(event)
+            except Exception:  # noqa: BLE001 — 一条消息出错不能让这条队停摆
+                log.exception("处理桌面消息出错")
+
+    def active(self) -> set:
+        with self._lock:
+            return set(self._running)
+
+
 class WebSession(AccountBot):
     """一个账号在桌面页上的 Agent。继承 `AccountBot` 只为复用组装逻辑，不当线程启动。"""
 
     STATE_PREFIX = "web_state"
 
     def __init__(
-        self, account_id: int, idle_minutes: int, *, exe=None, mirror_lookup=None, **kwargs: Any,
+        self, account_id: int, idle_minutes: int, *, exe=None, mirror_lookup=None, executor=None, **kwargs: Any,
     ) -> None:
         super().__init__(BotConfig(account_id, 0, idle_minutes), **kwargs)
         self.channel = WebChannel(account_id, mirror_lookup=mirror_lookup)
@@ -59,6 +106,9 @@ class WebSession(AccountBot):
             token = ensure_api_token(account_id, self.api_base, transport=self.exe_transport)
             exe = ExeClient(self.api_base, token, transport=self.exe_transport)
         self.agent: Agent = self._make_agent(exe, self.channel, self._load_state(self.channel))
+        self.lanes = Lanes(executor, self._process)
+        self.agent.active_rooms = self.lanes.active
+        self._state_lock = threading.Lock()
         self.last_active = time.time()
 
     def _memory(self):
@@ -126,7 +176,8 @@ class WebSession(AccountBot):
             self.agent.chats[room.id] = ChatMode(room.chat_thread_id, room.title, time.time())
 
     def step(self) -> None:
-        """处理收发箱里的新消息，再跑一次 Agent 的定时活（聊天空闲收口、任务观察）。"""
+        """把收发箱里的新消息分到各会话的队里，再跑一次 Agent 的定时活（聊天空闲收口、任务观察）。
+        给了线程池时本函数立即返回，不等任何一条回答生成完。"""
         try:
             events = self.channel.poll(busy=self.agent.busy())
         except ChannelError as exc:
@@ -134,25 +185,32 @@ class WebSession(AccountBot):
             return
         for event in events:
             self.last_active = time.time()
-            self._adopt_room(event.room)
-            try:
-                self._handle(self.agent, self.channel, event)
-            except Exception:  # noqa: BLE001
-                log.exception("处理桌面消息出错")
-                self.agent.say("⚠️ 内部出错了，已记日志。", room=event.room)
-        if events:
-            self._save_state(self.agent, self.channel)
-            try:
-                self._update_directory()
-            except Exception:  # noqa: BLE001 — 目录是附属功能，绝不影响回话
-                log.exception("更新对话目录出错")
+            self.lanes.submit(event.room, event)
         try:
             self.agent.tick()
         except Exception:  # noqa: BLE001
             log.exception("桌面 tick 出错")
 
+    def _process(self, event) -> None:
+        self.agent.room = event.room
+        self._adopt_room(event.room)
+        try:
+            self._handle(self.agent, self.channel, event)
+        except Exception:  # noqa: BLE001
+            log.exception("处理桌面消息出错")
+            self.agent.say("⚠️ 内部出错了，已记日志。", room=event.room)
+        with self._state_lock:
+            self._save_state(self.agent, self.channel)
+        if event.room is None:
+            try:
+                self._update_directory()
+            except Exception:  # noqa: BLE001 — 目录是附属功能，绝不影响回话
+                log.exception("更新对话目录出错")
+        self.last_active = time.time()
+
     def idle_for_eviction(self) -> bool:
-        return not self.agent.busy() and time.time() - self.last_active > EVICT_SECONDS
+        return (not self.lanes.active() and not self.agent.busy()
+                and time.time() - self.last_active > EVICT_SECONDS)
 
 
 def _fail_pending(account_id: int, reason: str) -> None:
@@ -165,6 +223,8 @@ def _fail_pending(account_id: int, reason: str) -> None:
 
 def run_web_dispatcher(stop: threading.Event, *, api_base: str, **transports: Any) -> None:
     sessions: dict[int, WebSession] = {}
+    # 回答在线程池里生成：调度线程只管分发，账号之间、会话之间互不等待
+    executor = ThreadPoolExecutor(max_workers=WORKER_THREADS, thread_name_prefix="agent")
     while not stop.is_set():
         try:
             with SessionFactory() as db:
@@ -176,7 +236,7 @@ def run_web_dispatcher(stop: threading.Event, *, api_base: str, **transports: An
                     with SessionFactory() as db:
                         idle = get_bot_settings(db, account_id).idle_minutes
                     sessions[account_id] = WebSession(
-                        account_id, idle, api_base=api_base, stop=stop, **transports)
+                        account_id, idle, api_base=api_base, stop=stop, executor=executor, **transports)
                 except Exception as exc:  # noqa: BLE001
                     log.exception("账号 %s 的桌面 AI 控制起不来", account_id)
                     _fail_pending(account_id, f"AI 控制后台没能启动：{exc}")
@@ -187,6 +247,7 @@ def run_web_dispatcher(stop: threading.Event, *, api_base: str, **transports: An
         except Exception:  # noqa: BLE001 — 调度线程不能因为一次数据库抖动就死
             log.exception("桌面 AI 控制调度出错")
         stop.wait(LOOP_SECONDS)
+    executor.shutdown(wait=False, cancel_futures=True)
 
 
 __all__ = ["WebSession", "run_web_dispatcher"]
