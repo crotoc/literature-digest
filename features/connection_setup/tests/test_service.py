@@ -1,7 +1,7 @@
 import httpx
 import pytest
 
-from adapters.sources.pubmed_testing import efetch_xml
+from adapters.sources.tests.pubmed_xml import efetch_xml
 from domain.connections import ConnectionNotFound, create_connection, get_connection
 from features.connection_setup import (
     UnknownSource,
