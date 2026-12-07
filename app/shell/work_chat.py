@@ -9,23 +9,33 @@
 
 from __future__ import annotations
 
+from caps.blobstore import BlobStoreError
+from caps.pdftext import PdfTextError
 from domain.chat_threads import ChatThreadDTO, append_message, list_messages
 from domain.pdf_chunks import list_chunks_for_work
 from features.ai_chat import AiChatError, ask
 from features.ai_enrichment import NO_AI_PROFILE_ERROR, default_ai_profile_id, resolve_ai_profile
-from features.pdf_index import find_main_pdf_for_index, index_attachment
+from features.pdf_index import find_main_pdf_for_index, index_attachment, index_is_stale
 
 
 def ensure_indexed(session, work_id: int, *, store) -> bool:
-    """这篇有没有索引过的全文。没索引过且有主 PDF 就先索引一次。返回值是
-    "这篇聊天该不该用全文检索"：`False` 不代表不能聊，代表要退回标题/摘要。
+    """这篇有没有索引过的全文。没索引过、或主 PDF 比索引新（`index_is_stale`），
+    就（重新）索引一次。返回值是"这篇聊天该不该用全文检索"：`False` 不代表不能
+    聊，代表要退回标题/摘要。
+
+    主 PDF 读不出来（不是 PDF / 文件丢了）不抛：有旧索引就接着用，没有就退回
+    元信息——面板上会写明原因。
     """
-    if list_chunks_for_work(session, work_id):
+    indexed = bool(list_chunks_for_work(session, work_id))
+    if indexed and not index_is_stale(session, work_id):
         return True
     if find_main_pdf_for_index(session, work_id) is None:
-        return False
-    index_attachment(session, work_id, blob_store=store)
-    return True
+        return indexed
+    try:
+        result = index_attachment(session, work_id, blob_store=store)
+    except (PdfTextError, BlobStoreError):
+        return indexed
+    return result.chunk_count > 0
 
 
 def work_context(work) -> str | None:

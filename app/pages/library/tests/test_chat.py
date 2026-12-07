@@ -16,6 +16,7 @@ from app.shell.deps import ai_llm_transport as ai_llm_transport_dependency
 from app.shell.deps import blob_store as blob_store_dependency
 from app.shell.deps import db as db_dependency
 from domain.attachments import create_attachment
+from domain.pdf_chunks import list_chunks_for_work
 
 PASSWORD = "correct-horse-battery-staple"
 
@@ -519,3 +520,106 @@ def test_deleting_the_ai_control_room_deletes_the_shared_chat_too(client):
     assert client.post(f"/ai/rooms/{room.id}/delete").status_code == 200
     with pytest.raises(ChatThreadNotFound):
         get_thread(session, thread_id, account_id=1)
+
+
+# ── 索引状态 / 重建索引 / 换了主 PDF ───────────────────────────────────────
+
+
+def _session(client):
+    return next(client.app.dependency_overrides[db_dependency]())
+
+
+def _attach_main_bytes(client, *, library_id, work_id, data: bytes, content_type="application/pdf"):
+    digest = client.app.dependency_overrides[blob_store_dependency]().put(data).digest
+    session = _session(client)
+    create_attachment(
+        session, library_id=library_id, work_id=work_id, filename="paper.pdf",
+        digest=digest, size=len(data), role="main", content_type=content_type,
+    )
+    session.commit()
+
+
+def _indexed_text(client, work_id) -> str:
+    return " ".join(c.text for c in list_chunks_for_work(_session(client), work_id))
+
+
+def _paper(client, name):
+    _register(client, username=name, email=f"{name}@example.org")
+    return _library_id(client), _library_url(client), _import_sample(client)
+
+
+def test_reindex_button_rebuilds_and_reports_status(client):
+    library_id, library_url, work_id = _paper(client, "ri1")
+    _attach_main_pdf(client, library_id=library_id, work_id=work_id)
+
+    response = client.post(f"{library_url}works/{work_id}/chat/reindex")
+
+    assert response.status_code == 200
+    assert "索引已重建" in response.text
+    assert "已索引 1 页" in response.text and "重建索引" in response.text
+
+
+@pytest.mark.parametrize(
+    ("name", "data", "content_type", "message"),
+    [
+        ("ri2", None, None, "这篇还没有主附件"),
+        ("ri3", b"hello", "text/plain", "当前的主附件不是 PDF"),
+        ("ri4", b"<html>login</html>", "application/pdf", "内容不是有效的 PDF"),
+    ],
+)
+def test_reindex_without_a_usable_pdf_explains_why(client, name, data, content_type, message):
+    library_id, library_url, work_id = _paper(client, name)
+    if data is not None:
+        _attach_main_bytes(
+            client, library_id=library_id, work_id=work_id, data=data, content_type=content_type
+        )
+
+    response = client.post(f"{library_url}works/{work_id}/chat/reindex")
+
+    assert response.status_code == 200
+    assert message in response.text
+    assert "基于标题/摘要" in response.text
+
+
+def test_a_newer_main_pdf_is_reindexed_automatically(client):
+    library_id, library_url, work_id = _paper(client, "ri5")
+    _attach_main_pdf(client, library_id=library_id, work_id=work_id, text="old version")
+    client.get(f"{library_url}works/{work_id}/chat")
+    assert "old version" in _indexed_text(client, work_id)
+
+    _attach_main_pdf(client, library_id=library_id, work_id=work_id, text="new version")
+    client.get(f"{library_url}works/{work_id}/chat")
+
+    assert "new version" in _indexed_text(client, work_id)
+    assert "old version" not in _indexed_text(client, work_id)
+
+
+def test_a_broken_newer_main_pdf_keeps_the_old_index_and_says_so(client):
+    library_id, library_url, work_id = _paper(client, "ri6")
+    _attach_main_pdf(client, library_id=library_id, work_id=work_id, text="old version")
+    client.get(f"{library_url}works/{work_id}/chat")
+    _attach_main_bytes(client, library_id=library_id, work_id=work_id, data=b"<html></html>")
+
+    response = client.get(f"{library_url}works/{work_id}/chat")
+
+    assert response.status_code == 200
+    assert "现在用的还是旧索引" in response.text
+    assert "old version" in _indexed_text(client, work_id)
+
+
+def test_old_thread_sees_the_full_text_once_the_pdf_arrives(client):
+    """用户报的那个场景：先聊（没 PDF）→ 下载全文 → 回同一个会话问有没有全文。"""
+    library_id, library_url, work_id = _paper(client, "ri7")
+    _create_ai_profile(client)
+    created = client.post(f"{library_url}works/{work_id}/chat/threads")
+    thread_id = int(re.search(r"thread_id=(\d+)", str(created.url)).group(1))
+    url = f"{library_url}works/{work_id}/chat/threads/{thread_id}/messages?partial=1"
+    client.app.dependency_overrides[ai_llm_transport_dependency] = lambda: _answer_transport(
+        "根据标题和摘要来看……"
+    )
+    client.post(url, data={"question": "这篇讲了什么"})
+
+    _attach_main_pdf(client, library_id=library_id, work_id=work_id)
+    response = client.post(url, data={"question": "Do you have fulltext?"})
+
+    assert "Yes. The full-text PDF is indexed" in response.text

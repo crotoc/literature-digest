@@ -1,6 +1,7 @@
 import json
 
 import httpx
+import pytest
 
 from domain.chat_threads import append_message, list_messages
 from features.ai_chat import NO_CONTEXT_MESSAGE, NO_HITS_MESSAGE, ask
@@ -421,3 +422,95 @@ def test_multi_turn_llm_failure_is_retried_with_flattened_history(db, thread, in
                 work_context="标题：T", transport=httpx.MockTransport(handler), resolve=_FAKE_RESOLVE)
     assert reply.role == "assistant" and reply.content == "第二答"
     assert seen[0] > 1 and seen[-1] == 1           # 第一次多轮失败，重试是压平的单条
+
+
+# ── 全文状态：告诉模型有全文 / 问「有没有全文」/ 旧的「没有全文」回答 ──────────
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Do you have fulltext?", "do you have the full text now", "Can you read the PDF?",
+        "Is the full text available?", "有全文吗？", "你现在能看到全文了吗", "这篇有没有全文",
+        "全文索引好了吗", "能读到PDF吗",
+    ],
+)
+def test_availability_question_is_answered_from_the_index_without_llm(db, sectioned_thread, question):
+    result = _ask(db, sectioned_thread, question, transport=_boom_transport())
+
+    assert result.role == "assistant"
+    assert result.content.startswith(("Yes.", "有。"))
+    assert "3" in result.content and "methods" in result.content
+
+
+@pytest.mark.parametrize("question", ["Do you have fulltext?", "有全文吗"])
+def test_availability_question_without_full_text_says_no(db, thread, question):
+    result = _ask(
+        db, thread, question, transport=_boom_transport(), has_full_text=False, work_context="标题：T"
+    )
+
+    assert result.content.startswith(("No.", "没有。"))
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Does the full text mention apoptosis?", "Do you have the full text? Summarize the methods.",
+        "全文有没有提到凋亡", "总结一下全文", "看全文", "How about right now",
+        "Can you read the full text and summarize it?",
+    ],
+)
+def test_content_questions_are_not_mistaken_for_availability_questions(db, thread, question):
+    transport = _sequential_transport(_outline_reaction_json(answer="模型答的"))
+
+    assert _ask(db, thread, question, transport=transport).content == "模型答的"
+
+
+def test_both_llm_calls_are_told_the_full_text_is_indexed(db, sectioned_thread):
+    captured: list = []
+    transport = _sequential_transport(
+        _outline_reaction_json(need_sections=["methods"]), _answer_json("答案"), captured_bodies=captured
+    )
+
+    _ask(db, sectioned_thread, _NO_SHARED_TOKEN_QUESTION, transport=transport)
+
+    for body in captured:
+        system = body["messages"][0]["content"]
+        assert "全文已经索引好" in system
+        assert "3 个文本块" in system and "覆盖 3 页" in system and "methods" in system
+
+
+@pytest.mark.parametrize(
+    "old_answer",
+    [
+        "根据标题和摘要来看，讲的是认知韧性。",
+        "目前提供的材料里仍然没有全文。",
+        "No. I only have the bibliographic metadata, abstract, and section list.",
+        "Confirmed: no full text is available in the provided material.",
+    ],
+)
+def test_earlier_no_full_text_replies_are_marked_outdated_for_the_model_only(db, thread, old_answer):
+    append_message(db, thread.id, role="user", content="第一问")
+    append_message(db, thread.id, role="assistant", content=old_answer)
+    captured: list = []
+    transport = _sequential_transport(
+        _outline_reaction_json(search_keywords=["baicalin"]), _answer_json("答案"), captured_bodies=captured
+    )
+
+    _ask(db, thread, "confirm again", transport=transport)
+
+    for body in captured:
+        assert "已经过时" in body["messages"][-1]["content"]
+    stored = [m.content for m in list_messages(db, thread.id)]
+    assert stored == ["第一问", old_answer, "confirm again", "答案"]
+
+
+def test_no_outdated_note_when_history_never_denied_full_text(db, thread):
+    append_message(db, thread.id, role="user", content="第一问")
+    append_message(db, thread.id, role="assistant", content="用了配对 t 检验（见第2页）。")
+    captured: list = []
+    transport = _sequential_transport(_outline_reaction_json(answer="答"), captured_bodies=captured)
+
+    _ask(db, thread, "再说说", transport=transport)
+
+    assert "已经过时" not in captured[0]["messages"][-1]["content"]

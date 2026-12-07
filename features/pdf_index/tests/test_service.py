@@ -1,7 +1,12 @@
 from domain.attachments import delete_attachment
 from domain.pdf_chunks import list_chunks_for_work
 from domain.works import create_work
-from features.pdf_index import find_main_pdf_for_index, index_attachment, search_work
+from features.pdf_index import (
+    find_main_pdf_for_index,
+    index_attachment,
+    index_is_stale,
+    search_work,
+)
 from features.pdf_index.tests.conftest import attach_pdf as _attach_pdf
 from features.pdf_index.tests.conftest import make_pdf
 
@@ -106,3 +111,22 @@ def test_search_work_scopes_to_this_work_only(db, library_id, work_id, blob_stor
     hits = search_work(db, work_id, "shared")
     assert len(hits) == 1
     assert hits[0].work_id == work_id
+
+
+# ── index_is_stale ────────────────────────────────────────────────────────
+
+
+def test_index_is_stale_after_a_newer_main_pdf_is_attached(db, library_id, work_id, blob_store):
+    old = blob_store.put(make_pdf("old version")).digest
+    _attach_pdf(db, library_id=library_id, work_id=work_id, digest=old)
+    assert index_is_stale(db, work_id) is False  # 还没索引，谈不上过期
+
+    index_attachment(db, work_id, blob_store=blob_store)
+    assert index_is_stale(db, work_id) is False
+
+    new = blob_store.put(make_pdf("new version")).digest
+    _attach_pdf(db, library_id=library_id, work_id=work_id, digest=new)
+    assert index_is_stale(db, work_id) is True
+
+    index_attachment(db, work_id, blob_store=blob_store)
+    assert index_is_stale(db, work_id) is False

@@ -54,7 +54,7 @@
        下载不够，整个会话也要能导出）。 #}
     <div class="chat-grounding-badge {{ 'is-fulltext' if has_full_text else 'is-metadata' }}">
       <span>
-        {% if has_full_text %}📄 基于全文 PDF（{{ chunk_summary.total_chunks }} 块）{% else %}📝 基于标题/摘要（没有 PDF 全文）{% endif %}
+        {% if has_full_text %}📄 基于全文 PDF（{{ chunk_summary.total_chunks }} 块）· 已索引 {{ chunk_summary.pages }} 页{% else %}📝 基于标题/摘要（没有 PDF 全文）{% endif %}
         {% if chunk_summary %}
           {# 默认不展示明细，鼠标/焦点移上去才弹一张小表格——平时不占地方，
              想看的时候"一眼能看出来"（2026-11-20，用户的原话）。悬浮用纯
@@ -70,7 +70,13 @@
             </table>
           </span>
         {% endif %}
+        {% if index_problem %}<span class="chat-index-problem">{{ index_problem }}</span>{% endif %}
       </span>
+      <form method="post" class="d-inline" data-chat-nav
+            action="/l/{{ slug_and_id }}/works/{{ work.id }}/chat/reindex{% if active_thread %}?thread_id={{ active_thread.id }}{% endif %}">
+        <button type="submit" class="btn btn-sm btn-link p-0"
+                title="按当前的主 PDF 重新建立全文索引">重建索引</button>
+      </form>
       {% if active_thread %}
         <button type="button" class="chat-export-btn" data-chat-export
                 title="导出这个会话为 .md" aria-label="导出这个会话为 .md">⬇ 导出会话</button>
@@ -83,6 +89,9 @@
         {% endif %}
       {% endif %}
     </div>
+    {% if reindex_notice %}
+      <div class="alert alert-info m-2 py-1 px-2 small" role="status">{{ reindex_notice }}</div>
+    {% endif %}
     {% if not active_thread %}
       <div class="chat-empty-state">
         还没开始聊这篇。

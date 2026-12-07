@@ -20,7 +20,14 @@ from dataclasses import dataclass
 from caps.pdftext import PdfTextError, extract_chunks
 from domain.attachments import AttachmentDTO, list_attachments_for_work
 from domain.jobs import JobDTO, create_job, transition, update_counts
-from domain.pdf_chunks import ChunkInput, RetrievalHit, clear_index, index_work, search
+from domain.pdf_chunks import (
+    ChunkInput,
+    RetrievalHit,
+    clear_index,
+    index_work,
+    list_chunks_for_work,
+    search,
+)
 from infra.worker_wake import wake_worker
 
 #: 目前只有 PDF 能抽块。和 `features/pdf_reading.VIEWABLE_CONTENT_TYPES` 恰好
@@ -57,6 +64,21 @@ def find_main_pdf_for_index(db, work_id: int) -> AttachmentDTO | None:
         if attachment.role == "main" and attachment.content_type in INDEXABLE_CONTENT_TYPES:
             return attachment
     return None
+
+
+def index_is_stale(db, work_id: int) -> bool:
+    """现有索引是不是比当前主 PDF 还旧（= 不可能是从它抽出来的）。
+
+    块表不记来源附件/digest，只能比时间：主 PDF 附件晚于全部块才算过期。
+    **单向可靠**：把一个早就挂着的附件改设为 main（`set_main_attachment`）
+    看不出来，那种情况靠聊天面板的「重建索引」。没有索引/没有主 PDF 返回
+    `False`。
+    """
+    attachment = find_main_pdf_for_index(db, work_id)
+    if attachment is None:
+        return False
+    chunks = list_chunks_for_work(db, work_id)
+    return bool(chunks) and attachment.created_at > max(c.created_at for c in chunks)
 
 
 def index_attachment(db, work_id: int, *, blob_store) -> IndexResult:

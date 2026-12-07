@@ -35,6 +35,7 @@ from domain.pdf_chunks import (
     PdfChunkDTO,
     RetrievalHit,
     list_chunks_for_section,
+    list_chunks_for_work,
     list_sections_for_work,
     search,
 )
@@ -67,6 +68,111 @@ NO_CONTEXT_MESSAGE = (
     "这篇没有可用的全文索引，标题和摘要也拿不到，没法回答——"
     "先去补一下这篇的标题/摘要，或者挂一个主 PDF 附件再回来。"
 )
+
+# ── 全文状态：告诉模型「有全文」，并处理问「有没有全文」的问题 ────────────────
+#
+# 起因（2026-12-07 实际发生过）：第一步 `_route_via_outline` 只给章节名/元信息/
+# 问题，从没说过全文已经索引好，模型被问 "Do you have fulltext?" 就直接答
+# "No"；PDF 到位前那几句「没有全文」又留在历史里，带着后面的回答一起错。
+
+#: 整句匹配（不是 search）：只认「纯粹在问有没有全文」的短句。「全文有没有提到
+#: X」「Does the full text mention X」这类是正文问题，不能被截走。认不出的问法
+#: 靠 `_full_text_note` 让模型自己答对。
+_ZH_PAPER = r"(?:这篇(?:文章|论文|文献)?的?)?"
+_ZH_LEAD = rf"(?:请问|那么|那)?{_ZH_PAPER}(?:你)?(?:现在|目前)?(?:已经)?"
+_ZH_OBJECT = rf"{_ZH_PAPER}(?:全文|pdf(?:全文)?)"
+_EN_OBJECT = (
+    r"(?:the |a )?(?:full[ -]?text|full (?:paper|article)|pdf)(?: access)?"
+    r"(?: (?:of|for) (?:this|the) (?:paper|article|study))?"
+)
+_EN_TAIL = r"(?: (?:now|right now|yet|already))?"
+_AVAILABILITY_PATTERNS = tuple(
+    re.compile(p)
+    for p in (
+        rf"{_ZH_LEAD}(?:有没有|是否有|是否能看到|是否能读到|能不能看到|能不能看|能不能读到|能不能读)"
+        rf"{_ZH_OBJECT}了?(?:吗|呢)?",
+        rf"{_ZH_LEAD}(?:有|看到|看得到|能看到|能看|能读到|能读|读到|拿到|可以看到|可以读到)"
+        rf"{_ZH_OBJECT}了?(?:吗|么|嘛|没有|没)",
+        rf"(?:请问)?{_ZH_PAPER}(?:全文|pdf)(?:现在)?(?:索引(?:好|完)?|有|能用|可用|下载好)了?(?:吗|么|没有|没)",
+        rf"(?:(?:so|and|ok|okay)[, ]+)?(?:do|can|could) you (?:now )?(?:have|see|read|access|get)"
+        rf"(?: access to)? {_EN_OBJECT}{_EN_TAIL}",
+        rf"(?:(?:so|and|ok|okay)[, ]+)?have you (?:got|read|received) {_EN_OBJECT}{_EN_TAIL}",
+        rf"(?:(?:so|and|ok|okay)[, ]+)?is (?:the )?(?:full[ -]?text|pdf) "
+        rf"(?:available|indexed|there|loaded|ready){_EN_TAIL}",
+    )
+)
+
+#: 历史回答里「我没有全文」式的说法。只决定要不要在本轮多提醒一句，误判无害。
+_NO_FULL_TEXT_CLAIM_RE = re.compile(
+    r"(?:没有|无|未|缺少|拿不到|看不到)[^。！？\n]{0,12}(?:全文|正文|PDF)"
+    r"|(?:全文|正文)[^。！？\n]{0,12}(?:没有|未被|未)(?:索引|提供)"
+    r"|(?:根据|基于)(?:标题|元信息|摘要)"
+    r"|\bno full[ -]?text"
+    r"|(?:not|n't|cannot)\b[^.\n]{0,30}full[ -]?(?:text|paper)"
+    r"|full[ -]?text (?:is )?(?:not|un)"
+    r"|\bonly (?:have|see)\b[^.\n]{0,40}(?:metadata|abstract)",
+    re.IGNORECASE,
+)
+
+_OUTDATED_TURN_NOTE = (
+    "（系统注：本对话前面那些「没有全文／只能依据标题摘要」的回答已经过时，"
+    "这篇的全文现在已经索引好了，不要沿用那些说法。）\n\n"
+)
+
+
+def _is_availability_question(question: str) -> bool:
+    text = " ".join(question.lower().split()).rstrip("?？。.!！~ ")
+    if re.search(r"[\u4e00-\u9fff]", text):
+        text = text.replace(" ", "")
+    return any(p.fullmatch(text) for p in _AVAILABILITY_PATTERNS)
+
+
+def _index_status(db: Session, work_id: int) -> tuple[int, int, list[str]]:
+    """（文本块数, 有文字的页数, 识别出的章节名）。"""
+    chunks = list_chunks_for_work(db, work_id)
+    return len(chunks), len({c.page for c in chunks}), list_sections_for_work(db, work_id)
+
+
+def _full_text_note(db: Session, work_id: int) -> str:
+    """拼在两次 LLM 调用的 system 提示后面。没有任何块就返回空串。"""
+    chunk_count, page_count, sections = _index_status(db, work_id)
+    if not chunk_count:
+        return ""
+    return (
+        f"\n\n【全文状态】这篇文献的 PDF 全文已经索引好、可以查阅：{chunk_count} 个文本块，"
+        f"覆盖 {page_count} 页；识别出的章节：{'、'.join(sections) or '（无）'}。"
+        "你单次看到的只是目录或其中一部分正文，这不等于没有全文——绝对不要说"
+        "「没有全文」「只能看到摘要」「正文没有索引」。对话历史里的这类说法已经过时"
+        "或本来就是错的，以本状态为准。"
+    )
+
+
+def _availability_answer(db: Session, work_id: int, question: str, *, has_full_text: bool) -> str:
+    """「有没有全文」的确定性回答——这是系统自己知道的事实，不用问模型。"""
+    english = not re.search(r"[\u4e00-\u9fff]", question)
+    chunk_count, page_count, sections = _index_status(db, work_id) if has_full_text else (0, 0, [])
+    if not chunk_count:
+        if english:
+            return (
+                "No. There is no usable full-text index for this paper (no main PDF, or no text "
+                "could be extracted from it), so I can only use the title/abstract metadata."
+            )
+        return (
+            "没有。这篇目前没有可用的全文索引（没有主 PDF 附件，或这个 PDF 抽不出文字），"
+            "只能依据标题/摘要等元信息回答。"
+        )
+    if english:
+        listed = f" Sections detected: {', '.join(sections)}." if sections else ""
+        return (
+            f"Yes. The full-text PDF is indexed ({chunk_count} text chunks over {page_count} "
+            f"page(s)).{listed} Ask me anything about the body of the paper."
+        )
+    listed = f"识别出的章节：{'、'.join(sections)}。" if sections else ""
+    return (
+        f"有。这篇的全文 PDF 已经索引好了（{chunk_count} 个文本块，覆盖 {page_count} 页）。"
+        f"{listed}可以直接问正文内容。"
+    )
+
 
 _SYSTEM_PROMPT = (
     "你是一个帮用户理解某一篇学术文献的助手。你只能依据用户消息里提供的"
@@ -126,10 +232,11 @@ class _OutlineReaction(BaseModel):
 #: 和回答本身的 `_SYSTEM_PROMPT` 分开，省得同一次调用背两个任务、模型顾此
 #: 失彼。
 _OUTLINE_PROMPT = (
-    "你是一个帮用户在学术文献里定位内容的助手。下面会给你这篇文献识别出来的"
+    "你是一个帮用户在学术文献里定位内容的助手。这篇文献的全文已经索引好，你"
+    "这一步看到的只是目录和元信息，正文要靠下面的第2/3条去取——不要因为眼前"
+    "没有正文就说没有全文。下面会给你这篇文献识别出来的"
     "章节名字列表（可能是空的——这篇没识别出任何章节，这种情况下只能走第3"
-    "条）、可能还有文献元信息（标题/作者/期刊/年份/摘要，没有索引好的全文"
-    "时这是唯一的材料来源，但不管有没有全文都可能给你），以及用户的问题。"
+    "条）、可能还有文献元信息（标题/作者/期刊/年份/摘要），以及用户的问题。"
     "按下面的规则只回一个结构化结果，不要加任何多余的文字，几条规则可以"
     "同时命中，不是只能选一条：\n"
     "1）如果光看这份目录结构和/或文献元信息就能回答这个问题（比如问这篇"
@@ -238,6 +345,8 @@ def _route_via_outline(
     base_url: str | None,
     limit: int,
     work_context: str | None,
+    status_note: str,
+    turn_note: str,
     transport,
     resolve,
 ) -> tuple[str | None, list[RetrievalHit], list[PdfChunkDTO]]:
@@ -261,13 +370,13 @@ def _route_via_outline(
     sections = list_sections_for_work(db, work_id)
     section_note = f"章节列表：{', '.join(sections)}" if sections else "章节列表：（这篇没有识别出任何章节）"
     meta_note = f"文献元信息：\n{work_context}\n\n" if work_context else ""
-    outline_turn = f"{meta_note}{section_note}\n\n问题：{question}"
+    outline_turn = f"{turn_note}{meta_note}{section_note}\n\n问题：{question}"
     kwargs: dict[str, object] = {
         "response_model": _OutlineReaction,
         "messages": [*history, {"role": "user", "content": outline_turn}],
         "model": model,
         "api_key": api_key,
-        "system": _OUTLINE_PROMPT,
+        "system": _OUTLINE_PROMPT + status_note,
     }
     if base_url:
         kwargs["base_url"] = base_url
@@ -348,16 +457,32 @@ def ask(
       （标题都拿不到，几乎不会发生）就存一条 `NO_CONTEXT_MESSAGE`、不调
       LLM。
     几条分支最后都走同一段"拼历史+调模型+存助手消息"，不是几套平行实现。
+
+    例外：纯粹问「有没有全文」的短句（`_is_availability_question`）直接按索引
+    状态回答，不调 LLM。有全文时两次调用都带 `_full_text_note`；历史里出现过
+    「没有全文」的说法时，本轮消息前再加一句"已过时"——只改发给模型的内容，
+    不改存下来的历史。
     """
     prior_messages = list_messages(db, thread.id)
     append_message(db, thread.id, role="user", content=question)
     history = _history_for_llm(prior_messages, turns=history_turns)
 
+    if _is_availability_question(question):
+        answer = _availability_answer(db, thread.work_id, question, has_full_text=has_full_text)
+        return append_message(db, thread.id, role="assistant", content=answer, citations=[])
+
+    status_note = _full_text_note(db, thread.work_id) if has_full_text else ""
+    outdated = bool(status_note) and any(
+        m["role"] == "assistant" and _NO_FULL_TEXT_CLAIM_RE.search(m["content"]) for m in history
+    )
+    turn_note = _OUTDATED_TURN_NOTE if outdated else ""
+
     if has_full_text:
         direct_answer, keyword_hits, section_chunks = _route_via_outline(
             db, thread.work_id, question, history=history,
             provider=provider, model=model, api_key=api_key, base_url=base_url,
-            limit=limit, work_context=work_context, transport=transport, resolve=resolve,
+            limit=limit, work_context=work_context, status_note=status_note, turn_note=turn_note,
+            transport=transport, resolve=resolve,
         )
         if direct_answer is not None:
             answer = redact_text(direct_answer, policy=with_known_values([api_key]))
@@ -381,7 +506,7 @@ def ask(
                 f"按关键词挑出来的，可能有一部分和问题不太相关）：\n\n{block}"
             )
             citations += [{"page": c.page, "snippet": c.text[:200]} for c in section_chunks]
-        user_turn = "\n\n".join(parts) + f"\n\n问题：{question}"
+        user_turn = turn_note + "\n\n".join(parts) + f"\n\n问题：{question}"
     else:
         if not work_context:
             return append_message(db, thread.id, role="system", content=NO_CONTEXT_MESSAGE)
@@ -396,7 +521,7 @@ def ask(
         "messages": [*history, {"role": "user", "content": user_turn}],
         "model": model,
         "api_key": api_key,
-        "system": _SYSTEM_PROMPT,
+        "system": _SYSTEM_PROMPT + status_note,
     }
     if base_url:
         kwargs["base_url"] = base_url

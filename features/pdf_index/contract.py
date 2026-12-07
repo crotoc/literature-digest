@@ -11,6 +11,7 @@ from features.pdf_index.service import (
     enqueue_bulk_index,
     find_main_pdf_for_index,
     index_attachment,
+    index_is_stale,
     run_bulk_index_job,
     search_work,
 )
@@ -26,6 +27,7 @@ __all__ = [
     "enqueue_bulk_index",
     "find_main_pdf_for_index",
     "index_attachment",
+    "index_is_stale",
     "run_bulk_index_job",
     "search_work",
 ]

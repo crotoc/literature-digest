@@ -26,6 +26,9 @@
 不是从 PDF 正文猜的）两种情况下都会发给 `ask()`——有没有全文索引只影响
 "要不要再加检索材料"，不影响"元信息给不给"。面板上有一句话标出当前走的
 是哪种材料，不让用户猜。
+
+面板上的「重建索引」按钮（`/chat/reindex`）做完带一个结果代码跳回聊天页，
+文字在 `_REINDEX_NOTICES`，URL 里不放自由文本。
 """
 
 from __future__ import annotations
@@ -39,8 +42,11 @@ from app.shell.chat_rooms import drop_room_for_thread, ensure_room, rename_for_t
 from app.shell.deps import ai_llm_resolve, ai_llm_transport, blob_store, current_account, db
 from app.shell.templating import templates
 from app.shell.work_chat import chat_turn, ensure_indexed
+from caps.blobstore import BlobStoreError
+from caps.pdftext import PdfTextError
 from domain.accounts import AccountDTO
 from domain.ai_control import enable_telegram, get_room, post_agent_message
+from domain.attachments import list_attachments_for_work
 from domain.chat_threads import (
     ChatThreadDTO,
     ChatThreadNotFound,
@@ -52,6 +58,7 @@ from domain.chat_threads import (
     rename_thread,
 )
 from domain.pdf_chunks import list_chunks_for_work
+from features.pdf_index import find_main_pdf_for_index, index_attachment, index_is_stale
 
 router = APIRouter()
 
@@ -114,7 +121,40 @@ def _chunk_summary(session, work_id: int) -> dict:
         }
         for section in order
     ]
-    return {"total_chunks": len(chunks), "sections": sections}
+    return {"total_chunks": len(chunks), "pages": len({c.page for c in chunks}), "sections": sections}
+
+
+#: 「重建索引」的结果代码 → 给用户看的话。
+_REINDEX_NOTICES = {
+    "ok": "索引已重建。",
+    "empty": "这个 PDF 里抽不出文字（多半是扫描版或加密），没法建全文索引。",
+    "no_main": "没有主 PDF：这篇还没有主附件。先下载或上传 PDF 并设为主附件。",
+    "main_not_pdf": "没有主 PDF：当前的主附件不是 PDF。把 PDF 附件设为主附件再重建。",
+    "not_pdf": "重建失败：主附件的内容不是有效的 PDF（可能下载到的是网页）。换一个 PDF 再试。",
+    "missing": "重建失败：主 PDF 的文件读不到了。重新上传一次再试。",
+}
+
+
+def _missing_pdf_code(session, work_id: int) -> str | None:
+    """没有可索引的主 PDF 时说明是哪一种；有就返回 `None`。"""
+    if find_main_pdf_for_index(session, work_id) is not None:
+        return None
+    has_main = any(a.role == "main" for a in list_attachments_for_work(session, work_id))
+    return "main_not_pdf" if has_main else "no_main"
+
+
+def _index_problem(session, work_id: int, *, has_full_text: bool) -> str | None:
+    """面板上要不要在索引状态旁边多说一句。"""
+    if has_full_text:
+        if index_is_stale(session, work_id):
+            return "主 PDF 比索引新，但自动重建没成功，现在用的还是旧索引。"
+        return None
+    code = _missing_pdf_code(session, work_id)
+    if code == "no_main":
+        return "还没有主 PDF 附件。"
+    if code == "main_not_pdf":
+        return "主附件不是 PDF。"
+    return "有主 PDF，但没能建出索引（扫描版没有文字，或文件损坏）。"
 
 
 @router.get("/l/{slug_and_id}/works/{work_id}/chat", response_class=HTMLResponse)
@@ -124,6 +164,7 @@ def chat_view(
     request: Request,
     thread_id: int | None = Query(None),
     panel: bool = Query(False),
+    reindex: str | None = Query(None),
     account: AccountDTO | None = Depends(current_account),
     session=Depends(db),
     store=Depends(blob_store),
@@ -161,6 +202,8 @@ def chat_view(
             "work": work,
             "has_full_text": has_full_text,
             "chunk_summary": chunk_summary,
+            "index_problem": _index_problem(session, work_id, has_full_text=has_full_text),
+            "reindex_notice": _REINDEX_NOTICES.get(reindex),
             "threads": threads,
             "thread_labels": thread_labels,
             "active_thread": active_thread,
@@ -168,6 +211,37 @@ def chat_view(
             "telegram_handoff": _handoff_available(session, account.id),
         },
     )
+
+
+@router.post("/l/{slug_and_id}/works/{work_id}/chat/reindex")
+def reindex_work_route(
+    slug_and_id: str,
+    work_id: int,
+    thread_id: int | None = Query(None),
+    account: AccountDTO | None = Depends(current_account),
+    session=Depends(db),
+    store=Depends(blob_store),
+):
+    """按当前主 PDF 重建这一篇的索引。没有可用的主 PDF 时旧索引会被清掉
+    （`index_attachment` 的约定）；读文件失败则旧索引原样保留。"""
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+    library_id = _require_library(session, account.id, slug_and_id)
+    _require_work_in_library(session, library_id, work_id)
+
+    missing = _missing_pdf_code(session, work_id)
+    try:
+        result = index_attachment(session, work_id, blob_store=store)
+    except PdfTextError:
+        code = "not_pdf"
+    except BlobStoreError:
+        code = "missing"
+    else:
+        code = missing or ("ok" if result.chunk_count else "empty")
+
+    url = _chat_url(slug_and_id, work_id, thread_id=thread_id)
+    separator = "&" if "?" in url else "?"
+    return RedirectResponse(f"{url}{separator}reindex={code}", status_code=303)
 
 
 def _handoff_available(session, account_id: int) -> bool:
