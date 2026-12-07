@@ -2924,7 +2924,10 @@ def merge_tags_route(
         merge_tags(
             session, account_id=account.id, library_id=library_id, tag_ids=tag_ids, target_name=target_name
         )
-    except (TagNotFound, TagGroupingError, ValueError) as error_detail:
+    except TagNotFound as error_detail:
+        # 分库布局下别的库的标签在这个库里根本查不到，话要和单库时一样
+        return failed(f"标签不存在或不属于这个库：{error_detail}")
+    except (TagGroupingError, ValueError) as error_detail:
         return failed(str(error_detail))
     session.commit()
     if fragment:
@@ -3173,6 +3176,7 @@ def tag_proposal_result_route(
 
     library_id = job.library_id
     assert library_id is not None
+    bind_library(session, library_id)
 
     if job.status not in {"succeeded", "failed"}:
         pending_kind = (job.payload or {}).get("proposal_kind")
