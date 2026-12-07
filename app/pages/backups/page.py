@@ -1,0 +1,144 @@
+"""`/backups`：创建备份、备份记录（下载 / 查看口令 / 删除）、导入。"""
+
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+
+from app.shell import backups as service
+from app.shell.deps import current_account, db
+from app.shell.migration import AccountScopeError, MigrationError
+from app.shell.registry import NavItem
+from app.shell.templating import templates
+from caps.sealedstream import SealedStreamError
+from domain.accounts import AccountDTO
+from domain.backups import BackupNotFound, RevealLocked, get_record, list_records, note_download
+
+router = APIRouter()
+nav = NavItem(key="backups", label="备份与迁移", path="/backups", icon="download", order=40)
+
+TIER_LABELS = {
+    "settings": "设置（AI 连接、推送、模板、研究意图、定时任务）",
+    "library": "文献库数据（文献、标签、文件夹、笔记、点评、聊天记录）",
+    "files": "文献文件（PDF 等附件，体积最大）",
+}
+
+
+def _render(request: Request, session, account: AccountDTO, **extra) -> HTMLResponse:
+    context = {
+        "active_nav": "backups", "records": list_records(session, account_id=account.id),
+        "tier_labels": TIER_LABELS, "created": None, "revealed": None, "message": None, "error": None,
+        "preview": None,
+    }
+    context.update(extra)
+    return templates.TemplateResponse(request, "backups/index.html", context)
+
+
+def _message_for(exc: Exception) -> str:
+    if isinstance(exc, MigrationError | AccountScopeError | service.BackupError | SealedStreamError):
+        return str(exc)
+    raise exc
+
+
+@router.get("/backups", response_class=HTMLResponse)
+def backups_page(request: Request, account: AccountDTO | None = Depends(current_account), session=Depends(db)):
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+    return _render(request, session, account)
+
+
+@router.post("/backups/create", response_class=HTMLResponse)
+def create_backup_route(
+    request: Request,
+    tier_settings: str = Form(""), tier_library: str = Form(""), tier_files: str = Form(""),
+    include_secrets: str = Form(""), passphrase_mode: str = Form("auto"), own_passphrase: str = Form(""),
+    account: AccountDTO | None = Depends(current_account), session=Depends(db),
+):
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+    tiers = {t for t, on in (("settings", tier_settings), ("library", tier_library), ("files", tier_files)) if on}
+    try:
+        created = service.create_backup(
+            session, account, tiers=tiers, include_secrets=bool(include_secrets),
+            passphrase=own_passphrase if passphrase_mode == "own" else None)
+    except Exception as exc:  # noqa: BLE001 — 只把已知的业务错误转成提示，其余原样抛
+        session.rollback()
+        return _render(request, session, account, error=_message_for(exc))
+    session.commit()
+    return _render(request, session, account, created=created,
+                   message="备份已生成。" + ("请现在就把下面的口令另存一份。" if created.passphrase else ""))
+
+
+@router.get("/backups/{record_id}/download")
+def download_route(record_id: int, account: AccountDTO | None = Depends(current_account), session=Depends(db)):
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+    try:
+        record = get_record(session, account_id=account.id, record_id=record_id)
+        path = service.local_file(record)
+    except (BackupNotFound, service.BackupError):
+        return RedirectResponse("/backups", status_code=303)
+    note_download(session, account_id=account.id, record_id=record_id)
+    session.commit()
+    return FileResponse(path, media_type="application/octet-stream", filename=record.filename)
+
+
+@router.post("/backups/{record_id}/reveal", response_class=HTMLResponse)
+def reveal_route(
+    record_id: int, request: Request, password: str = Form(""),
+    account: AccountDTO | None = Depends(current_account), session=Depends(db),
+):
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+    try:
+        passphrase = service.reveal(session, account, record_id, password)
+    except BackupNotFound:
+        return RedirectResponse("/backups", status_code=303)
+    except RevealLocked as locked:
+        return _render(request, session, account, error=f"输错次数太多，已锁定到 {locked.until:%H:%M}（UTC）后再试。")
+    except service.BadPassword as bad:
+        return _render(request, session, account, error=str(bad))
+    session.commit()
+    return _render(request, session, account, revealed={"id": record_id, "passphrase": passphrase})
+
+
+@router.post("/backups/{record_id}/delete")
+def delete_route(record_id: int, account: AccountDTO | None = Depends(current_account), session=Depends(db)):
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+    try:
+        service.delete_backup(session, account.id, record_id)
+    except BackupNotFound:
+        pass
+    return RedirectResponse("/backups", status_code=303)
+
+
+@router.post("/backups/import/preview", response_class=HTMLResponse)
+def import_preview_route(
+    request: Request, file: UploadFile = File(...), passphrase: str = Form(""),
+    account: AccountDTO | None = Depends(current_account), session=Depends(db),
+):
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+    try:
+        token = service.stage_upload(account.id, file.file)
+        report = service.import_staged(session, account.id, token, passphrase, dry_run=True)
+    except Exception as exc:  # noqa: BLE001
+        session.rollback()
+        return _render(request, session, account, error=_message_for(exc))
+    return _render(request, session, account, preview={"token": token, "report": report})
+
+
+@router.post("/backups/import/confirm", response_class=HTMLResponse)
+def import_confirm_route(
+    request: Request, token: str = Form(""), passphrase: str = Form(""),
+    account: AccountDTO | None = Depends(current_account), session=Depends(db),
+):
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+    try:
+        report = service.import_staged(session, account.id, token, passphrase, dry_run=False)
+    except Exception as exc:  # noqa: BLE001
+        session.rollback()
+        return _render(request, session, account, error=_message_for(exc))
+    return _render(request, session, account, message="导入完成。", preview={"token": None, "report": report})

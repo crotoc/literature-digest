@@ -8,6 +8,7 @@ init_db() 必须在**所有** domain 的 models 被 import 之后调用，否则
 """
 
 import logging
+import os
 import sys
 import time
 import traceback
@@ -19,6 +20,7 @@ from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from infra.config import settings
+from infra.tenancy import KINDS, partition_of, tables_in
 
 log = logging.getLogger(__name__)
 
@@ -167,6 +169,29 @@ def _new_memory_engine():
     return engine
 
 
+def _split_memory_engines() -> dict:
+    """分库测试模式：三类库各一个独立内存引擎（和生产的多文件布局同构），每个只建属于自己的表。
+    跨分区的 SQL（一条语句 join 了两类库的表）在这个模式下会在执行时报「没有这张表」——
+    用它把全部这类查询抓出来（设计见 refs/v2-multitenant-storage-design.md 的 P1）。"""
+    engines = {}
+    for kind in KINDS:
+        engine = create_engine("sqlite:///:memory:", future=True,
+                               connect_args={"check_same_thread": False}, poolclass=StaticPool)
+        Base.metadata.create_all(engine, tables=tables_in(kind, Base.metadata))
+        engines[kind] = engine
+    return engines
+
+
+def _partitioned_sessionmaker(engines: dict) -> sessionmaker:
+    binds = {table: engines[partition_of(name)] for name, table in Base.metadata.tables.items()}
+    return sessionmaker(binds=binds, autoflush=False, expire_on_commit=False)
+
+
+def split_test_mode() -> bool:
+    """环境变量 `TEST_DB_SPLIT=1`：测试里的内存库改用分库布局。"""
+    return os.environ.get("TEST_DB_SPLIT") == "1"
+
+
 def new_memory_session() -> Session:
     """给 domain 模块单测用：每次调用一个全新的、与 `ENGINE` 完全独立的内存
     SQLite。不走 `.env` 的 `DATABASE_URL`，不会碰开发库，调用之间也互不可见。
@@ -175,7 +200,11 @@ def new_memory_session() -> Session:
     engine（前两轮"两套互不相通的 DB"的根因），不是禁止测试用独立的内存库；
     把这个口子开在本文件而不是各 `domain/<x>/tests/conftest.py` 里自己建，
     是为了让这条例外仍然只有一处。
+
+    `TEST_DB_SPLIT=1` 时返回的是**按分区绑定三个独立内存库**的 Session（见 `_split_memory_engines`）。
     """
+    if split_test_mode():
+        return _partitioned_sessionmaker(_split_memory_engines())()
     return sessionmaker(bind=_new_memory_engine(), autoflush=False, expire_on_commit=False)()
 
 
@@ -190,6 +219,20 @@ def new_memory_session_factory() -> sessionmaker:
     请求现造一个 Session，整个测试期间共用同一个底层 engine。
 
     和 `new_memory_session()` 共用同一个 `_new_memory_engine()`，没有在
-    本文件之外新开一个 create_engine 调用点。
+    本文件之外新开一个 create_engine 调用点。`TEST_DB_SPLIT=1` 时同样是分库布局。
     """
+    if split_test_mode():
+        return _partitioned_sessionmaker(_split_memory_engines())
     return sessionmaker(bind=_new_memory_engine(), autoflush=False, expire_on_commit=False)
+
+
+@contextmanager
+def session_for_url(url: str) -> Iterator[Session]:
+    """临时打开**另一个**数据库文件的 Session（迁移包里的快照、待导入的库），用完连引擎一起释放。
+    不是第二套应用数据库——只给迁移/备份这类要摆弄「别的库文件」的离线流程用（规则 6 的唯一出口）。"""
+    engine = create_engine(url, future=True)
+    try:
+        with Session(engine, autoflush=False, expire_on_commit=False) as session:
+            yield session
+    finally:
+        engine.dispose()

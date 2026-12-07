@@ -1,0 +1,111 @@
+"""`/backups`：登录门槛、创建（口令只显示一次）、查看口令需登录密码、下载、删除、预览→确认导入。"""
+
+import re
+
+import pytest
+
+from app.shell import backups as service
+from caps.secrets import derive_key
+
+PASSWORD = "correct-horse-battery-staple"
+
+
+@pytest.fixture(autouse=True)
+def isolated_paths(tmp_path, monkeypatch):
+    paths = service.Paths(
+        backups_dir=tmp_path / "backups", blob_root=tmp_path / "blobs",
+        secret_key=derive_key("page-test-instance-secret", salt="page-salt-1", purpose="connections"),
+        passphrase_key=derive_key("page-test-instance-secret", salt="page-salt-1", purpose="backup-passphrases"))
+    monkeypatch.setattr(service, "default_paths", lambda: paths)
+    return paths
+
+
+def _register(client, name):
+    client.cookies.clear()
+    response = client.post("/register", data={"username": name, "email": f"{name}@example.org",
+                                              "password": PASSWORD, "confirm_password": PASSWORD})
+    assert response.status_code in (200, 302, 303), response.text
+
+
+def _passphrase_from(html: str) -> str:
+    return re.search(r'id="bk-pass" readonly value="([^"]+)"', html).group(1)
+
+
+def test_anonymous_is_sent_to_login(client):
+    for method, path in (("get", "/backups"), ("post", "/backups/create"), ("get", "/backups/1/download"),
+                         ("post", "/backups/1/reveal"), ("post", "/backups/1/delete")):
+        assert getattr(client, method)(path, follow_redirects=False).headers["location"] == "/login"
+
+
+def test_create_shows_the_passphrase_once_and_lists_the_record(client):
+    _register(client, "alice")
+    created = client.post("/backups/create", data={"tier_settings": "1", "tier_library": "1"})
+    passphrase = _passphrase_from(created.text)
+    assert len(passphrase) == 29 and "另存一份" in created.text
+    again = client.get("/backups")
+    assert passphrase not in again.text and "输登录密码查看" in again.text and "文献库 + 设置" in again.text
+
+
+def test_nothing_selected_and_files_without_library_are_explained(client):
+    _register(client, "alice")
+    assert "至少要选一项" in client.post("/backups/create", data={}).text
+    assert "要同时导出文献库数据" in client.post("/backups/create", data={"tier_files": "1"}).text
+
+
+def test_reveal_needs_the_login_password(client):
+    _register(client, "alice")
+    passphrase = _passphrase_from(client.post("/backups/create", data={"tier_settings": "1"}).text)
+    wrong = client.post("/backups/1/reveal", data={"password": "not-my-password"})
+    assert passphrase not in wrong.text and "登录密码不对" in wrong.text
+    right = client.post("/backups/1/reveal", data={"password": PASSWORD})
+    assert passphrase in right.text
+    assert "上次查看" in client.get("/backups").text
+
+
+def test_user_chosen_passphrase_is_not_stored(client):
+    _register(client, "alice")
+    created = client.post("/backups/create", data={"tier_settings": "1", "passphrase_mode": "own",
+                                                   "own_passphrase": "my own long passphrase"})
+    assert 'id="bk-pass"' not in created.text and "你自己保管" in client.get("/backups").text
+    assert "至少 12" in client.post("/backups/create", data={"tier_settings": "1", "passphrase_mode": "own",
+                                                           "own_passphrase": "short"}).text
+
+
+def test_download_returns_the_encrypted_file_and_is_private(client):
+    _register(client, "alice")
+    client.post("/backups/create", data={"tier_settings": "1"})
+    got = client.get("/backups/1/download")
+    assert got.status_code == 200 and got.content.startswith(b"SMSEAL1\n")
+    assert "scholarmind-alice-" in got.headers["content-disposition"]
+    _register(client, "bob")
+    assert client.get("/backups/1/download", follow_redirects=False).headers["location"] == "/backups"
+
+
+def test_delete_removes_the_record_and_the_file(client, isolated_paths):
+    _register(client, "alice")
+    client.post("/backups/create", data={"tier_settings": "1"})
+    assert list((isolated_paths.backups_dir / "1").glob("*.smb"))
+    client.post("/backups/1/delete")
+    assert not list((isolated_paths.backups_dir / "1").glob("*.smb"))
+    assert "还没有备份" in client.get("/backups").text
+
+
+def test_preview_then_confirm_import_between_accounts(client):
+    _register(client, "alice")
+    passphrase = _passphrase_from(client.post("/backups/create", data={"tier_settings": "1", "tier_library": "1"}).text)
+    data = client.get("/backups/1/download").content
+    _register(client, "bob")
+    preview = client.post("/backups/import/preview", files={"file": ("b.smb", data)}, data={"passphrase": passphrase})
+    assert "预览" in preview.text
+    token = re.search(r'name="token" value="([0-9a-f]{32})"', preview.text).group(1)
+    wrong = client.post("/backups/import/confirm", data={"token": token, "passphrase": "wrong passphrase here"})
+    assert "口令不对" in wrong.text
+    done = client.post("/backups/import/confirm", data={"token": token, "passphrase": passphrase})
+    assert "导入完成" in done.text
+
+
+def test_import_refuses_garbage_and_wrong_passphrase(client):
+    _register(client, "alice")
+    bad = client.post("/backups/import/preview", files={"file": ("x.smb", b"not a bundle")},
+                      data={"passphrase": "whatever passphrase"})
+    assert "不是 ScholarMind 加密文件" in bad.text

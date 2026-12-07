@@ -228,6 +228,18 @@ def get_decrypted_secret(db: Session, connection_id: int, *, secret_key: str | l
     return decrypt(row.secret_ciphertext, key=secret_key)
 
 
+def rewrap_secrets(db: Session, *, from_key: str | list[str], to_key: str | list[str]) -> int:
+    """把**所有**连接的凭据从一把密钥换到另一把（迁移时：本机密钥 ⇄ 迁移包里的临时密钥）。
+    返回换了几条。任何一条解不开就整体抛 `caps.secrets.DecryptFailed`，一条都不改。
+    """
+    rows = list(db.scalars(select(Connection).where(Connection.secret_ciphertext.is_not(None))))
+    rewrapped = [(row, encrypt(decrypt(row.secret_ciphertext, key=from_key), key=to_key)) for row in rows]
+    for row, ciphertext in rewrapped:
+        row.secret_ciphertext = ciphertext
+    db.flush()
+    return len(rewrapped)
+
+
 def record_check_result(db: Session, connection_id: int, *, ok: bool, message: str) -> ConnectionDTO:
     """落一次"测试连接"的结果。实际怎么测是 `adapters/*.check()` 的知识，
     经 `caps/probe.run_check` 执行后，调用方把 `ProbeResult` 的

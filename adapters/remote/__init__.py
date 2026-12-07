@@ -1,6 +1,4 @@
-"""`caps.remotestore.RemoteStore` 的实现：本地目录、WebDAV。新增后端 = 加一个实现协议的模块。"""
+"""`caps.remotestore.RemoteStore` 的实现：`local`（本地目录）、`webdav`。新增后端 = 加一个模块。
 
-from adapters.remote.local import LocalDirStore
-from adapters.remote.webdav import WebDavStore
-
-__all__ = ["LocalDirStore", "WebDavStore"]
+刻意不在这里汇总 import：每个后端必须可以单独删掉而不影响其余（lint 规则 7）。
+"""

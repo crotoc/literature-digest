@@ -20,18 +20,27 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from app.bot.exe_client import ExeError
+from app.bot.memory import ListMemory
 from features.command_planner import Plan, PlannerError
+
+log = logging.getLogger(__name__)
 
 MAX_STEPS = 6
 DEFAULT_MAX_TEXT = 3800   # 单条消息字数上限；各通道用自己的（Discord 是 2000 等）
-RESULT_CHARS = 3500
-MEMORY_TURNS = 3
+RESULT_CHARS = 3500          # 备忘/摘要类短文本的截断长度（不是命令结果）
+RESULT_BUDGET = 12000        # 一条命令结果喂给 AI 的 JSON 字符预算；超了按**条数**截并告诉 AI 还有多少
+#: 对话记忆的预算（字符数，约等于 token 的 1.5–2 倍）。**上限的一半**就自动 compact：把早期对话
+#: 压成一份摘要，只留最近几轮原文。以前是固定只记最近 3 轮，所以上面问的下面就忘。
+CONTEXT_LIMIT_CHARS = 60000
+KEEP_RECENT_TURNS = 6
+MECHANICAL_SUMMARY_CHARS = 3000       # 没有可用的 AI 压缩时，机械摘要的长度上限
 PENDING_TTL_SECONDS = 600
 WATCH_INTERVAL_SECONDS = 8
 WATCH_MAX_AGE_SECONDS = 6 * 3600
@@ -91,6 +100,72 @@ class ChatMode:
     last_activity: float
 
 
+def _compact_authors(authors: list) -> str:
+    names = []
+    for person in authors[:3]:
+        if isinstance(person, dict):
+            initial = (person.get("given") or "")[:1]
+            name = person.get("literal") or " ".join(x for x in (person.get("family"), initial) if x)
+        else:
+            name = str(person)
+        if name:
+            names.append(name)
+    return ", ".join(names) + (f" 等{len(authors)}人" if len(authors) > 3 else "")
+
+
+def _compact(value):
+    """给 AI 看的精简视图：作者结构压成「Zhao Q, Li W 等5人」，去掉空值。REST 本身不受影响（完整）。"""
+    if isinstance(value, dict):
+        out = {}
+        for key, item in value.items():
+            if item in (None, "", [], {}):
+                continue
+            if key == "authors" and isinstance(item, list):
+                out[key] = _compact_authors(item)
+            else:
+                out[key] = _compact(item)
+        return out
+    if isinstance(value, list):
+        return [_compact(item) for item in value]
+    return value
+
+
+def shape_result(cmd: str, result, budget: int = RESULT_BUDGET) -> str:
+    """命令结果 → 喂给 AI 的 JSON 文本。
+
+    **不按字符硬砍**（那会让 AI 看不到后面的条目、还不知道有没有看全）：
+    列表（`[...]` 或带 `items` 的结果）按条数截，截的时候明说「共 N 条，已给前 M 条」和怎么取剩下的；
+    其他超长内容才截字符，同样带说明。
+    """
+    compact = _compact(result)
+    text = json.dumps(compact, ensure_ascii=False, default=str)
+    if len(text) <= budget:
+        return text
+    if isinstance(compact, list):
+        container, items, key = None, compact, None
+    elif isinstance(compact, dict) and isinstance(compact.get("items"), list):
+        container, items, key = compact, compact["items"], "items"
+    else:
+        return text[:budget] + f"…（结果太长，只给了前 {budget} 个字符；需要具体内容请换更精确的命令或条件重新查）"
+    total = (compact.get("total") if isinstance(compact, dict) else None) or len(items)
+    kept: list = []
+    for item in items:
+        trial = {**{k: v for k, v in (container or {}).items() if k != key}, "items": kept + [item]} \
+            if container is not None else kept + [item]
+        if len(json.dumps(trial, ensure_ascii=False, default=str)) > budget - 300 and kept:
+            break
+        kept.append(item)
+    paged = isinstance(compact, dict) and "page" in compact and "limit" in compact
+    note = f"共 {total} 条，这里只给了前 {len(kept)} 条（结果太长）。"
+    if paged:
+        note += f"其余用同一条命令加 page={compact['page'] + 1} 继续取，直到取全或够用；不要把没看到的当成不存在。"
+    else:
+        note += "没给的那部分不是不存在；需要的话用更具体的条件缩小范围再查。"
+    shown = ({**{k: v for k, v in container.items() if k != key}, "items": kept}
+             if container is not None else {"items": kept})
+    return json.dumps({**shown, "_shown": len(kept), "_total": total, "_note": note}, ensure_ascii=False, default=str)
+
+
 def _clip(text: str, limit: int = RESULT_CHARS) -> str:
     return text if len(text) <= limit else text[:limit] + "…（已截断）"
 
@@ -117,6 +192,8 @@ class Agent:
         room_link: Callable[[int], str | None] | None = None,
         room_destination: int | None = None,
         room_bound: Callable[[int, int], None] | None = None,
+        memory=None, summarizer: Callable[[str, str], str] | None = None,
+        context_limit: int = CONTEXT_LIMIT_CHARS,
     ) -> None:
         """`command_room`：命令话题 id（开了话题的群）；None = 普通频道/不分话题。
         `open_room`/`close_room`：给了就是「每场聊文献自动开一个话题、聊完关掉」模式；
@@ -140,7 +217,9 @@ class Agent:
         self.room: int | None = command_room   # 此刻正在处理哪个话题的消息
         self.pending: dict[str, _Pending] = {}
         self.watches: list[_Watch] = []
-        self.memory: list[tuple[str, str]] = []
+        self.memory = memory if memory is not None else ListMemory()
+        self.summarizer = summarizer              # (已有摘要, 要并入的新对话) → 新摘要；没有就用机械摘要
+        self.context_limit = context_limit
         self._commands: list[dict] | None = None
 
     @property
@@ -231,10 +310,21 @@ class Agent:
         return {c["name"]: c.get("level", "write") for c in self._planner_commands()}
 
     def _history_messages(self) -> list[dict]:
+        """压缩摘要（如果有）+ 摘要没覆盖到的各轮原文，总量不超过上限（超了丢最早的）。"""
+        budget = self.context_limit - len(self.memory.summary)
+        kept = []
+        for turn in reversed(self.memory.turns):
+            budget -= len(turn.user) + len(turn.note)
+            if budget < 0 and kept:
+                break
+            kept.append(turn)
         out: list[dict] = []
-        for user, assistant in self.memory[-MEMORY_TURNS:]:
-            out.append({"role": "user", "content": user})
-            out.append({"role": "assistant", "content": assistant})
+        if self.memory.summary:
+            out.append({"role": "user", "content": "[对话摘要] 更早的对话已压缩，要点如下：\n" + self.memory.summary})
+            out.append({"role": "assistant", "content": "（已读取早期对话摘要）"})
+        for turn in reversed(kept):
+            out.append({"role": "user", "content": turn.user})
+            out.append({"role": "assistant", "content": turn.note})
         return out
 
     def _run_planner(self, text: str) -> None:
@@ -303,16 +393,39 @@ class Agent:
         if error is not None:
             line = f"[命令结果] {cmd} 失败：{error}"
         else:
-            shown = json.dumps(result, ensure_ascii=False, default=str)
+            shown = shape_result(cmd, result)
             extra = f"（排队任务 job_id={job_id}，完成后会自动通知用户）" if job_id else ""
-            line = f"[命令结果] {cmd} 成功{extra}：{_clip(shown)}"
+            line = f"[命令结果] {cmd} 成功{extra}：{shown}"
         log.append(_clip(f"{cmd} {json.dumps(params, ensure_ascii=False)} → {line[:300]}", 400))
         messages.append({"role": "user", "content": line})
 
     def _remember(self, user_text: str, say: str, log: list[str]) -> None:
         note = say + (("\n（本轮执行：" + "；".join(log[-4:]) + "）") if log else "")
-        self.memory.append((user_text, _clip(note, 1200)))
-        del self.memory[:-MEMORY_TURNS * 2]
+        self.memory.append(user_text, _clip(note, 1200))
+        self._maybe_compact()
+
+    def _memory_chars(self) -> int:
+        return len(self.memory.summary) + sum(len(t.user) + len(t.note) for t in self.memory.turns)
+
+    def _maybe_compact(self) -> None:
+        """记忆用量到上限的一半就压缩：早期各轮并成一份摘要，只留最近 `KEEP_RECENT_TURNS` 轮原文。
+        AI 压缩失败/没有 AI 时退化成机械摘要——绝不因为压缩失败卡住用户的下一句话。"""
+        turns = self.memory.turns
+        if self._memory_chars() <= self.context_limit // 2 or len(turns) <= KEEP_RECENT_TURNS:
+            return
+        old = turns[:-KEEP_RECENT_TURNS]
+        dialogue = "\n".join(f"用户：{t.user}\n机器人：{t.note}" for t in old)
+        summary = None
+        if self.summarizer is not None:
+            try:
+                summary = (self.summarizer(self.memory.summary, dialogue) or "").strip() or None
+            except Exception:  # noqa: BLE001 — 压缩失败不影响对话
+                log.warning("对话压缩失败，改用机械摘要", exc_info=True)
+        if summary is None:
+            lines = [f"- 用户：{_clip(t.user, 80)} → {_clip((t.note.splitlines() or [''])[0], 120)}" for t in old]
+            summary = (self.memory.summary + "\n" if self.memory.summary else "") + "\n".join(lines)
+            summary = summary[-MECHANICAL_SUMMARY_CHARS:]
+        self.memory.fold(summary, len(old))
 
     # ── 排队任务观察 ─────────────────────────────────────────────────────
 
@@ -464,7 +577,8 @@ class Agent:
             self.say(f"✅ 聊天《{chat.title}》已结束，摘要已写入备注。", room=self.command_room)
         self._close(room)
         done = f"聊天已结束并写入备注。摘要：{result['summary']}"
-        self.memory.append((f"（聊完了《{chat.title}》）", _clip(done, 600)))
+        self.memory.append(f"（聊完了《{chat.title}》）", _clip(done, 600))
+        self._maybe_compact()
 
     def _close(self, room: int | None) -> None:
         """话题模式下聊完关掉那个话题（保留历史，不能再发消息）。关不掉不影响收尾。"""

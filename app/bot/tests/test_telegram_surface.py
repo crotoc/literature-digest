@@ -289,6 +289,7 @@ def _agent(factory, monkeypatch, tmp_path, exe, *plans):
     monkeypatch.setattr(web_runner, "SessionFactory", factory)
     from app.bot.channels import web as web_channel
     monkeypatch.setattr(web_channel, "SessionFactory", factory)
+    monkeypatch.setattr("app.bot.memory.SessionFactory", factory)
     monkeypatch.setattr("app.bot.runner.state_dir", lambda: tmp_path)
     return WebSession(ACCOUNT, 30, api_base="x", stop=threading.Event(), exe=exe, planner=Script(*plans),
                       mirror_lookup=lambda: MirrorTarget(3, True))

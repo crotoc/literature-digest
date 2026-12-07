@@ -77,6 +77,12 @@
     if (seen[m.id]) { return null; }
     seen[m.id] = true;
     var box = document.createElement('div'); box.className = 'aic-msg ' + m.direction; box.dataset.id = m.id;
+    if (m.kind === 'summary') {      // 早期对话压成的摘要：可见、默认收起
+      var det = document.createElement('details'); det.className = 'aic-from';
+      var sum = document.createElement('summary'); sum.textContent = '🗜 早期对话已压缩为摘要（点开看）'; det.appendChild(sum);
+      var pre = document.createElement('div'); pre.className = 'aic-bubble'; pre.textContent = m.body; det.appendChild(pre);
+      box.appendChild(det); return box;
+    }
     if (m.origin === 'telegram' || (m.origin === 'web' && telegramOn())) {
       var tag = document.createElement('div'); tag.className = 'aic-from';
       tag.textContent = m.origin === 'telegram' ? '📱 来自 Telegram' : '🖥 桌面'; box.appendChild(tag);

@@ -9,7 +9,7 @@ import json
 from dataclasses import dataclass
 from datetime import datetime
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from domain.ai_control.models import AiControlMessage, AiControlRoom
@@ -264,6 +264,7 @@ def list_messages(
     _own_room(db, account_id, room_id)
     stmt = select(AiControlMessage).where(
         AiControlMessage.account_id == account_id, AiControlMessage.id > after_id,
+        AiControlMessage.kind != "note",                      # 机器人的记忆条目不在界面上显示
         AiControlMessage.room_id.is_(None) if room_id is None else AiControlMessage.room_id == room_id,
     ).order_by(AiControlMessage.id).limit(limit)
     return [_message_dto(r) for r in db.scalars(stmt)]
@@ -276,7 +277,7 @@ def list_recent(
     打开页面只取最新一页，命令栏用几个月后也不会一次读全部历史。"""
     _own_room(db, account_id, room_id)
     stmt = select(AiControlMessage).where(
-        AiControlMessage.account_id == account_id,
+        AiControlMessage.account_id == account_id, AiControlMessage.kind != "note",
         AiControlMessage.room_id.is_(None) if room_id is None else AiControlMessage.room_id == room_id)
     if before_id is not None:
         stmt = stmt.where(AiControlMessage.id < before_id)
@@ -407,3 +408,68 @@ def mark_topic_closed(db: Session, *, account_id: int, room_id: int) -> None:
     _own_room(db, account_id, room_id)
     db.get(AiControlRoom, room_id).telegram_state = "closed"
     db.flush()
+
+
+# ── 命令机器人的对话记忆（记在命令栏这一栏里，重启/闲置回收后不丢）─────────────────
+#
+# 记忆条目 `kind="note"`：一轮对话（用户的话 + 机器人这一轮做了什么的备忘），**不在界面上显示**；
+# 压缩摘要 `kind="summary"`：早期对话被压成的一份摘要，**界面可见**（压缩不静默丢信息），`ref_id` 是
+# 它覆盖到哪条记忆（含）。两者都标成「已镜像」，不会发到 Telegram。
+
+def _memory_row(db: Session, *, account_id: int, kind: str, body: str, ref_id: int | None = None):
+    row = AiControlMessage(
+        account_id=account_id, room_id=None, direction="out", kind=kind, body=body, handled=True,
+        origin="agent", tg_sent=True, tg_buttons_cleared=True, ref_id=ref_id)
+    db.add(row)
+    db.flush()
+    return row
+
+
+def post_memory_turn(db: Session, *, account_id: int, user_text: str, note: str) -> int:
+    row = _memory_row(db, account_id=account_id, kind="note",
+                      body=json.dumps({"user": user_text, "note": note}, ensure_ascii=False))
+    return row.id
+
+
+def post_memory_summary(db: Session, *, account_id: int, summary: str, covers_through: int) -> int:
+    return _memory_row(db, account_id=account_id, kind="summary", body=summary, ref_id=covers_through).id
+
+
+def load_memory(db: Session, *, account_id: int) -> tuple[str, list[tuple[int, str, str]]]:
+    """(最新的压缩摘要, [(记忆 id, 用户的话, 备忘)])——只含摘要没覆盖到的记忆，按先后。"""
+    base = select(AiControlMessage).where(AiControlMessage.account_id == account_id,
+                                          AiControlMessage.room_id.is_(None))
+    summary_row = db.scalars(base.where(AiControlMessage.kind == "summary")
+                             .order_by(AiControlMessage.id.desc()).limit(1)).first()
+    covered = (summary_row.ref_id or 0) if summary_row else 0
+    rows = db.scalars(base.where(AiControlMessage.kind == "note", AiControlMessage.id > covered)
+                      .order_by(AiControlMessage.id)).all()
+    turns = []
+    for row in rows:
+        try:
+            data = json.loads(row.body)
+            turns.append((row.id, str(data.get("user", "")), str(data.get("note", ""))))
+        except ValueError:
+            continue
+    return (summary_row.body if summary_row else ""), turns
+
+
+def search_history(
+    db: Session, *, account_id: int, query: str | None = None, room_id: int | None = None,
+    all_rooms: bool = False, before_id: int | None = None, limit: int = 20,
+) -> tuple[list[MessageDTO], int]:
+    """查这个账号的对话记录（给机器人的 `history` 命令用）：用户说的、机器人回的、压缩摘要；
+    不含按钮回调和记忆条目。按时间**倒序**（最新的在前），返回 (本页, 满足条件的总数)。"""
+    stmt = select(AiControlMessage).where(
+        AiControlMessage.account_id == account_id, AiControlMessage.kind.in_(("text", "summary")))
+    if not all_rooms:
+        stmt = stmt.where(AiControlMessage.room_id.is_(None) if room_id is None
+                          else AiControlMessage.room_id == room_id)
+    if query:
+        escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        stmt = stmt.where(AiControlMessage.body.ilike(f"%{escaped}%", escape="\\"))
+    total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
+    if before_id is not None:
+        stmt = stmt.where(AiControlMessage.id < before_id)
+    rows = db.scalars(stmt.order_by(AiControlMessage.id.desc()).limit(limit)).all()
+    return [_message_dto(r) for r in rows], total

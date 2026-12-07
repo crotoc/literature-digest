@@ -20,6 +20,7 @@ from app.bot.agent import Agent, ChatMode
 from app.bot.channels import ChannelError, WebChannel
 from app.bot.config import BotConfig, get_bot_settings
 from app.bot.exe_client import ExeClient
+from app.bot.memory import DbMemory
 from app.bot.runner import AccountBot, ensure_api_token
 from domain.ai_control import RoomNotFound, accounts_with_pending, claim_pending, get_room, post_agent_message
 from infra.db import SessionFactory
@@ -45,6 +46,10 @@ class WebSession(AccountBot):
             exe = ExeClient(self.api_base, token, transport=self.exe_transport)
         self.agent: Agent = self._make_agent(exe, self.channel, self._load_state(self.channel))
         self.last_active = time.time()
+
+    def _memory(self):
+        """记在命令栏这一栏的消息表里：桌面和 Telegram 同一个 Agent、同一份记忆，重启和闲置回收都不丢。"""
+        return DbMemory(self.config.account_id)
 
     def _adopt_room(self, room_id: int | None) -> None:
         """这场会话绑着「聊文献」会话、但 Agent 还不知道（文献库面板建的、或 Agent 重建后状态文件里没有）：

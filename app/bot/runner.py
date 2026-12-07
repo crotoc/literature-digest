@@ -20,9 +20,10 @@ from app.bot.agent import Agent, ChatMode
 from app.bot.channels import Channel, Event
 from app.bot.config import BotConfig, load_active_configs
 from app.bot.exe_client import ExeClient
+from app.bot.memory import ListMemory
 from domain.accounts import create_api_token, list_api_tokens, revoke_api_token
 from features.ai_enrichment import NO_AI_PROFILE_ERROR, default_ai_profile_id, resolve_ai_profile
-from features.command_planner import PlannerError, plan_command
+from features.command_planner import PlannerError, plan_command, summarize_dialogue
 from infra.config import settings
 from infra.db import SessionFactory
 
@@ -111,6 +112,10 @@ class AccountBot:
 
     # ── 组装 ────────────────────────────────────────────────────────────
 
+    def _memory(self):
+        """对话记忆。基类用进程内的；真正托管 Agent 的 `WebSession` 换成记在数据库里的（重启不丢）。"""
+        return ListMemory()
+
     def _planner(self):
         if self.planner_override is not None:
             return self.planner_override
@@ -129,6 +134,22 @@ class AccountBot:
 
         return plan
 
+    def _summarizer(self):
+        """对话压缩用的 AI：和规划器同一个默认 AI 连接。没配连接/调用失败由 Agent 退化成机械摘要。"""
+        account_id = self.config.account_id
+
+        def summarize(prior: str, text: str) -> str:
+            with SessionFactory() as db:
+                connection_id = default_ai_profile_id(db, account_id=account_id)
+                if connection_id is None:
+                    raise PlannerError(NO_AI_PROFILE_ERROR)
+                provider, model, base_url, api_key = resolve_ai_profile(db, connection_id)
+            return summarize_dialogue(
+                prior, text, provider=provider, model=model, api_key=api_key, base_url=base_url,
+                transport=self.ai_transport, resolve=self.ai_resolve)
+
+        return summarize
+
     def _make_agent(self, exe, channel: Channel, chats=None) -> Agent:
         """通道支持分房间（Telegram 开了话题的群）→ 每场聊文献自动开一个房间、聊完关掉；
         否则单通道聊天。"""
@@ -142,6 +163,7 @@ class AccountBot:
             # 话题开在哪个目的地要记下来才删得掉；没有目的地概念的通道（桌面页）不记
             room_destination=getattr(channel, "room_destination", self.config.destination_id) if rooms else None,
             room_bound=getattr(channel, "bind_room", None) if rooms else None,
+            memory=self._memory(), summarizer=self._summarizer(),
         )
 
     def _handle(self, agent: Agent, channel: Channel, event: Event) -> None:

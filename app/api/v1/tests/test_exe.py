@@ -13,6 +13,7 @@ import httpx
 
 from app.api.v1.tests.helpers import make_folder, record, register, setup
 from app.shell.deps import ai_llm_transport as ai_llm_transport_dependency
+from app.shell.deps import db as db_dependency_for_history
 from app.shell.deps import telegram_transport as telegram_transport_dependency
 
 CMDS = {"import", "ls", "dirs", "libs", "tags", "job",
@@ -20,7 +21,8 @@ CMDS = {"import", "ls", "dirs", "libs", "tags", "job",
         "rm", "restore", "purge", "refresh", "fulltext", "review", "index", "merge",
         "cite", "export", "note", "note-set", "rename-files",
         "proxy-test", "mail-test", "intents", "mkintent", "discover", "mktopic", "dests", "route", "dups", "dismiss",
-        "chat", "chatend", "chatroom", "rooms", "rooms-rm", "chattag", "aitag"}
+        "chat", "chatend", "chatroom", "rooms", "rooms-rm", "chattag", "aitag",
+        "backup", "backups", "backup-file", "backup-import", "backup-rm", "history", "chats", "chat-log"}
 
 
 def _post(client, token, params):
@@ -1883,7 +1885,7 @@ def test_help_gives_every_cmd_a_level_derived_from_writes_and_confirm(client, mo
     listed = {row["name"]: row for row in _get(client, token).json()["result"]["commands"]}
     assert all(row["level"] in ("read", "write", "irreversible") for row in listed.values())
     assert {n for n, r in listed.items() if r["level"] == "irreversible"} == {
-        "rmdir", "purge", "rename-files", "merge", "rooms-rm"}
+        "rmdir", "purge", "rename-files", "merge", "rooms-rm", "backup-import", "backup-rm"}
     assert listed["ls"]["level"] == "read" and listed["import"]["level"] == "write"
     assert listed["chat"]["level"] == "write" and listed["chattag"]["level"] == "write"
     for row in listed.values():  # 不另存一份：level 和 writes/needs_confirm 永远对得上
@@ -2238,3 +2240,54 @@ def test_chatroom_unknown_thread_is_404(client, monkeypatch):
     token, _url, _lib = setup(client, monkeypatch, username="rm6")
     response = _post(client, token, {"cmd": "chatroom", "thread_id": 999, "room": 1, "destination": 1})
     assert response.status_code == 404
+
+
+# ── cmd: history ───────────────────────────────────────────────────────────
+
+
+def test_history_reads_only_my_own_conversation(client, monkeypatch):
+    from domain.ai_control import post_agent_message, post_user_text
+    token, _url, _lib = setup(client, monkeypatch, username="hist1")
+    session = next(client.app.dependency_overrides[db_dependency_for_history]())
+    post_user_text(session, account_id=1, room_id=None, text="帮我查阿尔茨海默的文献")
+    post_agent_message(session, account_id=1, room_id=None, text="找到 21 篇")
+    session.commit()
+    body = _get(client, token, {"cmd": "history", "q": "阿尔茨海默"}).json()["result"]
+    assert body["total"] == 1 and body["items"][0]["who"] == "用户"
+    assert _get(client, token, {"cmd": "history"}).json()["result"]["total"] == 2
+    assert _get(client, token, {"cmd": "history", "limit": 1}).json()["result"]["next_before"] is not None
+    register(client, username="hist2", email="hist2@example.org")
+    from app.api.v1.tests.helpers import api_token
+    assert _get(client, api_token(client), {"cmd": "history"}).json()["result"]["total"] == 0
+
+
+# ── cmd: chats / chat-log ──────────────────────────────────────────────────
+
+
+def test_paper_chats_can_be_listed_searched_and_read(client, monkeypatch):
+    from domain.chat_threads import append_message, create_thread
+    from domain.works import create_work
+    token, _url, library_id = setup(client, monkeypatch, username="cl1")
+    session = next(client.app.dependency_overrides[db_dependency_for_history]())
+    work = create_work(session, library_id=library_id, title="Cognitive Resilience Paper")
+    other = create_work(session, library_id=library_id, title="Unrelated Paper")
+    t1 = create_thread(session, work_id=work.id, account_id=1)
+    append_message(session, t1.id, role="user", content="主要结果是什么")
+    append_message(session, t1.id, role="assistant", content="发现了 12 个韧性相关基因", citations=[{"page": 3}])
+    t2 = create_thread(session, work_id=other.id, account_id=1)
+    append_message(session, t2.id, role="user", content="随便问问")
+    session.commit()
+
+    listed = _get(client, token, {"cmd": "chats"}).json()["result"]
+    assert listed["total"] == 2 and {i["paper"] for i in listed["items"]} == {work.title, other.title}
+    one = _get(client, token, {"cmd": "chats", "term": work.title}).json()["result"]
+    assert [i["thread_id"] for i in one["items"]] == [t1.id] and one["items"][0]["title"] == "主要结果是什么"
+    found = _get(client, token, {"cmd": "chats", "q": "韧性"}).json()["result"]
+    assert [i["thread_id"] for i in found["items"]] == [t1.id] and "韧性" in found["items"][0]["matches"][0]["text"]
+    log = _get(client, token, {"cmd": "chat-log", "thread_id": t1.id}).json()["result"]
+    assert [m["who"] for m in log["items"]] == ["user", "assistant"] and log["items"][1]["pages"] == [3]
+    register(client, username="cl2", email="cl2@example.org")
+    from app.api.v1.tests.helpers import api_token
+    stranger = api_token(client)
+    assert _get(client, stranger, {"cmd": "chat-log", "thread_id": t1.id}).status_code == 404
+    assert _get(client, stranger, {"cmd": "chats"}).json()["result"]["total"] == 0

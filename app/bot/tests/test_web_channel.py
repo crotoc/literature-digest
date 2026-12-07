@@ -56,6 +56,7 @@ def factory(monkeypatch):
     Base.metadata.create_all(f.kw["bind"])
     monkeypatch.setattr(web_channel, "SessionFactory", f)
     monkeypatch.setattr(web_runner, "SessionFactory", f)
+    monkeypatch.setattr("app.bot.memory.SessionFactory", f)     # 对话记忆也落在同一个测试库
     return f
 
 
@@ -160,3 +161,22 @@ def test_dispatcher_survives_a_session_that_cannot_start(factory, monkeypatch):
     stop.set()
     thread.join(5)
     assert _bodies(factory)[-1][1].startswith("⚠️ AI 控制后台没能启动：API 不通")
+
+
+def test_memory_survives_a_restart_and_both_windows_share_it(factory, monkeypatch, tmp_path):
+    """闲置回收/重启后重新建 Agent，之前的对话还在上下文里（以前只在进程内存里，一回收就忘）。"""
+    monkeypatch.setattr("app.bot.runner.state_dir", lambda: tmp_path)
+    first = _session(factory, FakeExe(), Plan(action="reply", say="好的，记下了：我关注阿尔茨海默"))
+    _say(factory, "我关注阿尔茨海默")
+    first.step()
+    seen = []
+
+    def planner(messages, commands):
+        seen.append([m["content"] for m in messages])
+        return Plan(action="reply", say="是阿尔茨海默")
+
+    again = _session(factory, FakeExe())
+    again.agent.planner = planner
+    _say(factory, "我关注什么来着")
+    again.step()
+    assert "我关注阿尔茨海默" in seen[0] and any("记下了" in c for c in seen[0])

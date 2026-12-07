@@ -1,0 +1,258 @@
+"""备份与迁移的 app 层编排：网页、REST（exe）、Telegram/AI 控制三个入口**共用**这一处。
+
+组合：`app/shell/migration`（按账号导出/导入）+ `domain/backups`（记录、口令查看限速）+
+`domain/accounts`（重新验证登录密码）。「做一次备份要哪几步」只有这一个住处。
+
+口令规则（用户 2026-12-07 定）：默认由系统随机生成、用实例密钥加密存进记录，**查看要重新输登录密码**
+（连输错 5 次锁 15 分钟）；调用方自带口令则不存，记录里标注「口令由你自己保管」。聊天/日志里不出现口令。
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import secrets
+import time
+import uuid
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import BinaryIO
+
+from sqlalchemy.orm import Session
+
+from app.shell.migration import (
+    AccountImportReport,
+    export_account_bundle,
+    import_account_bundle,
+    read_account_manifest,
+)
+from caps.sealedstream import check_passphrase
+from caps.secrets import derive_key, encrypt
+from domain.accounts import AccountDTO, InvalidCredentials, verify_password
+from domain.backups import (
+    BackupDTO,
+    RevealLocked,
+    check_reveal_allowed,
+    create_record,
+    delete_record,
+    get_record,
+    list_records,
+    note_reveal_failure,
+    reveal_passphrase,
+    stored_passphrase,
+)
+from infra.config import settings
+
+KEEP_LOCAL = 10                       # 每个账号在本机最多留几份，旧的自动删
+_INCOMING_TTL = 24 * 3600
+_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"      # 去掉 0/O/1/I，抄写不易错
+
+
+class BackupError(Exception):
+    """备份/导入出错，消息给人看（不含口令）。"""
+
+
+class BadPassword(BackupError):
+    """重新验证登录密码没过。`remaining` 是还剩几次机会。"""
+
+    def __init__(self, remaining: int) -> None:
+        super().__init__(f"登录密码不对，还可以再试 {remaining} 次")
+        self.remaining = remaining
+
+
+@dataclass(frozen=True)
+class Paths:
+    backups_dir: Path
+    blob_root: Path
+    secret_key: str                   # 连接凭据的密钥（purpose=connections）
+    passphrase_key: str               # 备份口令的密钥（purpose=backup-passphrases）
+
+
+def default_paths() -> Paths:
+    cfg = settings()
+    return Paths(
+        backups_dir=cfg.blob_root.parent / "backups", blob_root=cfg.blob_root,
+        secret_key=derive_key(cfg.app_secret_key, salt=cfg.app_secret_salt, purpose="connections"),
+        passphrase_key=derive_key(cfg.app_secret_key, salt=cfg.app_secret_salt, purpose="backup-passphrases"))
+
+
+def generate_passphrase() -> str:
+    """6 组 4 个字符（约 120 位），形如 `K7QD-M2WX-…`：读写不易错，也足够强。"""
+    return "-".join("".join(secrets.choice(_ALPHABET) for _ in range(4)) for _ in range(6))
+
+
+def _app_version() -> str:
+    try:
+        import tomllib
+
+        from infra.config import REPO_ROOT
+        return tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+    except Exception:  # noqa: BLE001
+        return "unknown"
+
+
+def _safe(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]+", "-", name).strip("-") or "account"
+
+
+@dataclass(frozen=True)
+class CreatedBackup:
+    record: BackupDTO
+    passphrase: str | None            # 仅「系统生成」时给出，**只此一次**展示给用户；自带口令时为 None
+
+
+def create_backup(
+    db: Session, account: AccountDTO, *, tiers: set[str], include_secrets: bool,
+    passphrase: str | None = None, paths: Paths | None = None,
+) -> CreatedBackup:
+    """导出这个账号勾选的内容，落到本机备份目录，留一条记录。`passphrase=None` → 系统生成并存档。"""
+    paths = paths or default_paths()
+    generated = passphrase is None
+    secret = passphrase if passphrase is not None else generate_passphrase()
+    check_passphrase(secret)
+    folder = paths.backups_dir / str(account.id)
+    folder.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+    filename = f"scholarmind-{_safe(account.username)}-{stamp}.smb"
+    path = folder / filename
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            manifest = export_account_bundle(
+                db, account_id=account.id, tiers=tiers, include_secrets=include_secrets,
+                secret_key=paths.secret_key, passphrase=secret, out=out, blob_root=paths.blob_root,
+                app_version=_app_version())
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+    record = create_record(
+        db, account_id=account.id, filename=filename, size_bytes=path.stat().st_size,
+        location=f"{account.id}/{filename}", tiers=sorted(tiers), include_secrets=include_secrets,
+        summary={"tables": manifest.tables, "blob_count": manifest.blob_count, "blob_bytes": manifest.blob_bytes,
+                 "secrets_count": manifest.secrets_count, "app_version": manifest.app_version,
+                 "passphrase_managed_by": "system" if generated else "user"},
+        passphrase_ciphertext=encrypt(secret, key=paths.passphrase_key) if generated else None)
+    _prune(db, account.id, paths)
+    return CreatedBackup(record, secret if generated else None)
+
+
+def _prune(db: Session, account_id: int, paths: Paths) -> None:
+    for old in list_records(db, account_id=account_id)[KEEP_LOCAL:]:
+        if old.storage == "local":
+            (paths.backups_dir / old.location).unlink(missing_ok=True)
+        delete_record(db, account_id=account_id, record_id=old.id)
+
+
+def delete_backup(db: Session, account_id: int, record_id: int, *, paths: Paths | None = None) -> None:
+    paths = paths or default_paths()
+    record = get_record(db, account_id=account_id, record_id=record_id)
+    if record.storage == "local":
+        (paths.backups_dir / record.location).unlink(missing_ok=True)
+    delete_record(db, account_id=account_id, record_id=record_id)
+
+
+def local_file(record: BackupDTO, *, paths: Paths | None = None) -> Path:
+    """本机备份文件的路径（存在才返回，路径被限制在备份目录内）。"""
+    paths = paths or default_paths()
+    base = paths.backups_dir.resolve()
+    path = (paths.backups_dir / record.location).resolve()
+    if record.storage != "local" or base not in path.parents or not path.is_file():
+        raise BackupError("备份文件不在本机（可能已被清理）")
+    return path
+
+
+def reveal(
+    db: Session, account: AccountDTO, record_id: int, password: str, *, paths: Paths | None = None,
+) -> str | None:
+    """重新验证登录密码后给出口令。输错计数、锁定、审计都在这里串起来。返回 None = 口令是用户自带的，没存。"""
+    paths = paths or default_paths()
+    check_reveal_allowed(db, account_id=account.id, record_id=record_id)     # 被锁 → RevealLocked
+    try:
+        verify_password(db, username_or_email=account.username, password=password)
+    except InvalidCredentials:
+        remaining = note_reveal_failure(db, account_id=account.id, record_id=record_id)
+        db.commit()                                                          # 失败计数必须落库
+        if remaining == 0:
+            check_reveal_allowed(db, account_id=account.id, record_id=record_id)   # 刚被锁：直接抛 RevealLocked
+        raise BadPassword(remaining) from None
+    return reveal_passphrase(db, account_id=account.id, record_id=record_id, key=paths.passphrase_key)
+
+
+# ── 导入 ───────────────────────────────────────────────────────────────
+
+def stage_upload(account_id: int, source: BinaryIO, *, paths: Paths | None = None, max_bytes: int = 8 << 30) -> str:
+    """把上传的迁移包先存到暂存目录，返回凭据（token）；预览→确认两步之间用它。"""
+    paths = paths or default_paths()
+    incoming = paths.backups_dir / "_incoming" / str(account_id)
+    incoming.mkdir(parents=True, exist_ok=True)
+    _clean_incoming(incoming)
+    token = uuid.uuid4().hex
+    path = incoming / f"{token}.smb"
+    written = 0
+    with path.open("wb") as out:
+        while chunk := source.read(1 << 20):
+            written += len(chunk)
+            if written > max_bytes:
+                path.unlink(missing_ok=True)
+                raise BackupError("文件太大")
+            out.write(chunk)
+    path.chmod(0o600)
+    return token
+
+
+def _clean_incoming(folder: Path) -> None:
+    for old in folder.glob("*.smb"):
+        if time.time() - old.stat().st_mtime > _INCOMING_TTL:
+            old.unlink(missing_ok=True)
+
+
+def _staged(account_id: int, token: str, paths: Paths) -> Path:
+    if not re.fullmatch(r"[0-9a-f]{32}", token or ""):
+        raise BackupError("上传已过期，请重新选择文件")
+    path = paths.backups_dir / "_incoming" / str(account_id) / f"{token}.smb"
+    if not path.is_file():
+        raise BackupError("上传已过期，请重新选择文件")
+    return path
+
+
+def import_staged(
+    db: Session, account_id: int, token: str, passphrase: str, *, dry_run: bool, paths: Paths | None = None,
+) -> AccountImportReport:
+    """预览（dry_run）或正式导入暂存的包。正式导入成功后删掉暂存文件。"""
+    paths = paths or default_paths()
+    path = _staged(account_id, token, paths)
+    with path.open("rb") as src:
+        report = import_account_bundle(db, account_id=account_id, src=src, passphrase=passphrase,
+                                       secret_key=paths.secret_key, blob_root=paths.blob_root, dry_run=dry_run)
+    if not dry_run:
+        path.unlink(missing_ok=True)
+    return report
+
+
+def import_record(
+    db: Session, account_id: int, record_id: int, passphrase: str, *, dry_run: bool, paths: Paths | None = None,
+) -> AccountImportReport:
+    """导入一份本机已有的备份记录（REST/AI 控制用）。"""
+    paths = paths or default_paths()
+    record = get_record(db, account_id=account_id, record_id=record_id)
+    if not passphrase:                                  # 没给口令：用系统替这份备份存的那个
+        passphrase = stored_passphrase(db, account_id=account_id, record_id=record_id, key=paths.passphrase_key)
+        if not passphrase:
+            raise BackupError("这份备份的口令是你自己保管的，请把口令一起给出来")
+    with local_file(record, paths=paths).open("rb") as src:
+        return import_account_bundle(db, account_id=account_id, src=src, passphrase=passphrase,
+                                     secret_key=paths.secret_key, blob_root=paths.blob_root, dry_run=dry_run)
+
+
+def describe_upload(account_id: int, token: str, passphrase: str, *, paths: Paths | None = None):
+    paths = paths or default_paths()
+    with _staged(account_id, token, paths).open("rb") as src:
+        return read_account_manifest(src, passphrase)
+
+
+__all__ = [
+    "KEEP_LOCAL", "BackupError", "BadPassword", "CreatedBackup", "Paths", "RevealLocked", "create_backup",
+    "default_paths", "delete_backup", "describe_upload", "generate_passphrase", "import_record", "import_staged",
+    "local_file", "reveal", "stage_upload",
+]

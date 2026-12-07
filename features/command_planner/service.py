@@ -79,7 +79,10 @@ _SYSTEM = """\
 11. import 按标题导入时，结果里 hit_count>1 说明 PubMed 有多条命中、取了最相关的一条，要提醒用户核对标题；hit_count=0 或 outcome=not_found 就如实说没找到，不要改写标题重试超过一次。
 12. 用户没要求就不要做多余的写操作。
 13. 回复里提到文献时带上标题；需要后续引用的 id 也写进 say（写成 id=123 这种形式），方便下一句话指代。
-14. 简洁。say 用中文，不超过两句话（最终总结可以稍长，但别啰嗦）。"""
+14. 简洁。say 用中文，不超过两句话（最终总结可以稍长，但别啰嗦）。
+15. **用户要求「列出/列举/有哪些」时，把查到的内容完整逐条列出（一条一行：标题、年份、id），不要只挑几条、不要用省略号代替**；内容很长系统会自动分成多条消息发出，你不用替它省。
+16. 命令结果里如果带 `_note` / `_shown` / `_total`，说明结果**没给全**：先读 `_note`，需要时用其中说的 page 继续取，取全了再回答；绝不要把没看到的当成不存在，也不要说「只有这几条」。
+17. 用户提到「上面/刚才/之前说的/前面那个」而对话里找不到时，先用 `history` 命令查之前的对话记录（可按关键词），再回答；不要凭空猜。"""
 
 
 def _format_commands(commands: Sequence[Mapping[str, Any]]) -> str:
@@ -110,7 +113,7 @@ def _transcript(messages: Sequence[Mapping[str, str]]) -> list[dict[str, str]]:
         content = message["content"]
         if message["role"] == "assistant":
             who = "你上一步的规划"
-        elif content.startswith("[命令结果]"):
+        elif content.startswith(("[命令结果]", "[对话摘要]")):
             who = "系统"
         else:
             who = "用户"
@@ -119,6 +122,55 @@ def _transcript(messages: Sequence[Mapping[str, str]]) -> list[dict[str, str]]:
         "role": "user",
         "content": "以下是到目前为止的对话记录，请据此给出你的下一步（只输出 JSON）：\n\n" + "\n\n".join(lines),
     }]
+
+
+class _Summary(BaseModel):
+    text: str = Field(description="压缩后的对话摘要，纯文本")
+
+
+_SUMMARY_SYSTEM = """\
+你负责把「命令机器人」和用户的早期对话压缩成一段**供机器人以后参考的摘要**。要求：
+1. 保留以后还可能用到的**事实**：用户的目标和偏好、做过的操作及结果、提到的文献（标题 + id=数字）、意图/文件夹/标签的名字、没做完的事和等用户确认的事。
+2. 丢掉寒暄、重复、已经失效的中间步骤和很长的原始结果（只留结论和关键 id）。
+3. 新的对话和「已有摘要」合并成**一份**，不要写成两段。用中文、分条（「- 」开头），不超过 1500 字。
+4. 只输出 JSON：{"text": "..."}。"""
+
+
+def summarize_dialogue(
+    prior_summary: str,
+    new_text: str,
+    *,
+    provider: str,
+    model: str,
+    api_key: str,
+    base_url: str | None = None,
+    transport=None,
+    resolve=None,
+) -> str:
+    """把「已有摘要 + 一段新对话」压成一份新摘要（机器人上下文到上限一半时自动 compact 用）。"""
+    if provider not in _PROVIDER_FNS:
+        raise PlannerError(f"不认识的 provider：{provider}")
+    body = (f"【已有摘要】\n{prior_summary}\n\n" if prior_summary else "") + f"【要并入的新对话】\n{new_text}"
+    kwargs: dict[str, object] = {
+        "response_model": _Summary, "messages": [{"role": "user", "content": body}],
+        "model": model, "api_key": api_key, "system": _SUMMARY_SYSTEM,
+    }
+    if base_url:
+        kwargs["base_url"] = base_url
+    if transport is not None:
+        kwargs["transport"] = transport
+    if resolve is not None:
+        kwargs["resolve"] = resolve
+    last: Exception | None = None
+    for _attempt in range(1 + LLM_RETRIES):
+        try:
+            result = _PROVIDER_FNS[provider](**kwargs)
+            break
+        except _PROVIDER_ERRORS as exc:
+            last = exc
+    else:
+        raise PlannerError(f"压缩对话失败：{last}") from last
+    return redact_text(result.text.strip(), policy=with_known_values([api_key]))
 
 
 def plan_command(

@@ -195,3 +195,48 @@ def test_list_recent_gives_the_latest_page_then_older_ones(db):
     assert [m.body for m in oldest] == ["m0"] and not more
     with pytest.raises(RoomNotFound):
         list_recent(db, account_id=B, room_id=other.id)
+
+
+# ── 机器人记忆、压缩摘要、历史检索 ────────────────────────────────────────────
+
+from domain.ai_control import load_memory, post_memory_summary, post_memory_turn, search_history  # noqa: E402
+
+
+def test_memory_turns_are_hidden_from_the_page_and_never_mirrored(db):
+    post_user_text(db, account_id=A, room_id=None, text="你好")
+    post_memory_turn(db, account_id=A, user_text="你好", note="（本轮执行：ls）")
+    shown = list_messages(db, account_id=A, room_id=None)
+    assert [m.body for m in shown] == ["你好"]
+    page, _more = list_recent(db, account_id=A, room_id=None)
+    assert [m.body for m in page] == ["你好"]
+    from domain.ai_control import list_unmirrored
+    assert list_unmirrored(db, account_id=A) == []
+
+
+def test_load_memory_returns_only_what_the_latest_summary_has_not_covered(db):
+    first = post_memory_turn(db, account_id=A, user_text="u1", note="n1")
+    second = post_memory_turn(db, account_id=A, user_text="u2", note="n2")
+    assert load_memory(db, account_id=A) == ("", [(first, "u1", "n1"), (second, "u2", "n2")])
+    post_memory_summary(db, account_id=A, summary="- 早期：u1/n1", covers_through=first)
+    third = post_memory_turn(db, account_id=A, user_text="u3", note="n3")
+    summary, turns = load_memory(db, account_id=A)
+    assert summary == "- 早期：u1/n1" and turns == [(second, "u2", "n2"), (third, "u3", "n3")]
+    assert load_memory(db, account_id=B) == ("", [])
+    assert "- 早期：u1/n1" in [m.body for m in list_messages(db, account_id=A, room_id=None)]   # 摘要在界面上可见
+
+
+def test_search_history_finds_by_keyword_pages_and_scopes(db):
+    for n in range(5):
+        post_user_text(db, account_id=A, room_id=None, text=f"第{n}句 阿尔茨海默")
+        post_agent_message(db, account_id=A, room_id=None, text=f"回复{n}")
+    other = open_room(db, account_id=A, title="别的")
+    post_agent_message(db, account_id=A, room_id=other.id, text="别处也提到阿尔茨海默")
+    post_memory_turn(db, account_id=A, user_text="阿尔茨海默", note="记忆条目不该被搜到")
+    hits, total = search_history(db, account_id=A, query="阿尔茨海默", limit=3)
+    assert total == 5 and [h.body for h in hits] == ["第4句 阿尔茨海默", "第3句 阿尔茨海默", "第2句 阿尔茨海默"]
+    older, _ = search_history(db, account_id=A, query="阿尔茨海默", limit=3, before_id=hits[-1].id)
+    assert [h.body for h in older] == ["第1句 阿尔茨海默", "第0句 阿尔茨海默"]
+    _all, total_all = search_history(db, account_id=A, query="阿尔茨海默", all_rooms=True)
+    assert total_all == 6
+    assert search_history(db, account_id=B, query="阿尔茨海默")[1] == 0
+    assert search_history(db, account_id=A, query="100%_off")[1] == 0                  # 通配符按字面查

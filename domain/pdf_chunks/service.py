@@ -209,7 +209,8 @@ def search(
         params["section"] = section
     sql += " ORDER BY bm25(pdf_chunks_fts) LIMIT :limit"
 
-    rows = db.execute(sa.text(sql), params).all()
+    # 原生 SQL 没有「表」可供 Session 选库，显式指给文库库（分库布局下 pdf_chunks 与 FTS 虚表同在文库库）
+    rows = db.execute(sa.text(sql), params, bind_arguments={"bind": db.get_bind(PdfChunk)}).all()
     return [
         RetrievalHit(
             work_id=row.work_id, page=row.page, snippet=row.snippet, score=row.score, section=row.section

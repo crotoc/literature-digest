@@ -44,7 +44,8 @@ class AiControlMessage(Base):
     account_id: Mapped[int] = mapped_column(index=True)
     room_id: Mapped[int | None] = mapped_column(ForeignKey("ai_control_rooms.id"), index=True, nullable=True)
     direction: Mapped[str] = mapped_column(String(3))     # "in"（用户→机器人）| "out"（机器人→用户）
-    kind: Mapped[str] = mapped_column(String(8))          # "text" | "button"
+    #: "text" | "button" | "note"（机器人记忆，不在界面显示）| "summary"（早期对话的压缩摘要，界面可见）
+    kind: Mapped[str] = mapped_column(String(8))
     body: Mapped[str] = mapped_column(Text, default="")   # text：正文；button：回调数据
     buttons: Mapped[str | None] = mapped_column(Text, nullable=True)   # out：JSON，行→[标签, 数据]
     buttons_used: Mapped[bool] = mapped_column(Boolean, default=False)  # out：按钮点过了，页面不再显示
@@ -55,4 +56,6 @@ class AiControlMessage(Base):
     tg_message_id: Mapped[int | None] = mapped_column(nullable=True)    # 镜像到 Telegram 后的消息 id（摘按钮要用）
     tg_attempts: Mapped[int] = mapped_column(default=0)                 # 镜像失败次数，超限放弃，别无限重试
     tg_buttons_cleared: Mapped[bool] = mapped_column(Boolean, default=False)  # Telegram 那条消息上的按钮已摘
+    #: kind="summary"：这份摘要已经覆盖到哪条「记忆」消息（含）；其余 kind 不用
+    ref_id: Mapped[int | None] = mapped_column(nullable=True)
     created_at: Mapped[datetime] = mapped_column(insert_default=_utcnow)

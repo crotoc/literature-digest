@@ -153,3 +153,23 @@ def list_messages(db: Session, thread_id: int) -> list[ChatMessageDTO]:
     )
     return [_message_dto(row) for row in rows]
 
+
+
+def list_threads_for_account(db: Session, *, account_id: int) -> list[ChatThreadDTO]:
+    """这个账号的全部聊文献会话（不分文献），最近聊过的在前。"""
+    rows = db.scalars(select(ChatThread).where(ChatThread.account_id == account_id)
+                      .order_by(ChatThread.updated_at.desc(), ChatThread.id.desc()))
+    return [_thread_dto(row) for row in rows]
+
+
+def search_thread_messages(db: Session, *, account_id: int, query: str) -> dict[int, list[ChatMessageDTO]]:
+    """在**自己的**聊天内容里按关键词找（大小写不敏感，通配符按字面）。返回 {会话 id: [命中的消息]}。"""
+    escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    rows = db.scalars(
+        select(ChatMessage).join(ChatThread, ChatThread.id == ChatMessage.thread_id)
+        .where(ChatThread.account_id == account_id, ChatMessage.content.ilike(f"%{escaped}%", escape="\\"))
+        .order_by(ChatMessage.id))
+    hits: dict[int, list[ChatMessageDTO]] = {}
+    for row in rows:
+        hits.setdefault(row.thread_id, []).append(_message_dto(row))
+    return hits

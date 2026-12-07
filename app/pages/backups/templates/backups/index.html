@@ -1,0 +1,147 @@
+{% extends "base.html" %}
+{% block title %}备份与迁移 · ScholarMind{% endblock %}
+{% block content %}
+<div class="row g-3">
+  <div class="col-12">
+    <h2 class="mb-1">备份与迁移</h2>
+    <p class="text-muted mb-0">把你这个账号的数据打成一个口令加密的 <code>.smb</code> 文件，可以下载保存，也可以导入到别的 ScholarMind（别的服务器、别的账号）。导入<strong>永远不会覆盖</strong>已有内容：文献库会作为新文库加进来，设置按名字合并。</p>
+  </div>
+
+  {% if message %}<div class="col-12"><div class="alert alert-success mb-0">{{ message }}</div></div>{% endif %}
+  {% if error %}<div class="col-12"><div class="alert alert-danger mb-0">{{ error }}</div></div>{% endif %}
+
+  {% if created and created.passphrase %}
+  <div class="col-12">
+    <div class="card border-warning">
+      <div class="card-body">
+        <h4 class="card-title">⚠️ 备份口令（只在这里完整显示这一次）</h4>
+        <p>没有这个口令，备份文件打不开。我们会把它加密保存在下面的「备份记录」里，输入登录密码可以再次查看；
+          但<strong>如果这台服务器坏了，记录也会丢</strong>，所以请现在就另存一份到你的密码管理器。</p>
+        <div class="input-group mb-2">
+          <input class="form-control font-monospace" id="bk-pass" readonly value="{{ created.passphrase }}">
+          <button class="btn btn-outline-primary" type="button" id="bk-copy">复制</button>
+          <button class="btn btn-outline-secondary" type="button" id="bk-save">下载口令文件</button>
+        </div>
+        <div class="small text-muted">文件：{{ created.record.filename }}</div>
+      </div>
+    </div>
+  </div>
+  {% endif %}
+
+  <div class="col-lg-6">
+    <div class="card h-100"><div class="card-body">
+      <h4 class="card-title">创建备份</h4>
+      <form method="post" action="/backups/create">
+        <div class="mb-2">导出哪些内容：</div>
+        {% for key, label in tier_labels.items() %}
+          <label class="form-check">
+            <input class="form-check-input" type="checkbox" name="tier_{{ key }}" value="1" {% if key != 'files' %}checked{% endif %}>
+            <span class="form-check-label">{{ label }}</span>
+          </label>
+        {% endfor %}
+        <label class="form-check mt-2">
+          <input class="form-check-input" type="checkbox" name="include_secrets" value="1">
+          <span class="form-check-label">同时带上密钥（API key、机器人令牌等）。不勾则连接只带地址和名字，导入后要重新填密钥——不勾的备份可以放心分享给别人当模板。</span>
+        </label>
+        <div class="mt-3 mb-1">口令：</div>
+        <label class="form-check"><input class="form-check-input" type="radio" name="passphrase_mode" value="auto" checked>
+          <span class="form-check-label">系统随机生成并替我保存（推荐，之后输登录密码可查看）</span></label>
+        <label class="form-check"><input class="form-check-input" type="radio" name="passphrase_mode" value="own">
+          <span class="form-check-label">我自己定（至少 12 个字符；系统不会保存，丢了无法找回）</span></label>
+        <input class="form-control mt-1" type="password" name="own_passphrase" autocomplete="new-password" placeholder="自己定的口令">
+        <button class="btn btn-primary mt-3" type="submit">生成备份</button>
+        <div class="form-text">文献文件选项要和文献库数据一起导出。文件很多时会花几分钟，请耐心等页面返回。</div>
+      </form>
+    </div></div>
+  </div>
+
+  <div class="col-lg-6">
+    <div class="card h-100"><div class="card-body">
+      <h4 class="card-title">导入备份</h4>
+      {% if preview %}
+        <div class="alert alert-info">
+          {% if preview.token %}<strong>预览（还没有写入任何东西）：</strong>{% else %}<strong>导入结果：</strong>{% endif %}
+          <ul class="mb-0">
+            {% for table, counts in preview.report.summary().items() %}
+              <li><code>{{ table }}</code>：新增 {{ counts['新增'] }}{% if counts['已存在'] %}，已存在 {{ counts['已存在'] }}（保留原样）{% endif %}{% if counts['跳过'] %}，跳过 {{ counts['跳过'] }}{% endif %}</li>
+            {% endfor %}
+            {% if preview.report.blobs_added or preview.report.blobs_already_present %}
+              <li>文献文件：{{ preview.report.blobs_added or preview.report.blobs_already_present }} 个</li>
+            {% endif %}
+          </ul>
+        </div>
+        {% if preview.token %}
+        <form method="post" action="/backups/import/confirm">
+          <input type="hidden" name="token" value="{{ preview.token }}">
+          <label class="form-label">再输一次口令确认导入</label>
+          <input class="form-control mb-2" type="password" name="passphrase" autocomplete="off" required>
+          <button class="btn btn-primary" type="submit">确认导入</button>
+          <a class="btn btn-link" href="/backups">取消</a>
+        </form>
+        {% endif %}
+      {% else %}
+      <form method="post" action="/backups/import/preview" enctype="multipart/form-data">
+        <label class="form-label">备份文件（.smb）</label>
+        <input class="form-control mb-2" type="file" name="file" accept=".smb" required>
+        <label class="form-label">口令</label>
+        <input class="form-control mb-2" type="password" name="passphrase" autocomplete="off" required>
+        <button class="btn btn-outline-primary" type="submit">上传并预览</button>
+        <div class="form-text">先预览会新增什么，确认后才真正导入。整台服务器的迁移包（命令行导出的）不能在这里导入。</div>
+      </form>
+      {% endif %}
+    </div></div>
+  </div>
+
+  <div class="col-12">
+    <div class="card"><div class="card-body">
+      <h4 class="card-title">备份记录</h4>
+      {% if not records %}<p class="text-muted mb-0">还没有备份。</p>{% else %}
+      <div class="table-responsive"><table class="table align-middle">
+        <thead><tr><th>时间（UTC）</th><th>内容</th><th>大小</th><th>口令</th><th class="text-end">操作</th></tr></thead>
+        <tbody>
+        {% for r in records %}
+          <tr>
+            <td>{{ r.created_at.strftime('%Y-%m-%d %H:%M') }}</td>
+            <td>{% for t in r.tiers %}{{ {'settings':'设置','library':'文献库','files':'文件'}[t] }}{% if not loop.last %} + {% endif %}{% endfor %}{% if r.include_secrets %} <span class="badge bg-warning text-dark">含密钥</span>{% endif %}
+              <div class="small text-muted">{{ r.filename }}</div></td>
+            <td>{{ '%.1f' % (r.size_bytes / 1048576) }} MB</td>
+            <td>
+              {% if revealed and revealed.id == r.id %}
+                <code class="user-select-all">{{ revealed.passphrase }}</code>
+              {% elif r.has_stored_passphrase %}
+                <form method="post" action="/backups/{{ r.id }}/reveal" class="d-flex gap-1">
+                  <input class="form-control form-control-sm" type="password" name="password" placeholder="输登录密码查看" autocomplete="current-password" required>
+                  <button class="btn btn-sm btn-outline-secondary" type="submit">查看</button>
+                </form>
+                {% if r.passphrase_viewed_at %}<div class="small text-muted">上次查看 {{ r.passphrase_viewed_at.strftime('%Y-%m-%d %H:%M') }}</div>{% endif %}
+              {% else %}<span class="text-muted">你自己保管</span>{% endif %}
+            </td>
+            <td class="text-end text-nowrap">
+              <a class="btn btn-sm btn-primary" href="/backups/{{ r.id }}/download">下载</a>
+              <form method="post" action="/backups/{{ r.id }}/delete" class="d-inline" onsubmit="return confirm('删除这份备份？文件和记录都会删除，不可恢复。');">
+                <button class="btn btn-sm btn-outline-danger" type="submit">删除</button>
+              </form>
+            </td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table></div>
+      <p class="small text-muted mb-0">每个账号在本机最多保留最近 10 份，更早的会自动删除。下载链接需要登录后才能打开。</p>
+      {% endif %}
+    </div></div>
+  </div>
+</div>
+<script>
+(function () {
+  var pass = document.getElementById('bk-pass');
+  if (!pass) { return; }
+  document.getElementById('bk-copy').onclick = function () {
+    navigator.clipboard.writeText(pass.value).then(function () { alert('已复制'); }, function () { pass.select(); });
+  };
+  document.getElementById('bk-save').onclick = function () {
+    var blob = new Blob(['ScholarMind 备份口令\n' + pass.value + '\n'], { type: 'text/plain' });
+    var a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'scholarmind-backup-passphrase.txt'; a.click();
+  };
+})();
+</script>
+{% endblock %}

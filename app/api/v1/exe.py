@@ -55,6 +55,7 @@ from app.api.deps import get_api_account
 from app.api.v1.errors import as_http
 from app.api.v1.libraries import resolve_library
 from app.api.v1.works import ItemIn, ItemType, add_works_from_items, item_type_of
+from app.shell import backups as backup_service
 from app.shell.deps import (
     ai_llm_resolve,
     ai_llm_transport,
@@ -67,13 +68,21 @@ from app.shell.push_routing import resolve_destinations
 from app.shell.work_chat import chat_turn
 from app.worker.intent_pipeline import enqueue_run_intent
 from caps.bibformats import SUPPORTED_FORMATS
-from domain.ai_control import unlink_telegram
+from domain.accounts import get_account
+from domain.ai_control import search_history, unlink_telegram
+from domain.backups import BackupNotFound
+from domain.backups import get_record as get_backup_record
+from domain.backups import list_records as list_backup_records
+from domain.backups import note_download as note_backup_download
 from domain.chat_threads import (
     ChatThreadNotFound,
     create_thread,
     get_thread,
+    list_threads_for_account,
     rename_thread,
+    search_thread_messages,
 )
+from domain.chat_threads import list_messages as list_chat_messages
 from domain.folders import (
     delete_folder,
     ensure_folder_path,
@@ -1883,6 +1892,211 @@ def _run_route(ctx: Ctx, p: RouteParams) -> Any:
 
 # ── 表 ───────────────────────────────────────────────────────────────────────
 
+
+# ── cmd: backup / backups / backup-file / backup-import / backup-rm ──────────
+# 按账号的备份与迁移（和网页「备份与迁移」是同一套，编排在 `app/shell/backups.py`）。
+# ★ 这几条的响应里**永远不出现口令**：REST/AI 控制/Telegram 的回复都会进聊天记录或日志。
+#   系统生成的口令只在网页里「输登录密码」查看；想自动化就自己传 `passphrase`（不会被保存）。
+
+
+class BackupParams(Params):
+    tiers: Repeatable = Field(
+        default_factory=lambda: ["settings", "library"],
+        description="导出哪些（可重复）：settings 设置 / library 文献库数据 / files 文献文件"
+                    "（files 要和 library 一起）")
+    secrets: bool = Field(False, description="是否带上密钥（API key、机器人令牌）；不带则导入后要重新填")
+    passphrase: str | None = Field(None, description="自己定的口令（至少 12 字符，**不会被保存**）；"
+                                                     "不给就由系统生成并存档，口令不在响应里，要去网页「备份与迁移」输登录密码查看")
+
+
+class BackupIdParams(Params):
+    id: int = Field(description="备份记录 id（cmd=backups 里的 id）")
+
+
+class BackupImportParams(Params):
+    id: int = Field(description="备份记录 id（本机上的备份）")
+    passphrase: str | None = Field(None, description="口令；系统替这份备份存了口令时可以不给")
+    confirm: bool = Field(False, description="必须 true 才真导入；GET 同一条 URL 是预演")
+
+
+class BackupRmParams(Params):
+    id: int = Field(description="备份记录 id")
+    confirm: bool = Field(False, description="必须 true；文件和记录一起删，不可恢复")
+
+
+def _backup_error(exc: Exception) -> HTTPException:
+    from app.shell.migration import AccountScopeError, MigrationError
+    from caps.sealedstream import SealedStreamError
+    if isinstance(exc, backup_service.BackupError | AccountScopeError | MigrationError | SealedStreamError):
+        return HTTPException(status_code=400, detail=str(exc))
+    raise exc
+
+
+def _backup_json(record: Any) -> dict:
+    return {
+        "id": record.id, "filename": record.filename, "size_bytes": record.size_bytes,
+        "created_at": record.created_at.isoformat(), "tiers": record.tiers,
+        "include_secrets": record.include_secrets,
+        "passphrase": "stored" if record.has_stored_passphrase else "yours",
+        "download": f"/backups/{record.id}/download",
+    }
+
+
+def _run_backup(ctx: Ctx, p: BackupParams) -> Any:
+    account = get_account(ctx.session, ctx.account_id)
+    try:
+        created = backup_service.create_backup(ctx.session, account, tiers=set(p.tiers),
+                                               include_secrets=p.secrets, passphrase=p.passphrase)
+    except Exception as exc:  # noqa: BLE001
+        raise _backup_error(exc) from exc
+    return {**_backup_json(created.record),
+            "note": ("口令由系统生成并保存，请到网页「备份与迁移」输登录密码查看；也请另存一份到密码管理器"
+                     if created.passphrase else "口令由你自己保管（系统没有保存）")}
+
+
+def _run_backups(ctx: Ctx, _p: NoParams) -> Any:
+    return [_backup_json(r) for r in list_backup_records(ctx.session, account_id=ctx.account_id)]
+
+
+def _run_backup_file(ctx: Ctx, p: BackupIdParams) -> Any:
+    from fastapi.responses import FileResponse
+    try:
+        record = get_backup_record(ctx.session, account_id=ctx.account_id, record_id=p.id)
+        path = backup_service.local_file(record)
+    except BackupNotFound:
+        raise HTTPException(status_code=404, detail="备份不存在") from None
+    except backup_service.BackupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+    note_backup_download(ctx.session, account_id=ctx.account_id, record_id=p.id)
+    return FileResponse(path, media_type="application/octet-stream", filename=record.filename)
+
+
+def _import_summary(report: Any, *, dry_run: bool) -> dict:
+    return {"dry_run": dry_run, "tables": report.summary(),
+            "blobs_added": report.blobs_added, "blobs_already_present": report.blobs_already_present}
+
+
+def _run_backup_import(ctx: Ctx, p: BackupImportParams) -> Any:
+    try:
+        report = backup_service.import_record(ctx.session, ctx.account_id, p.id, p.passphrase or "", dry_run=False)
+    except BackupNotFound:
+        raise HTTPException(status_code=404, detail="备份不存在") from None
+    except Exception as exc:  # noqa: BLE001
+        raise _backup_error(exc) from exc
+    return _import_summary(report, dry_run=False)
+
+
+def _preview_backup_import(ctx: Ctx, p: BackupImportParams) -> Any:
+    try:
+        report = backup_service.import_record(ctx.session, ctx.account_id, p.id, p.passphrase or "", dry_run=True)
+    except BackupNotFound:
+        raise HTTPException(status_code=404, detail="备份不存在") from None
+    except Exception as exc:  # noqa: BLE001
+        raise _backup_error(exc) from exc
+    return _import_summary(report, dry_run=True)
+
+
+def _run_backup_rm(ctx: Ctx, p: BackupRmParams) -> Any:
+    try:
+        backup_service.delete_backup(ctx.session, ctx.account_id, p.id)
+    except BackupNotFound:
+        raise HTTPException(status_code=404, detail="备份不存在") from None
+    return {"deleted": p.id}
+
+
+# ── cmd: history ─────────────────────────────────────────────────────────────
+# 让命令机器人能回头读之前的对话（桌面「AI 控制」和 Telegram 是同一份记录）。只读自己账号的。
+
+HISTORY_TEXT_CHARS = 600
+
+
+class HistoryParams(Params):
+    q: str | None = Field(None, description="关键词（在对话内容里找）；不给 = 最近的")
+    limit: int = Field(20, ge=1, le=100, description="最多回几条")
+    before: int | None = Field(None, description="只看比这条 id 更早的（翻页用，用上一页最后一条的 id）")
+    room: int | None = Field(None, description="只看某个聊天会话（AI 控制里的会话 id）；不给 = 命令栏")
+    all_rooms: bool = Field(False, description="true = 命令栏和所有聊天会话一起查")
+
+
+def _run_history(ctx: Ctx, p: HistoryParams) -> Any:
+    messages, total = search_history(ctx.session, account_id=ctx.account_id, query=p.q, room_id=p.room,
+                                     all_rooms=p.all_rooms, before_id=p.before, limit=p.limit)
+    who = {"in": "用户", "out": "机器人"}
+    items = []
+    for m in messages:
+        text = m.body if len(m.body) <= HISTORY_TEXT_CHARS else m.body[:HISTORY_TEXT_CHARS] + "…"
+        items.append({"id": m.id, "who": "对话摘要" if m.kind == "summary" else who[m.direction],
+                      "from": m.origin, "at": m.created_at.strftime("%m-%d %H:%M"), "text": text})
+    return {"total": total, "items": items,
+            "next_before": items[-1]["id"] if len(items) == p.limit and total > len(items) else None}
+
+
+# ── cmd: chats / chat-log ────────────────────────────────────────────────────
+# 论文聊天的记录留在各篇文献名下（不进命令栏的对话目录）；这两条让 REST/机器人能查、能读。
+
+
+class ChatsParams(Params):
+    term: str | None = Field(None, description="只看这一篇的聊天：PMID 或标题（要恰好指到一篇）")
+    type: ItemType | None = Field(None, description="显式说 term 是 pmid 还是 title")
+    q: str | None = Field(None, description="在聊天内容里按关键词找；命中的会话带上匹配的那几句")
+    limit: int = Field(20, ge=1, le=100)
+    page: int = Field(1, ge=1)
+    library: str | None = Field(None, description="文库 id 或名字；不给就是默认库")
+
+
+class ChatLogParams(Params):
+    thread_id: int = Field(description="会话 id（cmd=chats 里的 thread_id）")
+    limit: int = Field(50, ge=1, le=200, description="一页几条消息（按先后）")
+    page: int = Field(1, ge=1)
+    library: str | None = Field(None, description="文库 id 或名字；不给就是默认库")
+
+
+def _thread_title(thread: Any, messages: list) -> str:
+    if thread.title:
+        return thread.title
+    first = next((m.content.strip() for m in messages if m.role == "user"), "")
+    return (first[:40] + ("…" if len(first) > 40 else "")) or "新会话"
+
+
+def _run_chats(ctx: Ctx, p: ChatsParams) -> Any:
+    resolved = resolve_library(ctx.session, ctx.account_id, p.library)
+    only_work = None
+    if p.term:
+        only_work = _select_one_work(ctx, library_id=resolved.id, term=p.term, type_=p.type).id
+    hits = search_thread_messages(ctx.session, account_id=ctx.account_id, query=p.q) if p.q else None
+    rows = []
+    for thread in list_threads_for_account(ctx.session, account_id=ctx.account_id):
+        if (only_work is not None and thread.work_id != only_work) or (hits is not None and thread.id not in hits):
+            continue
+        work = get_work(ctx.session, thread.work_id)
+        if work is None or work.library_id != resolved.id:
+            continue
+        rows.append((thread, work))
+    items = []
+    for thread, work in rows[(p.page - 1) * p.limit: p.page * p.limit]:
+        messages = list_chat_messages(ctx.session, thread.id)
+        item = {"thread_id": thread.id, "work_id": work.id, "paper": work.title,
+                "title": _thread_title(thread, messages), "messages": len(messages),
+                "last_at": thread.updated_at.strftime("%Y-%m-%d %H:%M")}
+        if hits is not None:
+            item["matches"] = [{"who": m.role, "text": m.content[:300]} for m in hits[thread.id][:3]]
+        items.append(item)
+    return {"total": len(rows), "page": p.page, "limit": p.limit, "items": items}
+
+
+def _run_chat_log(ctx: Ctx, p: ChatLogParams) -> Any:
+    resolved = resolve_library(ctx.session, ctx.account_id, p.library)
+    thread, work = _thread_in_library(ctx, library_id=resolved.id, thread_id=p.thread_id)
+    messages = list_chat_messages(ctx.session, thread.id)
+    window = messages[(p.page - 1) * p.limit: p.page * p.limit]
+    return {
+        "thread_id": thread.id, "work_id": work.id, "paper": work.title, "total": len(messages),
+        "page": p.page, "limit": p.limit,
+        "items": [{"who": m.role, "at": m.created_at.strftime("%Y-%m-%d %H:%M"), "text": m.content,
+                   "pages": sorted({c.get("page") for c in m.citations if c.get("page")})} for m in window],
+    }
+
+
 _TABLE: dict[str, Cmd] = {
     cmd.name: cmd
     for cmd in (
@@ -1944,6 +2158,10 @@ _TABLE: dict[str, Cmd] = {
         Cmd("chat", ChatParams, _run_chat,
             help="对一篇文献发一轮聊天（同步，等 AI 答完）；thread_id 不给就新开会话；"
                  "会话和网页聊天页是同一份"),
+        Cmd("chats", ChatsParams, _run_chats, writes=False,
+            help="列出/搜索论文聊天记录（可按某一篇 term，或按关键词 q 找聊过什么）"),
+        Cmd("chat-log", ChatLogParams, _run_chat_log, writes=False,
+            help="读一场论文聊天的完整记录（thread_id 从 chats 取），长的用 page 翻页"),
         Cmd("chatend", ChatEndParams, _run_chatend,
             help="聊完了：AI 把会话整理成摘要追加进这篇文献的备注，并给出建议标签（只建议，不打）"),
         Cmd("chatroom", ChatRoomParams, _run_chatroom,
@@ -1978,6 +2196,17 @@ _TABLE: dict[str, Cmd] = {
             help="列系统觉得像重复的那些对（pair 可填进 dismiss）"),
         Cmd("dismiss", DismissParams, _run_dismiss,
             help="标记这一对不是重复（两篇都不动；**单向**，没有撤回入口）"),
+        Cmd("history", HistoryParams, _run_history, writes=False,
+            help="查之前的对话记录（最新的在前，可按关键词 q）——用户提到「刚才/之前说的」而你不记得时用它"),
+        Cmd("backup", BackupParams, _run_backup,
+            help="备份我自己账号的数据（设置/文献库/文献文件可勾选），口令加密；口令不在响应里（网页输登录密码查看）"),
+        Cmd("backups", NoParams, _run_backups, writes=False, help="列出我的备份记录"),
+        Cmd("backup-file", BackupIdParams, _run_backup_file, writes=False, returns="file",
+            help="下载一份备份（直接回文件，口令加密的 .smb）"),
+        Cmd("backup-import", BackupImportParams, _run_backup_import, confirm=True, preview=_preview_backup_import,
+            help="导入一份本机备份（永不覆盖：文库作为新文库，设置按名字合并）；要 confirm=true，GET 是预演"),
+        Cmd("backup-rm", BackupRmParams, _run_backup_rm, confirm=True,
+            help="删一份备份（文件和记录），不可恢复，要 confirm=true"),
         Cmd("merge", MergeParams, _run_merge, confirm=True, preview=_preview_merge,
             help="把选中的两篇合成一篇（keep 定留谁）；不可撤销，要 confirm=true；"
                  "GET 同一条 URL 是预演"),

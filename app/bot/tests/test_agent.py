@@ -462,3 +462,119 @@ def test_topic_mode_announcement_points_to_the_topic_list_without_a_link(outbox)
     agent, _made, _closed = topic_agent(outbox, exe, Script(run("chat_start", term="Baicalin", question="讲讲")))
     agent.on_text("聊聊 Baicalin", room=7)
     assert "话题列表" in [t for t in texts(outbox) if "已在新话题里开聊" in t][0]
+
+
+# ── 命令结果喂给 AI 的形状：按条数截、不按字符砍；告诉 AI 还有多少 ─────────────────
+
+from app.bot.agent import RESULT_BUDGET, shape_result  # noqa: E402
+
+
+def _ls_result(n, *, page=1, total=None):
+    return {"library_id": 1, "total": total or n, "page": page, "limit": 50, "items": [
+        {"id": i, "title": f"文献标题 {i} " + "很长的标题" * 6, "year": 2020 + i % 5,
+         "authors": [{"family": f"Fam{i}", "given": "Alpha", "literal": None}] * 6,
+         "container_title": "Journal of Things", "tags": ["a", "b"], "dirs": ["intent/阿尔茨海默"], "attachments": 1}
+        for i in range(1, n + 1)]}
+
+
+def test_authors_are_compacted_and_empty_fields_dropped_for_the_ai_view():
+    out = json.loads(shape_result("ls", _ls_result(1)))
+    item = out["items"][0]
+    assert item["authors"] == "Fam1 A, Fam1 A, Fam1 A 等6人" and "container_title" in item
+    assert "literal" not in json.dumps(out)
+
+
+def test_twenty_one_items_all_reach_the_ai_now():
+    out = json.loads(shape_result("ls", _ls_result(21)))          # 以前 3500 字符就砍了，21 条只剩几条
+    assert [i["id"] for i in out["items"]] == list(range(1, 22)) and "_note" not in out
+
+
+def test_too_long_lists_are_cut_by_item_and_the_ai_is_told_how_to_get_the_rest():
+    out = json.loads(shape_result("ls", _ls_result(200, total=200), budget=3000))
+    assert out["_shown"] == len(out["items"]) < 200 and out["_total"] == 200
+    assert "page=2" in out["_note"] and "不要把没看到的当成不存在" in out["_note"]
+    assert len(json.dumps(out, ensure_ascii=False)) <= 3300
+
+
+def test_plain_lists_and_big_strings_say_what_was_cut():
+    out = json.loads(shape_result("intents", [{"name": f"意图{i}", "question": "x" * 200} for i in range(100)], budget=2000))
+    assert out["_total"] == 100 and out["_shown"] < 100 and "page=" not in out["_note"]
+    text = shape_result("x", {"blob": "y" * 50000}, budget=1000)
+    assert "结果太长" in text and len(text) < 1200
+
+
+def test_the_budget_is_a_real_improvement_over_the_old_cap():
+    assert RESULT_BUDGET > 3500
+
+
+def test_the_planner_sees_the_full_list_in_the_next_turn(outbox):
+    exe = FakeExe({"ls": {"result": _ls_result(21)}})
+    script = Script(run("ls"), reply("21 条都在"))
+    agent = make(outbox, exe, script)
+    agent.on_text("列出这个意图里的文献")
+    fed = script.seen[1][0][-1]
+    assert fed.startswith("[命令结果] ls 成功") and '"id": 21' in fed and "_note" not in fed
+
+
+# ── 对话记忆：不再只记 3 轮；到上限一半自动压缩 ──────────────────────────────
+
+from app.bot.agent import KEEP_RECENT_TURNS  # noqa: E402
+from app.bot.memory import ListMemory  # noqa: E402
+
+
+def _talk(agent, script, n, text="问题"):
+    for i in range(n):
+        script.plans.append(reply(f"回答{i}"))
+        agent.on_text(f"{text}{i}")
+
+
+def test_the_planner_still_sees_the_first_turn_many_turns_later(outbox):
+    script = Script()
+    agent = make(outbox, FakeExe(), script)
+    _talk(agent, script, 12)
+    script.plans.append(reply("记得"))
+    agent.on_text("最开始我问了什么？")
+    seen = script.seen[-1][0]
+    assert "问题0" in seen and "回答0" in "".join(seen)               # 以前只带最近 3 轮
+
+
+def test_memory_compacts_at_half_the_limit_and_keeps_recent_turns_verbatim(outbox):
+    calls = []
+
+    def summarizer(prior, text):
+        calls.append((prior, text))
+        return f"摘要#{len(calls)}"
+
+    script = Script()
+    agent = make(outbox, FakeExe(), script, summarizer=summarizer, context_limit=600)
+    _talk(agent, script, 30, text="一个比较长的问题内容内容内容")
+    assert calls, "应该压缩过"
+    assert agent.memory.summary == f"摘要#{len(calls)}" and len(agent.memory.turns) < 30
+    assert agent._memory_chars() <= 600 // 2 + 60                     # 总量被压住在一半附近
+    assert calls[0][0] == "" and "一个比较长的问题" in calls[0][1]          # 第一次压缩没有旧摘要
+    if len(calls) > 1:
+        assert calls[1][0] == "摘要#1"                                     # 之后的把旧摘要一起合并
+    script.plans.append(reply("好"))
+    agent.on_text("继续")
+    seen = script.seen[-1][0]
+    assert any(x.startswith("[对话摘要]") for x in seen) and f"摘要#{len(calls)}" in "".join(seen)
+    assert "一个比较长的问题内容内容内容29" in seen                          # 最近的几轮是原文
+
+
+def test_failing_summarizer_falls_back_to_a_mechanical_summary(outbox):
+    def boom(prior, text):
+        raise PlannerError("没网")
+
+    script = Script()
+    agent = make(outbox, FakeExe(), script, summarizer=boom, context_limit=500)
+    _talk(agent, script, 20, text="很长很长很长的问题内容")
+    assert agent.memory.summary.startswith("- 用户：") and len(agent.memory.summary) <= 3000
+    assert len(agent.memory.turns) < 20 and len(agent.memory.turns) >= KEEP_RECENT_TURNS
+
+
+def test_short_conversations_are_never_compacted(outbox):
+    memory = ListMemory()
+    script = Script()
+    agent = make(outbox, FakeExe(), script, memory=memory, summarizer=lambda *a: "不该被调用")
+    _talk(agent, script, 5)
+    assert memory.summary == "" and len(memory.turns) == 5

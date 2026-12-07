@@ -34,7 +34,7 @@ PAGE_SIZE = 50   # 一次给浏览器多少条；命令栏会一直变长，不�
 
 
 def _message_json(m) -> dict:
-    return {"id": m.id, "direction": m.direction, "body": m.body, "origin": m.origin,
+    return {"id": m.id, "direction": m.direction, "kind": m.kind, "body": m.body, "origin": m.origin,
             "buttons": m.buttons, "buttons_used": m.buttons_used}
 
 
