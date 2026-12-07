@@ -18,7 +18,6 @@ from features.exporting.service import (
     cite_keys,
     cite_latex,
     cite_record_text,
-    export_attachments_zip,
     export_bibliography,
     export_with_attachments_zip,
     resolve_citation_style,
@@ -151,47 +150,6 @@ def test_export_with_attachments_zip_dedupes_filename_collisions(db):
         assert pdf_entries[0] != pdf_entries[1]
         contents = {zf.read(n) for n in pdf_entries}
         assert contents == {f"content for {work_a.id}".encode(), f"content for {work_b.id}".encode()}
-
-
-# ── export_attachments_zip ───────────────────────────────────────────────────
-
-
-def test_export_attachments_zip_has_no_bibliography_just_the_files(db):
-    store = BlobStore(MemoryBackend())
-    work = _work(db, title="Gene Expression Study")
-    for filename, payload in (("main.pdf", b"main file"), ("supp.pdf", b"supplementary")):
-        put_result = store.put(payload)
-        create_attachment(
-            db, library_id=LIBRARY, work_id=work.id, filename=filename,
-            digest=put_result.blob.digest, size=put_result.blob.size,
-        )
-
-    data = export_attachments_zip(db, work_id=work.id, blob_store=store)
-
-    with zipfile.ZipFile(io.BytesIO(data)) as zf:
-        names = set(zf.namelist())
-        assert names == {"main.pdf", "supp.pdf"}
-        assert zf.read("main.pdf") == b"main file"
-        assert zf.read("supp.pdf") == b"supplementary"
-
-
-def test_export_attachments_zip_dedupes_filename_collisions(db):
-    store = BlobStore(MemoryBackend())
-    work = _work(db, title="Same Names")
-    for payload in (b"first", b"second"):
-        put_result = store.put(payload)
-        create_attachment(
-            db, library_id=LIBRARY, work_id=work.id, filename="paper.pdf",
-            digest=put_result.blob.digest, size=put_result.blob.size,
-        )
-
-    data = export_attachments_zip(db, work_id=work.id, blob_store=store)
-
-    with zipfile.ZipFile(io.BytesIO(data)) as zf:
-        names = zf.namelist()
-        assert len(names) == 2 and len(set(names)) == 2
-        contents = {zf.read(n) for n in names}
-        assert contents == {b"first", b"second"}
 
 
 # ── cite_* ────────────────────────────────────────────────────────────────────

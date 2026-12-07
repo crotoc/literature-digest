@@ -20,6 +20,7 @@ from features.metadata_lookup import (
     MetadataLookupFailed,
     enqueue_bulk_refresh_metadata,
     fetch_records_by_pmids,
+    find_pmid_by_doi,
     find_record_by_title,
     lookup_record,
     lookup_records,
@@ -655,3 +656,26 @@ def test_run_bulk_refresh_job_survives_a_work_deleted_after_it_was_queued(db, li
     assert statuses == {gone.id: "failed", survivor.id: "done"}
     # ★ 这一句才是"没被整条炸掉"的证据
     assert get_work(db, survivor.id).title == "A Great Paper"
+
+
+@pytest.mark.parametrize("count,idlist,expected", [(1, [PMID], PMID), (0, [], None), (2, [PMID, "2"], None)])
+def test_find_pmid_by_doi_only_accepts_a_single_hit(db, count, idlist, expected):
+    """认错一篇会把别人的摘要安到这篇上，所以只认唯一命中。"""
+    seen: list = []
+    got = find_pmid_by_doi(
+        db, account_id=ACCOUNT, doi="10.1000/abc",
+        transport=_pubmed_search_transport(count=count, idlist=idlist, seen=seen), resolve=_FAKE_RESOLVE,
+    )
+    assert got == expected and seen[0]["term"] == "10.1000/abc[AID]"
+
+
+def test_refresh_from_pubmed_works_for_a_paper_that_only_has_a_doi(db):
+    library = create_library(db, owner_account_id=ACCOUNT, name="doi-only")
+    work = create_work(db, library_id=library.id, title="只有 DOI")
+    add_identifier(db, library_id=library.id, work_id=work.id, scheme="doi", value="10.1000/abc")
+    updated = refresh_work_metadata(
+        db, account_id=ACCOUNT, library_id=library.id, work_id=work.id, source="pubmed",
+        # esearch 回的 PMID 要和 efetch 回的那条对得上（_ESUMMARY_ONE 是 36693451）
+        transport=_pubmed_search_transport(count=1, idlist=["36693451"]), resolve=_FAKE_RESOLVE,
+    )
+    assert updated.abstract

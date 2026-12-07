@@ -53,19 +53,6 @@
     </div>
   </aside>
   <div class="chat-panel-main">
-    {# 这篇的实体文件链接放在最上面——方便直接下载丢给别的工具分析，不用
-       先去文献库那边找附件。多个文件时额外给一个打包 zip 的链接。 #}
-    {% if attachments %}
-      <div class="chat-files-bar">
-        <span class="muted">原文件：</span>
-        {% for a in attachments %}
-          <a href="/l/{{ slug_and_id }}/works/{{ work.id }}/attachments/{{ a.id }}/download"{{ away }}>{{ a.filename }}</a>
-        {% endfor %}
-        {% if attachments|length > 1 %}
-          <a href="/l/{{ slug_and_id }}/works/{{ work.id }}/attachments/zip"{{ away }}>📦 全部打包下载（.zip）</a>
-        {% endif %}
-      </div>
-    {% endif %}
     {# 这篇聊的材料基于什么——全文检索还是标题/摘要——不让用户猜
        （2026-11-17，用户发现"没有 PDF 的话这是在聊什么"看不出来）。有/没有
        主 PDF 都显示，新建会话前就能看到，不是开聊之后才知道。右边"导出会话"
@@ -100,6 +87,20 @@
         <a class="btn btn-sm work-pdf-btn" target="_blank" rel="noopener" title="打开 {{ pdf_attachment.filename }}"
            href="/l/{{ slug_and_id }}/works/{{ work.id }}/attachments/{{ pdf_attachment.id }}/view">📄 PDF</a>
       {% endif %}
+      {# 快速看一眼这篇当前的备注——「结束对话」把摘要追加写进的就是这个
+         字段，不用离开聊天页去文献库那边翻。纯 CSS/`<details>`，点一下
+         展开，和会话列表那个「⋯」菜单同一套机制。 #}
+      <details class="chat-note-popup">
+        <summary class="chat-note-btn" title="看一眼这篇当前的备注">📋 备注</summary>
+        <div class="chat-note-popup-panel">
+          {% if work_note %}
+            <div class="muted">最后更新：{{ work_note.updated_at | local_time }}</div>
+            <pre>{{ work_note.content }}</pre>
+          {% else %}
+            <div class="muted">还没有备注。</div>
+          {% endif %}
+        </div>
+      </details>
       {% if embed %}
         <a class="chat-export-btn" href="/l/{{ slug_and_id }}/w/{{ work.id }}"{{ away }}>在文献库打开这篇</a>
       {% endif %}
@@ -114,11 +115,11 @@
           <button type="submit" class="chat-export-btn"
                   title="AI 总结这场对话，存进这篇的备注">🔚 结束对话</button>
         </form>
-        {% if telegram_handoff %}
+        {% if not room_url %}
           <form method="post" class="d-inline"{{ away }}
-                action="/l/{{ slug_and_id }}/works/{{ work.id }}/chat/threads/{{ active_thread.id }}/to-telegram">
+                action="/l/{{ slug_and_id }}/works/{{ work.id }}/chat/threads/{{ active_thread.id }}/to-ai-control">
             <button type="submit" class="chat-export-btn"
-                    title="转到「AI 控制」和 Telegram 继续聊：两边同步，聊天记录仍是这一个会话">📱 转到 Telegram 继续聊</button>
+                    title="转到「AI 控制」继续聊：两边同步，聊天记录仍是这一个会话（配了 Telegram 命令机器人的话，顺手也开一个话题镜像）">💬 转到 AI 控制</button>
           </form>
         {% endif %}
       {% endif %}

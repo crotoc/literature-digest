@@ -2014,8 +2014,8 @@ def _empty_sources_transport():
         url = str(request.url)
         if "esearch.fcgi" in url:
             return httpx.Response(200, json={"esearchresult": {"idlist": []}})
-        if "esummary.fcgi" in url:
-            return httpx.Response(200, json={"result": {"uids": []}})
+        if "efetch.fcgi" in url:
+            return httpx.Response(200, text="<PubmedArticleSet/>")
         return httpx.Response(200, json={"status": "ok", "message": {"items": [], "total-results": 0}})
 
     return httpx.MockTransport(handler)
