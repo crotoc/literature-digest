@@ -58,6 +58,7 @@ from features.fulltext import (
     REASON_PROXY_OK,
     REASON_PROXY_PROBE,
     REASON_PROXY_RETRY,
+    REASON_PROXY_SETTLE,
     REASON_RECHECK,
     REASON_RESUME_REQUESTED,
     REASON_RESUME_TIMED_OUT,
@@ -1667,6 +1668,87 @@ def test_a_login_looking_page_does_not_condemn_the_whole_session(
 
     assert get_job(db, job_id).reason == REASON_PROXY_NOT_SIGNED_IN, "这一篇照样判没登录"
     assert proxy_test_status(db, ACCOUNT).tested_at == "", "但它没资格动全局结论"
+
+
+def _on_the_proxy_hop(db, library_id, work_id, blob_store):
+    """走到"代理那一跳刚发出去"，返回 (job_id, 代理登录地址)。"""
+    _set_proxy(db)
+    job_id = _park(db, library_id, work_id, blob_store).job_id
+    record_observation(db, job_id, {"url": ARTICLE_URL, "has_captcha": True}, account_id=ACCOUNT)
+    return job_id, next_command_for_job(db, job_id, account_id=ACCOUNT).url
+
+
+def _interstitial(url):
+    """trace 1992/1993 那张页的形状。"""
+    return {"url": url, "title": "Shibboleth Authentication Request", "has_auth_prompt": True}
+
+
+def test_the_proxys_auth_interstitial_is_looked_at_again_before_any_verdict(
+    db, library_id, work_with_doi, blob_store
+):
+    """还停在自己打开的代理登录地址上的中间页 → 不下结论，叫扩展跑完它再看。"""
+    job_id, proxied = _on_the_proxy_hop(db, library_id, work_with_doi, blob_store)
+    record_observation(db, job_id, _interstitial(proxied), account_id=ACCOUNT)
+
+    job = get_job(db, job_id)
+    assert (job.status, job.reason) == ("running", REASON_PROXY_SETTLE)
+    assert [p.job_id for p in list_pending_for_extension(db, account_id=ACCOUNT)] == [job_id]
+    again = next_command_for_job(db, job_id, account_id=ACCOUNT)
+    assert (again.op, again.url, again.hint) == ("open_hidden", proxied, "proxy_settle")
+    assert active_proxy(db, ACCOUNT).last_check_ok is None
+
+    # 会话活着：跑完之后再取就落到改写过的主机上，照常往下走。
+    record_observation(
+        db,
+        job_id,
+        {
+            "url": "https://example-com.proxy.library.vanderbilt.edu/article/1",
+            "found_pdf_links": ["https://example-com.proxy.library.vanderbilt.edu/1.pdf"],
+        },
+        account_id=ACCOUNT,
+    )
+    assert next_command_for_job(db, job_id, account_id=ACCOUNT).op == "fetch"
+
+
+def test_an_interstitial_that_never_moves_on_ends_as_not_signed_in(
+    db, library_id, work_with_doi, blob_store
+):
+    """次数有上限；用完判这一篇没登录，但证据仍然是弱的，不写全局结论。"""
+    job_id, proxied = _on_the_proxy_hop(db, library_id, work_with_doi, blob_store)
+    for _ in range(2):
+        record_observation(db, job_id, _interstitial(proxied), account_id=ACCOUNT)
+        assert next_command_for_job(db, job_id, account_id=ACCOUNT).hint == "proxy_settle"
+    record_observation(db, job_id, _interstitial(proxied), account_id=ACCOUNT)
+
+    job = get_job(db, job_id)
+    assert (job.status, job.reason) == ("failed", REASON_PROXY_NOT_SIGNED_IN)
+    assert active_proxy(db, ACCOUNT).last_check_ok is None
+
+
+def test_a_real_sign_in_form_on_the_proxy_login_url_is_not_waited_on(
+    db, library_id, work_with_doi, blob_store
+):
+    job_id, proxied = _on_the_proxy_hop(db, library_id, work_with_doi, blob_store)
+    record_observation(
+        db, job_id, {**_interstitial(proxied), "has_password_field": True}, account_id=ACCOUNT
+    )
+
+    job = get_job(db, job_id)
+    assert (job.status, job.reason) == ("failed", REASON_PROXY_NOT_SIGNED_IN)
+    assert active_proxy(db, ACCOUNT).last_check_ok is None
+
+
+def test_a_normalised_copy_of_our_own_login_url_is_not_strong_evidence(
+    db, library_id, work_with_doi, blob_store
+):
+    """浏览器升成 https、做了百分号编码，仍然是我们自己要去的那条地址。"""
+    job_id, proxied = _on_the_proxy_hop(db, library_id, work_with_doi, blob_store)
+    normalised = proxied.replace("http://", "https://", 1).replace("article/1", "article%2F1")
+    assert normalised != proxied
+    record_observation(db, job_id, _interstitial(normalised), account_id=ACCOUNT)
+
+    assert get_job(db, job_id).reason == REASON_PROXY_SETTLE
+    assert active_proxy(db, ACCOUNT).last_check_ok is None
 
 
 def test_a_pdf_fetched_through_the_proxy_records_the_session_as_alive(

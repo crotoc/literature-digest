@@ -828,7 +828,29 @@ function urlFilterFor(url) {
   }
 }
 
+/**
+ * 后台标签页是不是已经走过了代理认证：落在**改写过主机名**的代理子域上
+ * （`www-xxx-com.<代理主机>`）。停在代理自己的登录端点、`login.` 子域、
+ * Shibboleth 回调，或者代理域外的学校登录页上，都还不算。
+ *
+ * 认不出的代理形态（不改写主机名的）一律回 false——调用方等满超时再取，只是慢些。
+ */
+function isPastProxyLogin(tabUrl, loginUrl) {
+  try {
+    const tab = new URL(tabUrl);
+    const proxyHost = new URL(loginUrl).hostname;
+    return (
+      tab.hostname.endsWith("." + proxyHost) &&
+      !tab.hostname.startsWith("login.") &&
+      !/\/login\/?$|\/Shibboleth\.sso\//i.test(tab.pathname)
+    );
+  } catch (e) {
+    return false;
+  }
+}
+
 export {
+  isPastProxyLogin,
   applyMatch,
   deproxifiedUrl,
   publisherRulesFor,

@@ -30,6 +30,7 @@ import {
   elsevierPdfUrl,
   reproxifiedUrl,
   hasPublisherFn,
+  isPastProxyLogin,
 } from "./extract.js";
 import { PUBLISHER_RULES, BLOCKING_URL_SIGS } from "./publisher_rules.js";
 
@@ -982,5 +983,19 @@ test("★ ⑨.a：「要不要人动手」只有一个住处——cookie 表里�
       false,
       type + " 的清关 cookie 表里又出现了 gestureRequired —— 回到两个住处了"
     );
+  }
+});
+
+test("代理认证中间页：只有落到改写过主机名的代理子域上才算过了", () => {
+  const login = "http://proxy.library.vanderbilt.edu/login?url=https://doi.org/10.1/x";
+  assert.equal(isPastProxyLogin("https://doi-org.proxy.library.vanderbilt.edu/10.1/x", login), true);
+  for (const url of [
+    login,
+    "https://login.proxy.library.vanderbilt.edu/login?url=https://doi.org/10.1/x",
+    "https://login.proxy.library.vanderbilt.edu/Shibboleth.sso/SAML2/POST",
+    "https://onevu.vanderbilt.edu/app/x/sso/saml",
+    "",
+  ]) {
+    assert.equal(isPastProxyLogin(url, login), false, url);
   }
 });

@@ -36,6 +36,7 @@ from features.fulltext.service import (
     REASON_PROXY_OK,
     REASON_PROXY_PROBE,
     REASON_PROXY_RETRY,
+    REASON_PROXY_SETTLE,
     REASON_RECHECK,
     REASON_RESOLVING,
     REASON_RESUME_REQUESTED,
@@ -88,6 +89,7 @@ from features.fulltext.service import (
 FULLTEXT_STAGES = (
     "resolving",
     "proxy_retry",
+    "proxy_settle",
     "fetching",
     "captcha_required",
     "auth_required",
@@ -158,6 +160,7 @@ __all__ = [
     "REASON_PROXY_OK",
     "REASON_PROXY_PROBE",
     "REASON_PROXY_RETRY",
+    "REASON_PROXY_SETTLE",
     "REASON_RECHECK",
     "REASON_RESOLVING",
     "REASON_RESUME_REQUESTED",

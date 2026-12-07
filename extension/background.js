@@ -67,6 +67,7 @@ import {
   canSolveChallenge,
   shouldSolveInBackground,
   looksLikeTransientInterstitial,
+  isPastProxyLogin,
   matchesChallengeDomain,
   urlFilterFor,
 } from "./extract.js";
@@ -611,6 +612,58 @@ async function trySolveInteractiveWithExistingClearance(url, type) {
   }
 }
 
+// 认证中间页最多跑多久。会话活着时几秒就跳完；到点还没过去就关掉，照常取一次上报，
+// 要不要再试、算不算没登录由服务端数着。
+const PROXY_SETTLE_TIMEOUT_MS = 15000;
+const PROXY_SETTLE_POLL_MS = 500;
+
+/** 同一时刻只开一个认证标签页：代理会话是整个 profile 共享的，并发的几条 job
+ * 等同一个结果就够了，各开一个只会让几次 SAML 往返互相打架。 */
+let proxySettling = null;
+
+/**
+ * **让代理的认证中间页在真渲染器里跑完。**
+ *
+ * `Shibboleth Authentication Request` 靠页面脚本自己往下跳，后台 fetch 只会原样
+ * 拿回这一页。开一个后台标签页（`active: false`，不抢焦点），等它落到改写过的
+ * 代理主机上或者超时，然后关掉。这里不下任何结论——调用方接着照常取一次。
+ */
+function settleProxyLogin(loginUrl) {
+  if (!proxySettling) {
+    proxySettling = runProxySettle(loginUrl).finally(() => {
+      proxySettling = null;
+    });
+  }
+  return proxySettling;
+}
+
+async function runProxySettle(loginUrl) {
+  let tabId;
+  try {
+    tabId = (await chrome.tabs.create({ url: loginUrl, active: false })).id;
+    await dlog("代理认证中间页，开后台标签页跑完它", tabId);
+    for (let waited = 0; waited < PROXY_SETTLE_TIMEOUT_MS; waited += PROXY_SETTLE_POLL_MS) {
+      await new Promise((resolve) => setTimeout(resolve, PROXY_SETTLE_POLL_MS));
+      const tab = await chrome.tabs.get(tabId);
+      if (tab.status === "complete" && isPastProxyLogin(tab.url, loginUrl)) {
+        await dlog("代理认证过了", hostOf(tab.url));
+        return;
+      }
+    }
+    await dlog("代理认证标签页到点还没过去");
+  } catch (error) {
+    await dlog("代理认证标签页出错", (error && error.message) || String(error));
+  } finally {
+    if (tabId !== undefined) {
+      try {
+        await chrome.tabs.remove(tabId);
+      } catch (e) {
+        /* 已经没了 */
+      }
+    }
+  }
+}
+
 /**
  * **取一页，并把"这一页长什么样"记下来。规则路径和通用兜底共用这一个。**
  *
@@ -1079,6 +1132,11 @@ async function runCommand(job, command) {
       // 而且那页留在用户眼前也是垃圾。关掉它，用**刚拿到的 cookie** 重新开文章页。
       if (command.hint === "fresh") {
         await closeTab(jobId);
+      }
+      // `proxy_settle`：上一眼停在代理认证中间页上。先让它在后台标签页里跑完
+      // （和后台解挑战同类：标签页是给浏览器跑脚本用的，不是开给人看的），再照常取。
+      if (command.hint === "proxy_settle") {
+        await settleProxyLogin(command.url);
       }
       // **整条链在这里走完，一个标签页都不开。**
       //

@@ -34,7 +34,7 @@ status 传，`transition` 第一行就会 `ValueError: 未知状态 'resolving'`
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from sqlalchemy.orm import Session
 
@@ -153,6 +153,8 @@ REASON_PDF_FOUND = "pdf_found"
 REASON_NO_CANDIDATE = "no_candidate"
 REASON_FETCH_EXHAUSTED = "fetch_exhausted"
 REASON_PROXY_RETRY = "proxy_retry"
+# 代理那一跳停在认证中间页上，让扩展在后台标签页里跑完它再看一次（见 `MAX_PROXY_SETTLES`）。
+REASON_PROXY_SETTLE = "proxy_settle"
 REASON_PDF_NOT_FOUND = "pdf_not_found"
 # 出版商页面上明写着"你没有这篇的访问权限"（Paperpile 的 `pdf_restricted_sigs`，
 # 我们那份按家配的词表在 extension/publisher_rules.js）。**和"要登录"必须分开**：
@@ -444,6 +446,19 @@ _STEP_FETCH_ISSUED = "fetch_issued"
 MAX_RESUME_RECHECKS = 6
 _STEP_RESUME_OPENED = "resume_opened"
 
+# ── 代理认证中间页：先别下结论 ─────────────────────────────────────────────
+#
+# 实测（2026-12-07，trace 1992/1993 等一整批）：用户 SSO 明明登着，代理那一跳
+# `<代理>/login?url=<目标>` 回来的却是标题 `Shibboleth Authentication Request` 的
+# 中间页——它要靠页面脚本自己往下跳，而扩展的后台 fetch **不执行脚本**，于是观察
+# 永远停在这一页上，被弱证据那一支判成「代理没登录」。
+#
+# 所以这种观察不下结论：让扩展开一个**后台标签页**把它跑完（代理会话 cookie 随之
+# 落下），再后台取一次。最多这么试几次，还停在那儿才判没登录——仍然只判这一篇，
+# **不写**全局结论（见 `_record_proxy_session_verdict`）。
+MAX_PROXY_SETTLES = 2
+_STEP_PROXY_SETTLE = REASON_PROXY_SETTLE  # 同名：卡片的步骤短句直接查得到
+
 # 这些 reason 下的 job 才归扩展管（`/pending` 只列这些）。
 #
 # `captcha_required` / `auth_required` **故意不在这里**：那两个是"球在用户那边"，
@@ -455,6 +470,7 @@ EXTENSION_REASONS = (
     REASON_AWAITING_RESUME,
     REASON_RECHECK,
     REASON_PROXY_RETRY,
+    REASON_PROXY_SETTLE,
     REASON_PDF_FOUND,
     REASON_PROXY_PROBE,
     REASON_PROXY_LOGIN,
@@ -1737,6 +1753,22 @@ def proxy_login_running(db: Session, account_id: int) -> bool:
     return _live_proxy_test(db, account_id, reasons=_LOGIN_LIVE_REASONS) is not None
 
 
+def _is_same_login_request(url: str, asked_for: str) -> bool:
+    """落地地址是不是**我们自己要去的**那条代理登录地址。
+
+    不能按字符串全等比：浏览器会把地址规范化（http 升 https、DOI 里的 `<>` 之类
+    做百分号编码），差一个编码就会被当成「停在代理登录页上」那条强证据。
+    """
+    if not url or not asked_for:
+        return False
+    landed, asked = urlsplit(url), urlsplit(asked_for)
+    return (
+        landed.hostname == asked.hostname
+        and landed.path == asked.path
+        and unquote(landed.query) == unquote(asked.query)
+    )
+
+
 def _next_step_when_blocked(
     db: Session, trace, observation: Mapping, *, account_id: int, blocked: str
 ) -> str:
@@ -1822,7 +1854,7 @@ def _next_step_when_blocked(
             on_proxy_login = (
                 not off_proxy
                 and landed_path.rstrip("/").endswith("/login")
-                and (observation.get("url") or "") != asked_for
+                and not _is_same_login_request(observation.get("url") or "", asked_for)
             )
             if bounced_to_institution or on_proxy_login:
                 # ★ **强证据**：顺手把「代理会话此刻不通」写进它唯一的住处，批量那道
@@ -1834,6 +1866,23 @@ def _next_step_when_blocked(
                 #   顺手改一个字段的含义，就是给同一个问题造了第二个答案。
                 _record_proxy_session_verdict(db, account_id, ok=False, landed=landed)
                 return REASON_PROXY_NOT_SIGNED_IN
+
+    # 还停在**我们自己打开的**代理登录地址上、页面是认证中间页而不是登录表单：
+    # 先别下结论，让扩展跑完它再看（见 `MAX_PROXY_SETTLES`）。有密码框的是真登录页，
+    # 有验证码/付费墙文字的各走各的老路。
+    if (
+        already_tried
+        and blocked == REASON_AUTH_REQUIRED
+        and observation.get("has_auth_prompt")
+        and not observation.get("has_password_field")
+        and not observation.get("has_paywall")
+        and _is_same_login_request(
+            observation.get("url") or "", proxy_url(trace.source_url, template) or ""
+        )
+        and sum(1 for step in trace.steps if step.step_type == _STEP_PROXY_SETTLE)
+        < MAX_PROXY_SETTLES
+    ):
+        return REASON_PROXY_SETTLE
 
     if blocked == REASON_CAPTCHA_REQUIRED:
         return REASON_CAPTCHA_REQUIRED
@@ -2006,7 +2055,7 @@ def next_command_for_job(db: Session, job_id: int, *, account_id: int) -> Comman
         return Command(
             op="open_hidden", url=_current_target_url(db, trace, account_id), req_id=req_id, hint="fresh"
         )
-    if job.reason == REASON_PROXY_RETRY:
+    if job.reason in (REASON_PROXY_RETRY, REASON_PROXY_SETTLE):
         # 换机构代理地址再开一次（见 `_next_step_when_no_pdf`）。同样 hint="fresh"：
         # 上一个标签页停在没权限的那版文章页上，留着没用。
         proxied = proxy_url(trace.source_url, proxy_template(db, account_id))
@@ -2019,10 +2068,17 @@ def next_command_for_job(db: Session, job_id: int, *, account_id: int) -> Comman
             )
             db.commit()
             return Command(op="fail", reason=REASON_NO_PROXY_CONFIGURED)
-        add_step(db, trace_id=trace.id, step_type=_STEP_PROXY_TRIED, action=proxied)
+        # `proxy_settle`：同一条地址，但扩展要先开后台标签页把认证中间页跑完再取。
+        # ★ 用 `open_hidden` + hint 而不是 `wait`：没重新加载的旧版扩展不认识这个
+        #   hint，会当普通 `open_hidden` 取一次照常上报，次数用完就收尾；换成 `wait`
+        #   它会什么都不做，任务一直吊到耐心钟到点。
+        settling = job.reason == REASON_PROXY_SETTLE
+        step_type = _STEP_PROXY_SETTLE if settling else _STEP_PROXY_TRIED
+        add_step(db, trace_id=trace.id, step_type=step_type, action=proxied)
         transition(db, job_id, "running", reason=REASON_FETCHING, allowed=FULLTEXT_TRANSITIONS)
         db.commit()
-        return Command(op="open_hidden", url=proxied, req_id=req_id, hint="fresh")
+        hint = REASON_PROXY_SETTLE if settling else "fresh"
+        return Command(op="open_hidden", url=proxied, req_id=req_id, hint=hint)
     if job.reason == REASON_PDF_FOUND:
         pdf_url = _latest_pdf_candidate(trace)
         if pdf_url is None:
@@ -2145,6 +2201,7 @@ FULLTEXT_STAGE_LABELS = {
     REASON_AWAITING_RESUME: "等你在那一页上弄完…",
     REASON_RECHECK: "重开文章页再看一次…",
     REASON_PROXY_RETRY: "换机构代理再试一次…",
+    REASON_PROXY_SETTLE: "等机构代理认证跳转…",
     REASON_PDF_NOT_FOUND: "没找到可下载的 PDF",
     REASON_ACCESS_RESTRICTED: "没有访问权限——机构订阅大概不覆盖这篇",
     REASON_PROXY_NOT_SIGNED_IN: "机构代理没登录",
