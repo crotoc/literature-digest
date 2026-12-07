@@ -9,7 +9,9 @@
 - `NO_HITS_MESSAGE`：AI 判断"章节列表和关键词都帮不上忙"时存的那条诚实
   消息的原文，调用方可以用它判断"这轮是不是没找到材料"
 - `AiChatError(AppError, status_code=502)`：调 LLM 失败或模型没输出可解析的回答
-- `ask(db, thread, question, *, provider, model, api_key, base_url=None, limit=8, history_turns=3, has_full_text=True, work_context=None, transport=None, resolve=None) -> ChatMessageDTO`
+- `ask(db, thread, question, *, provider, model, api_key, base_url=None, limit=8, history_turns=3, has_full_text=True, work_context=None, transport=None, resolve=None, asked=None) -> ChatMessageDTO`
+  ——**会自己 commit**：调 LLM 之前不持有 SQLite 写事务；用户消息先落库，回答事后写
+  （由调用方 commit）。`asked` 是调用方已经存好的用户消息（后台生成用）
 
 ## 依赖方向
 

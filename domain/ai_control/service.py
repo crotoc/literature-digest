@@ -288,6 +288,18 @@ def list_recent(
     return [_message_dto(r) for r in reversed(rows[:limit])], len(rows) > limit
 
 
+def latest_by_room(db: Session, *, account_id: int) -> dict[int | None, tuple[int, str]]:
+    """每个会话最新一条对话消息的 `(id, direction)`，键是 room_id（None = 命令栏）。页面靠它发现看不见的
+    会话里来了回复、哪些还在等回复。记忆条目、换话题标记、压缩摘要不算对话。"""
+    newest = select(func.max(AiControlMessage.id)).where(
+        AiControlMessage.account_id == account_id,
+        AiControlMessage.kind.not_in((*_HIDDEN_KINDS, "summary")),
+    ).group_by(AiControlMessage.room_id)
+    rows = db.execute(select(AiControlMessage.room_id, AiControlMessage.id, AiControlMessage.direction)
+                      .where(AiControlMessage.id.in_(newest)))
+    return {room_id: (message_id, direction) for room_id, message_id, direction in rows}
+
+
 # ── 机器人这一侧 ────────────────────────────────────────────────────────
 
 def accounts_with_pending(db: Session) -> list[int]:

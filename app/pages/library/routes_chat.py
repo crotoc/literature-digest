@@ -27,25 +27,39 @@
 "要不要再加检索材料"，不影响"元信息给不给"。面板上有一句话标出当前走的
 是哪种材料，不让用户猜。
 
+**面板发消息不等回答**：存下问题就返回（带「思考中」占位），回答用
+`BackgroundTasks` 在后台生成，前端（`app/static/chat.js`）轮询 `.../reply` 取回。
+同一个会话有问题在生成时不收第二个。状态怎么判定见 `app/shell/work_chat`。
+面板开着时也一直轮询这个接口，别处（Telegram/机器人）写进同一会话的话会自己出现。
+
+**嵌入模式 `?embed=1`**（给「AI 控制」页放进 iframe）：同一个页面，去掉站点导航，
+撑满容器高度，离开聊天的链接开新标签页（不动外层窗口）。`embed=1` 要跟着每个链接/表单/重定向走。
+
 面板上的「重建索引」按钮（`/chat/reindex`）做完带一个结果代码跳回聊天页，
 文字在 `_REINDEX_NOTICES`，URL 里不放自由文本。
 """
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi import APIRouter, BackgroundTasks, Depends, Form, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
 from app.bot.config import mirror_target
 from app.pages.library.guards import _require_library, _require_work_in_library
 from app.shell.chat_rooms import drop_room_for_thread, ensure_room, rename_for_thread, sync_turn
 from app.shell.deps import ai_llm_resolve, ai_llm_transport, blob_store, current_account, db
 from app.shell.templating import templates
-from app.shell.work_chat import chat_turn, ensure_indexed
+from app.shell.work_chat import (
+    STALE_MESSAGE,
+    ensure_indexed,
+    generate_reply,
+    start_turn,
+    turn_state,
+)
 from caps.blobstore import BlobStoreError
 from caps.pdftext import PdfTextError
 from domain.accounts import AccountDTO
-from domain.ai_control import enable_telegram, get_room, post_agent_message
+from domain.ai_control import enable_telegram, find_room_for_chat, get_room, post_agent_message
 from domain.attachments import list_attachments_for_work
 from domain.chat_threads import (
     ChatThreadDTO,
@@ -63,9 +77,12 @@ from features.pdf_index import find_main_pdf_for_index, index_attachment, index_
 router = APIRouter()
 
 
-def _chat_url(slug_and_id: str, work_id: int, *, thread_id: int | None = None) -> str:
+def _chat_url(slug_and_id: str, work_id: int, *, thread_id: int | None = None, embed: bool = False) -> str:
     url = f"/l/{slug_and_id}/works/{work_id}/chat"
-    return f"{url}?thread_id={thread_id}" if thread_id is not None else url
+    params = [f"thread_id={thread_id}"] if thread_id is not None else []
+    if embed:
+        params.append("embed=1")
+    return f"{url}?{'&'.join(params)}" if params else url
 
 
 def _thread_label(session, thread: ChatThreadDTO) -> str:
@@ -164,6 +181,7 @@ def chat_view(
     request: Request,
     thread_id: int | None = Query(None),
     panel: bool = Query(False),
+    embed: bool = Query(False),
     reindex: str | None = Query(None),
     account: AccountDTO | None = Depends(current_account),
     session=Depends(db),
@@ -174,43 +192,67 @@ def chat_view(
     library_id = _require_library(session, account.id, slug_and_id)
     work = _require_work_in_library(session, library_id, work_id)
 
-    has_full_text = ensure_indexed(session, work_id, store=store)
-    chunk_summary = _chunk_summary(session, work_id) if has_full_text else None
-
-    threads = list_threads_for_work(session, work_id=work_id, account_id=account.id)
     if thread_id is not None:
         try:
             active_thread = get_thread(session, thread_id, account_id=account.id)
         except ChatThreadNotFound:
             raise HTTPException(status_code=404, detail="会话不存在") from None
     else:
+        threads = list_threads_for_work(session, work_id=work_id, account_id=account.id)
         active_thread = threads[0] if threads else None
-
-    messages = list_messages(session, active_thread.id) if active_thread else []
-    thread_labels = {t.id: _thread_label(session, t) for t in threads}
 
     # `?panel=1`：只回两栏面板本身，不套页面外壳。卡片的 💬 入口和页内切换
     # 会话/新建/删除都靠 JS fetch 这个变体再把结果塞进抽屉或原地换掉面板
     # （`base.html` 的 `__chatSwapPanel`）；没有它就是整页（`chat.html`），
     # 两条路径背后是同一个 context，模板也是同一份 `_chat_panel.html`。
     template_name = "library/_chat_panel.html" if panel else "library/chat.html"
-    return templates.TemplateResponse(
-        request,
-        template_name,
-        {
-            "slug_and_id": slug_and_id,
-            "work": work,
-            "has_full_text": has_full_text,
-            "chunk_summary": chunk_summary,
-            "index_problem": _index_problem(session, work_id, has_full_text=has_full_text),
-            "reindex_notice": _REINDEX_NOTICES.get(reindex),
-            "threads": threads,
-            "thread_labels": thread_labels,
-            "active_thread": active_thread,
-            "messages": messages,
-            "telegram_handoff": _handoff_available(session, account.id),
-        },
-    )
+    context = _panel_context(session, account.id, slug_and_id, work, active_thread, store=store)
+    context.update(reindex_notice=_REINDEX_NOTICES.get(reindex), embed=embed)
+    return templates.TemplateResponse(request, template_name, context)
+
+
+def _room_url(session, account_id: int, thread_id: int) -> str | None:
+    """这个会话在「AI 控制」里对应的那一场；还没有就是 `None`。"""
+    room = find_room_for_chat(session, account_id=account_id, chat_thread_id=thread_id)
+    return f"/ai?room={room.id}" if room else None
+
+
+def _turn_context(messages: list) -> dict:
+    """消息列表末尾要不要挂「思考中」占位（`pending`）或中断提示（`stale_note`）。"""
+    state = turn_state(messages)
+    return {"pending": state == "pending", "stale_note": STALE_MESSAGE if state == "stale" else None}
+
+
+def _openable_pdf(session, work_id: int):
+    """聊天页顶部「PDF」按钮打开哪一份：主 PDF（索引用的那份）优先，否则第一份 PDF——和文献卡片一样点了就看。"""
+    main = find_main_pdf_for_index(session, work_id)
+    if main is not None:
+        return main
+    return next((a for a in list_attachments_for_work(session, work_id) if a.content_type == "application/pdf"), None)
+
+
+def _panel_context(session, account_id: int, slug_and_id: str, work, active_thread, *, store) -> dict:
+    work_id = work.id
+    has_full_text = ensure_indexed(session, work_id, store=store)
+    chunk_summary = _chunk_summary(session, work_id) if has_full_text else None
+
+    threads = list_threads_for_work(session, work_id=work_id, account_id=account_id)
+    messages = list_messages(session, active_thread.id) if active_thread else []
+    return {
+        "slug_and_id": slug_and_id,
+        "work": work,
+        "has_full_text": has_full_text,
+        "chunk_summary": chunk_summary,
+        "index_problem": _index_problem(session, work_id, has_full_text=has_full_text),
+        "threads": threads,
+        "thread_labels": {t.id: _thread_label(session, t) for t in threads},
+        "active_thread": active_thread,
+        "messages": messages,
+        "telegram_handoff": _handoff_available(session, account_id),
+        "room_url": _room_url(session, account_id, active_thread.id) if active_thread else None,
+        "pdf_attachment": _openable_pdf(session, work_id),
+        **_turn_context(messages),
+    }
 
 
 @router.post("/l/{slug_and_id}/works/{work_id}/chat/reindex")
@@ -218,6 +260,7 @@ def reindex_work_route(
     slug_and_id: str,
     work_id: int,
     thread_id: int | None = Query(None),
+    embed: bool = Query(False),
     account: AccountDTO | None = Depends(current_account),
     session=Depends(db),
     store=Depends(blob_store),
@@ -239,7 +282,7 @@ def reindex_work_route(
     else:
         code = missing or ("ok" if result.chunk_count else "empty")
 
-    url = _chat_url(slug_and_id, work_id, thread_id=thread_id)
+    url = _chat_url(slug_and_id, work_id, thread_id=thread_id, embed=embed)
     separator = "&" if "?" in url else "?"
     return RedirectResponse(f"{url}{separator}reindex={code}", status_code=303)
 
@@ -289,6 +332,7 @@ def hand_off_to_telegram_route(
 def create_chat_thread_route(
     slug_and_id: str,
     work_id: int,
+    embed: bool = Query(False),
     account: AccountDTO | None = Depends(current_account),
     session=Depends(db),
 ):
@@ -298,7 +342,8 @@ def create_chat_thread_route(
     _require_work_in_library(session, library_id, work_id)
 
     thread = create_thread(session, work_id=work_id, account_id=account.id)
-    return RedirectResponse(_chat_url(slug_and_id, work_id, thread_id=thread.id), status_code=303)
+    url = _chat_url(slug_and_id, work_id, thread_id=thread.id, embed=embed)
+    return RedirectResponse(url, status_code=303)
 
 
 @router.post("/l/{slug_and_id}/works/{work_id}/chat/threads/{thread_id}/messages")
@@ -307,14 +352,18 @@ def post_chat_message_route(
     work_id: int,
     thread_id: int,
     request: Request,
+    background: BackgroundTasks,
     question: str = Form(...),
     partial: bool = Query(False),
+    embed: bool = Query(False),
     account: AccountDTO | None = Depends(current_account),
     session=Depends(db),
     store=Depends(blob_store),
     transport=Depends(ai_llm_transport),
     resolve=Depends(ai_llm_resolve),
 ):
+    """存下问题就返回，回答在后台生成。`partial=1`（JS）回这一问 +「思考中」占位；
+    否则（没有 JS）303 回聊天页，页面上是同样的占位。"""
     if account is None:
         return RedirectResponse("/login", status_code=303)
     library_id = _require_library(session, account.id, slug_and_id)
@@ -324,15 +373,78 @@ def post_chat_message_route(
     except ChatThreadNotFound:
         raise HTTPException(status_code=404, detail="会话不存在") from None
 
-    new_messages = chat_turn(
-        session, account.id, work, thread, question, store=store, transport=transport, resolve=resolve
-    )
-    # 同一段聊天的另一个窗口（AI 控制/Telegram）要看得到面板里说的话
-    sync_turn(session, account.id, thread, _thread_label(session, thread), new_messages)
+    back = RedirectResponse(
+        _chat_url(slug_and_id, work_id, thread_id=thread_id, embed=embed), status_code=303)
+    question = question.strip()
+    if not question:
+        return HTMLResponse("") if partial else back
 
-    if partial:
-        return templates.TemplateResponse(request, "library/_chat_turn.html", {"messages": new_messages})
-    return RedirectResponse(_chat_url(slug_and_id, work_id, thread_id=thread_id), status_code=303)
+    account_id = account.id
+
+    def sync(db_session, new_messages) -> None:
+        # 同一段聊天的另一个窗口（AI 控制/Telegram）要看得到面板里说的话
+        sync_turn(db_session, account_id, thread, _thread_label(db_session, thread), new_messages)
+
+    asked = start_turn(session, thread, question, on_saved=sync)
+    if asked is None:
+        # 另一个标签页/窗口刚问过。问题没存，原样还给用户。
+        if partial:
+            context = _turn_context(list_messages(session, thread.id))
+            context.update(messages=[], rejected_question=question)
+            return templates.TemplateResponse(request, "library/_chat_turn.html", context)
+        context = _panel_context(session, account_id, slug_and_id, work, thread, store=store)
+        context.update(rejected_question=question, draft=question, embed=embed)
+        return templates.TemplateResponse(request, "library/chat.html", context, status_code=409)
+
+    background.add_task(
+        generate_reply,
+        # 和请求用同一个依赖开 session（测试里覆盖过的也跟着走）
+        request.app.dependency_overrides.get(db, db),
+        account_id, work, thread, asked,
+        store=store, transport=transport, resolve=resolve, on_saved=sync,
+    )
+    if not partial:
+        return back
+    context = _turn_context([asked])
+    # 第一问时「AI 控制」的会话是刚建的，面板还没有链接——随占位带回去
+    context.update(messages=[asked], room_url=_room_url(session, account_id, thread_id))
+    session.commit()  # 读完就放掉连接，别让它陪着后台任务一起等
+    return templates.TemplateResponse(request, "library/_chat_turn.html", context)
+
+
+@router.get("/l/{slug_and_id}/works/{work_id}/chat/threads/{thread_id}/reply")
+def poll_chat_reply_route(
+    slug_and_id: str,
+    work_id: int,
+    thread_id: int,
+    request: Request,
+    after: int = Query(0, description="面板上最后一条消息的 id；一条都没有就是 0"),
+    waiting: bool = Query(False, description="面板上是不是挂着「思考中」"),
+    account: AccountDTO | None = Depends(current_account),
+    session=Depends(db),
+):
+    """面板轮询用：没有变化回 204；有就回 `after` 之后的消息 + 末尾的占位/提示。
+    等自己那问的回答、看别处写进来的新话，走的是同一个接口。"""
+    if account is None:
+        return Response(status_code=401)
+    library_id = _require_library(session, account.id, slug_and_id)
+    _require_work_in_library(session, library_id, work_id)
+    try:
+        get_thread(session, thread_id, account_id=account.id)
+    except ChatThreadNotFound:
+        raise HTTPException(status_code=404, detail="会话不存在") from None
+    messages = list_messages(session, thread_id)
+    newer = messages
+    if after:
+        position = next((i for i, m in enumerate(messages) if m.id == after), None)
+        if position is None:
+            raise HTTPException(status_code=404, detail="消息不存在")
+        newer = messages[position + 1:]
+    context = _turn_context(messages)
+    if not newer and context["pending"] == waiting:
+        return Response(status_code=204)
+    context["messages"] = newer
+    return templates.TemplateResponse(request, "library/_chat_turn.html", context)
 
 
 @router.post("/l/{slug_and_id}/works/{work_id}/chat/threads/{thread_id}/rename")
@@ -341,6 +453,7 @@ def rename_chat_thread_route(
     work_id: int,
     thread_id: int,
     title: str = Form(...),
+    embed: bool = Query(False),
     account: AccountDTO | None = Depends(current_account),
     session=Depends(db),
 ):
@@ -354,7 +467,8 @@ def rename_chat_thread_route(
         raise HTTPException(status_code=404, detail="会话不存在") from None
     rename_for_thread(session, account.id, thread_id, _thread_label(session, renamed))
 
-    return RedirectResponse(_chat_url(slug_and_id, work_id, thread_id=thread_id), status_code=303)
+    url = _chat_url(slug_and_id, work_id, thread_id=thread_id, embed=embed)
+    return RedirectResponse(url, status_code=303)
 
 
 @router.post("/l/{slug_and_id}/works/{work_id}/chat/threads/{thread_id}/delete")
@@ -362,6 +476,7 @@ def delete_chat_thread_route(
     slug_and_id: str,
     work_id: int,
     thread_id: int,
+    embed: bool = Query(False),
     account: AccountDTO | None = Depends(current_account),
     session=Depends(db),
 ):
@@ -380,4 +495,4 @@ def delete_chat_thread_route(
             status_code=502, detail=f"Telegram 里的话题没删掉：{exc}。聊天先保留，处理后再删。") from None
     delete_thread(session, thread_id, account_id=account.id)
 
-    return RedirectResponse(_chat_url(slug_and_id, work_id), status_code=303)
+    return RedirectResponse(_chat_url(slug_and_id, work_id, embed=embed), status_code=303)

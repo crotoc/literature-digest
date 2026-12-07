@@ -1,4 +1,4 @@
-"""`/ai`：桌面 AI 控制页 + 它的小接口（轮询、发消息、点按钮、删会话、命令对话目录）。"""
+"""`/ai`：桌面 AI 控制页 + 它的小接口（轮询、发消息、点按钮、删会话、命令对话目录、聊文献会话嵌入的聊天面板地址）。"""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from app.bot.config import mirror_target
 from app.shell.chat_rooms import drop_room_for_thread
 from app.shell.deps import current_account, db
+from app.shell.liburl import library_path
 from app.shell.registry import NavItem
 from app.shell.templating import local_time, templates
 from domain.accounts import AccountDTO
@@ -18,6 +19,7 @@ from domain.ai_control import (
     delete_room,
     get_room,
     get_segment,
+    latest_by_room,
     list_messages,
     list_recent,
     list_rooms,
@@ -27,7 +29,9 @@ from domain.ai_control import (
     segment_messages,
     sync_segments,
 )
-from domain.chat_threads import ChatThreadNotFound, delete_thread
+from domain.chat_threads import ChatThreadNotFound, delete_thread, get_thread
+from domain.libraries import LibraryNotFound, get_library, resolve_scope
+from domain.works import WorkNotFound, get_work
 from features.chat_delivery import delete_topic_for_destination
 
 router = APIRouter()
@@ -52,8 +56,15 @@ def _room_param(value: int | None) -> int | None:
 
 def _rooms_json(session, account_id: int) -> list[dict]:
     return [{"id": r.id, "title": r.title, "status": r.status,
-             "telegram": r.telegram_state in ("linked", "closed")}
+             "telegram": r.telegram_state in ("linked", "closed"),
+             "paper": r.chat_thread_id is not None}     # 聊文献的会话：页面嵌文献库的聊天面板
             for r in list_rooms(session, account_id=account_id)]
+
+
+def _latest_json(session, account_id: int) -> dict[str, dict]:
+    """每个会话最新一条消息的 id 和方向（键是会话 id，"0" = 命令栏）：页面用它画未读点和「思考中」。"""
+    return {str(room_id or 0): {"id": message_id, "direction": direction}
+            for room_id, (message_id, direction) in latest_by_room(session, account_id=account_id).items()}
 
 
 def _mirror(session, account_id: int) -> bool:
@@ -75,9 +86,10 @@ def ai_control_page(
         return RedirectResponse("/ai", status_code=303)
     return templates.TemplateResponse(request, "ai_control/index.html", {
         "active_nav": "ai_control", "room_id": room_id or 0,
-        # 最近一页随页面一起给：打开/切标签时整段对话第一帧就在，不用等一次轮询再画
+        # 最近一页随页面一起给：打开页面时整段对话第一帧就在，不用等一次轮询再画（之后切标签在页面内完成）
         "initial": [_message_json(m) for m in recent], "has_more": has_more,
         "rooms": _rooms_json(session, account.id), "mirror": _mirror(session, account.id),
+        "latest": _latest_json(session, account.id),
     })
 
 
@@ -98,7 +110,7 @@ def ai_control_poll(
     except RoomNotFound:
         return JSONResponse({"detail": "会话不存在"}, status_code=404)
     return {"messages": [_message_json(m) for m in messages], "has_more": has_more,
-            "rooms": _rooms_json(session, account.id)}
+            "rooms": _rooms_json(session, account.id), "latest": _latest_json(session, account.id)}
 
 
 @router.get("/ai/history")
@@ -115,6 +127,34 @@ def ai_control_history(
     except RoomNotFound:
         return JSONResponse({"detail": "会话不存在"}, status_code=404)
     return {"messages": [_message_json(m) for m in messages], "has_more": has_more}
+
+
+def _embed_url(session, account_id: int, chat_thread_id: int) -> str | None:
+    """文献库里这场聊天的嵌入版地址。聊天会话/论文已删、或账号已经不在那个库里 → `None`。"""
+    try:
+        thread = get_thread(session, chat_thread_id, account_id=account_id)
+        work = get_work(session, thread.work_id)
+        resolve_scope(session, account_id=account_id, library_id=work.library_id)
+        library_url = library_path(get_library(session, work.library_id))
+    except (ChatThreadNotFound, WorkNotFound, LibraryNotFound):
+        return None
+    return f"{library_url}works/{work.id}/chat?thread_id={thread.id}&embed=1"
+
+
+@router.get("/ai/rooms/{room_id}/paper")
+def ai_control_room_paper(
+    room_id: int, account: AccountDTO | None = Depends(current_account), session=Depends(db),
+):
+    """聊文献的会话要嵌哪个页面；`embed_url` 为 `None` 就按普通会话显示。"""
+    if account is None:
+        return _UNAUTHORIZED
+    try:
+        room = get_room(session, account_id=account.id, room_id=room_id)
+    except RoomNotFound:
+        return JSONResponse({"detail": "会话不存在"}, status_code=404)
+    if room.chat_thread_id is None:
+        return {"embed_url": None}
+    return {"embed_url": _embed_url(session, account.id, room.chat_thread_id)}
 
 
 def _segment_json(s: SegmentDTO) -> dict:

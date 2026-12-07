@@ -286,7 +286,13 @@ def test_post_message_with_partial_returns_a_fragment_not_a_full_page(client):
     )
     assert response.status_code == 200
     assert "<!doctype html>" not in response.text.lower()
-    assert "答案" in response.text
+    # 马上返回：只有这一问 +「思考中」占位，回答在后台生成、轮询取回
+    assert "what does baicalin do" in response.text and "思考中" in response.text
+    assert "答案" not in response.text
+    asked_id = re.search(r'data-chat-id="(\d+)"', response.text).group(1)
+    reply = client.get(
+        f"{library_url}works/{work_id}/chat/threads/{thread_id}/reply?after={asked_id}&waiting=1")
+    assert reply.status_code == 200 and "答案" in reply.text and "data-chat-poll" not in reply.text
 
 
 def test_no_ai_connection_is_recorded_as_a_system_message_not_a_500(client):
@@ -613,7 +619,7 @@ def test_old_thread_sees_the_full_text_once_the_pdf_arrives(client):
     _create_ai_profile(client)
     created = client.post(f"{library_url}works/{work_id}/chat/threads")
     thread_id = int(re.search(r"thread_id=(\d+)", str(created.url)).group(1))
-    url = f"{library_url}works/{work_id}/chat/threads/{thread_id}/messages?partial=1"
+    url = f"{library_url}works/{work_id}/chat/threads/{thread_id}/messages"
     client.app.dependency_overrides[ai_llm_transport_dependency] = lambda: _answer_transport(
         "根据标题和摘要来看……"
     )
@@ -623,3 +629,16 @@ def test_old_thread_sees_the_full_text_once_the_pdf_arrives(client):
     response = client.post(url, data={"question": "Do you have fulltext?"})
 
     assert "Yes. The full-text PDF is indexed" in response.text
+
+
+def test_chat_page_offers_the_pdf_like_the_card_does(client):
+    _register(client, username="pdfbtn", email="pdfbtn@example.org")
+    library_id = _library_id(client)
+    library_url = _library_url(client)
+    work_id = _import_sample(client)
+    page = client.get(f"{library_url}works/{work_id}/chat")
+    assert "📄 PDF" not in page.text
+    _attach_main_pdf(client, library_id=library_id, work_id=work_id)
+    for query in ("", "?embed=1", "?panel=1"):
+        html = client.get(f"{library_url}works/{work_id}/chat{query}").text
+        assert "📄 PDF" in html and f"works/{work_id}/attachments/" in html

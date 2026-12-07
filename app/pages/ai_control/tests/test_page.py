@@ -3,14 +3,20 @@
 from app.shell.deps import db as db_dependency
 from domain.accounts import AccountNotFound, get_account
 from domain.ai_control import (
+    bind_chat_thread,
     claim_pending,
     list_segments,
     open_room,
     post_agent_message,
+    post_memory_summary,
+    post_memory_turn,
     post_topic_break,
     post_user_text,
     set_segment_card,
 )
+from domain.chat_threads import create_thread
+from domain.libraries import default_library_for_account
+from domain.works import create_work, soft_delete_work
 
 PASSWORD = "correct-horse-battery-staple"
 
@@ -48,6 +54,7 @@ def test_anonymous_is_sent_to_login_and_apis_say_401(client):
     assert client.get("/ai/history?before=1").status_code == 401
     assert client.get("/ai/segments").status_code == 401
     assert client.get("/ai/segments/1").status_code == 401
+    assert client.get("/ai/rooms/1/paper").status_code == 401
 
 
 def test_page_renders_and_is_in_the_nav(client):
@@ -106,7 +113,8 @@ def test_closed_room_refuses_new_messages_but_still_shows_history(client):
     assert client.post("/ai/send", data={"text": "还想问", "room": room.id}).status_code == 409
     shown = client.get(f"/ai/poll?room={room.id}").json()
     assert [m["body"] for m in shown["messages"]] == ["历史"]
-    assert shown["rooms"] == [{"id": room.id, "title": "💬 某篇", "status": "closed", "telegram": False}]
+    assert shown["rooms"] == [{"id": room.id, "title": "💬 某篇", "status": "closed", "telegram": False,
+                               "paper": False}]
 
 
 def test_delete_room_removes_it_and_its_messages(client):
@@ -226,5 +234,75 @@ def test_directory_button_is_only_on_the_command_tab(client):
     session, account = _db(client), _account_id(client)
     room = open_room(session, account_id=account, title="聊")
     session.commit()
-    assert 'id="aic-dir-open"' in client.get("/ai").text
-    assert "aic-dir-open" not in client.get(f"/ai?room={room.id}").text
+    # 切标签在页面内完成，目录总是渲染好的；在别的会话里整块藏起来
+    assert '<div id="aic-dir-wrap">' in client.get("/ai").text
+    assert '<div id="aic-dir-wrap" hidden>' in client.get(f"/ai?room={room.id}").text
+
+
+def test_poll_reports_the_latest_message_of_every_room(client):
+    """页面靠它发现看不见的会话里来了回复（未读点）、哪些在等回复（思考中）。"""
+    _register(client, "alice")
+    session, account = _db(client), _account_id(client)
+    answered = open_room(session, account_id=account, title="答过了")
+    asking = open_room(session, account_id=account, title="在等")
+    open_room(session, account_id=account, title="空的")
+    post_user_text(session, account_id=account, room_id=answered.id, text="问")
+    reply = post_agent_message(session, account_id=account, room_id=answered.id, text="答")
+    question = post_user_text(session, account_id=account, room_id=asking.id, text="还没回")
+    command = post_user_text(session, account_id=account, room_id=None, text="命令")
+    # 记忆条目、压缩摘要、换话题标记不算「回复」
+    note = post_memory_turn(session, account_id=account, user_text="命令", note="n")
+    post_memory_summary(session, account_id=account, summary="摘要", covers_through=note)
+    post_topic_break(session, account_id=account)
+    session.commit()
+    expected = {"0": {"id": command.id, "direction": "in"},
+                str(answered.id): {"id": reply.id, "direction": "out"},
+                str(asking.id): {"id": question.id, "direction": "in"}}
+    assert client.get("/ai/poll").json()["latest"] == expected
+    assert client.get(f"/ai/poll?room={asking.id}&after={question.id}").json()["latest"] == expected
+    _register(client, "bob")
+    assert client.get("/ai/poll").json()["latest"] == {}
+
+
+def _paper_room(client, name="alice"):
+    """一篇文献 + 一个聊天会话 + 绑着它的 AI 控制会话。"""
+    _register(client, name)
+    session, account = _db(client), _account_id(client, name)
+    library = default_library_for_account(session, account)
+    work = create_work(session, library_id=library.id, title="认知韧性综述")
+    thread = create_thread(session, work_id=work.id, account_id=account)
+    room = open_room(session, account_id=account, title="💬 认知韧性综述")
+    bind_chat_thread(session, account_id=account, room_id=room.id, chat_thread_id=thread.id)
+    session.commit()
+    return session, account, work, room
+
+
+def test_paper_room_embeds_the_library_chat_of_that_thread(client):
+    _session, _account, work, room = _paper_room(client)
+    [listed] = client.get("/ai/poll").json()["rooms"]
+    assert listed["paper"] is True
+    url = client.get(f"/ai/rooms/{room.id}/paper").json()["embed_url"]
+    assert url.startswith("/l/") and f"/works/{work.id}/chat?thread_id=" in url and url.endswith("&embed=1")
+    assert client.get(url).status_code == 200
+
+
+def test_rooms_without_a_paper_use_the_normal_view(client):
+    session, account, work, room = _paper_room(client)
+    plain = open_room(session, account_id=account, title="没绑论文")
+    session.commit()
+    assert client.get(f"/ai/rooms/{plain.id}/paper").json() == {"embed_url": None}
+    soft_delete_work(session, work.id)
+    session.commit()
+    assert client.get(f"/ai/rooms/{room.id}/paper").json() == {"embed_url": None}
+
+
+def test_embed_url_is_private_to_the_account(client):
+    _session, _account, _work, room = _paper_room(client)
+    _register(client, "bob")
+    assert client.get(f"/ai/rooms/{room.id}/paper").status_code == 404
+    # 就算 bob 自己的会话绑上了别人的聊天会话 id，也什么都看不到
+    session, bob = _db(client), _account_id(client, "bob")
+    mine = open_room(session, account_id=bob, title="bob 的")
+    bind_chat_thread(session, account_id=bob, room_id=mine.id, chat_thread_id=1)
+    session.commit()
+    assert client.get(f"/ai/rooms/{mine.id}/paper").json() == {"embed_url": None}

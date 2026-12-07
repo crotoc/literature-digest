@@ -8,19 +8,25 @@
    `data-chat-nav`：切换会话的链接、新建/改名/删除会话的表单——JS 渐进增强时
    拦下来，换成带 `panel=1` 的新内容，不整页刷新/不让抽屉跳出当前覆盖层
    （见 base.html 的 `__chatSwapPanel`）。没有 JS 时就是普通链接/表单提交，
-   原样整页跳转——两条路径都要能用，这不是唯一路径。 #}
+   原样整页跳转——两条路径都要能用，这不是唯一路径。
+
+   `embed`（嵌在「AI 控制」的 iframe 里）：每个链接/表单带上 `embed=1`；离开聊天的
+   链接和表单开在一个固定名字的新标签页——不能动外层窗口，那会丢掉「AI 控制」页的
+   草稿和别的嵌入聊天。（不加 `rel="noopener"`：加了就没法复用同一个标签页。） #}
+{% set embed_q = "?embed=1" if embed else "" %}
+{% set away = ' target="ld-from-chat"'|safe if embed else "" %}
 <div class="chat-panel">
   <aside class="chat-panel-rail">
     <div class="chat-panel-rail-header">
       <span class="chat-panel-title" title="{{ work.title }}">{{ work.title }}</span>
-      <form method="post" action="/l/{{ slug_and_id }}/works/{{ work.id }}/chat/threads" data-chat-nav>
+      <form method="post" action="/l/{{ slug_and_id }}/works/{{ work.id }}/chat/threads{{ embed_q }}" data-chat-nav>
         <button type="submit" class="chat-new-thread-btn" title="新建会话" aria-label="新建会话">＋</button>
       </form>
     </div>
     <div class="chat-thread-list">
       {% for t in threads %}
         <div class="chat-thread-row{% if active_thread and t.id == active_thread.id %} active{% endif %}">
-          <a href="/l/{{ slug_and_id }}/works/{{ work.id }}/chat?thread_id={{ t.id }}"
+          <a href="/l/{{ slug_and_id }}/works/{{ work.id }}/chat?thread_id={{ t.id }}{% if embed %}&embed=1{% endif %}"
              class="chat-thread-item" data-chat-nav>
             <div class="chat-thread-label">{{ thread_labels[t.id] }}</div>
             <div class="chat-thread-time muted">{{ t.updated_at.strftime("%m-%d %H:%M") }}</div>
@@ -29,12 +35,12 @@
             <summary aria-label="更多">⋯</summary>
             <div class="chat-thread-more-panel">
               <form method="post" class="chat-thread-rename-form" data-chat-nav
-                    action="/l/{{ slug_and_id }}/works/{{ work.id }}/chat/threads/{{ t.id }}/rename">
+                    action="/l/{{ slug_and_id }}/works/{{ work.id }}/chat/threads/{{ t.id }}/rename{{ embed_q }}">
                 <input type="text" name="title" value="{{ thread_labels[t.id] }}" maxlength="80" required>
                 <button type="submit">改名</button>
               </form>
               <form method="post" data-chat-nav
-                    action="/l/{{ slug_and_id }}/works/{{ work.id }}/chat/threads/{{ t.id }}/delete"
+                    action="/l/{{ slug_and_id }}/works/{{ work.id }}/chat/threads/{{ t.id }}/delete{{ embed_q }}"
                     onsubmit="return confirm('删掉这个会话？不可撤销。')">
                 <button type="submit" class="chat-thread-more-danger">删除</button>
               </form>
@@ -73,15 +79,24 @@
         {% if index_problem %}<span class="chat-index-problem">{{ index_problem }}</span>{% endif %}
       </span>
       <form method="post" class="d-inline" data-chat-nav
-            action="/l/{{ slug_and_id }}/works/{{ work.id }}/chat/reindex{% if active_thread %}?thread_id={{ active_thread.id }}{% endif %}">
+            action="/l/{{ slug_and_id }}/works/{{ work.id }}/chat/reindex?{% if active_thread %}thread_id={{ active_thread.id }}{% endif %}{% if embed %}&embed=1{% endif %}">
         <button type="submit" class="btn btn-sm btn-link p-0"
                 title="按当前的主 PDF 重新建立全文索引">重建索引</button>
       </form>
+      {% if pdf_attachment %}
+        <a class="btn btn-sm work-pdf-btn" target="_blank" rel="noopener" title="打开 {{ pdf_attachment.filename }}"
+           href="/l/{{ slug_and_id }}/works/{{ work.id }}/attachments/{{ pdf_attachment.id }}/view">📄 PDF</a>
+      {% endif %}
+      {% if embed %}
+        <a class="chat-export-btn" href="/l/{{ slug_and_id }}/w/{{ work.id }}"{{ away }}>在文献库打开这篇</a>
+      {% endif %}
       {% if active_thread %}
+        <a class="chat-export-btn" data-chat-room-link{{ away }} href="{{ room_url or '/ai' }}"{% if not room_url %} hidden{% endif %}
+           title="同一段聊天在「AI 控制」里的会话">在 AI 控制打开</a>
         <button type="button" class="chat-export-btn" data-chat-export
                 title="导出这个会话为 .md" aria-label="导出这个会话为 .md">⬇ 导出会话</button>
         {% if telegram_handoff %}
-          <form method="post" class="d-inline"
+          <form method="post" class="d-inline"{{ away }}
                 action="/l/{{ slug_and_id }}/works/{{ work.id }}/chat/threads/{{ active_thread.id }}/to-telegram">
             <button type="submit" class="chat-export-btn"
                     title="转到「AI 控制」和 Telegram 继续聊：两边同步，聊天记录仍是这一个会话">📱 转到 Telegram 继续聊</button>
@@ -95,20 +110,24 @@
     {% if not active_thread %}
       <div class="chat-empty-state">
         还没开始聊这篇。
-        <form method="post" action="/l/{{ slug_and_id }}/works/{{ work.id }}/chat/threads" data-chat-nav>
+        <form method="post" action="/l/{{ slug_and_id }}/works/{{ work.id }}/chat/threads{{ embed_q }}" data-chat-nav>
           <button type="submit" class="btn btn-primary">开始一个新会话</button>
         </form>
       </div>
     {% else %}
-      <div class="chat-messages" data-chat-messages>
+      <div class="chat-messages" data-chat-messages
+           data-chat-updates="/l/{{ slug_and_id }}/works/{{ work.id }}/chat/threads/{{ active_thread.id }}/reply">
         {% include "library/_chat_turn.html" %}
       </div>
       <div class="chat-panel-footer">
         <form method="post" class="chat-input-form" data-chat-form
-              action="/l/{{ slug_and_id }}/works/{{ work.id }}/chat/threads/{{ active_thread.id }}/messages">
-          <textarea name="question" rows="1" placeholder="问点正文相关的问题……" required></textarea>
-          <button type="submit" class="chat-send-btn" aria-label="发送">↑</button>
+              action="/l/{{ slug_and_id }}/works/{{ work.id }}/chat/threads/{{ active_thread.id }}/messages{{ embed_q }}">
+          <textarea name="question" rows="1" placeholder="问点正文相关的问题……" required>{{ draft or "" }}</textarea>
+          <button type="submit" class="chat-send-btn" aria-label="发送"{% if pending %} disabled{% endif %}>↑</button>
         </form>
+        <div class="chat-busy-hint muted" data-chat-busy-hint{% if not pending %} hidden{% endif %}>
+          上一个问题还在生成回答，出来后才能接着问（草稿可以先写着）。
+        </div>
       </div>
     {% endif %}
   </div>

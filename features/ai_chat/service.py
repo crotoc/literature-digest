@@ -16,6 +16,11 @@ connections 的 feature"用的，`features/tag_grouping` 已经是这个模式�
 路由入口（和 `app/worker/registry._run_bulk_fulltext` 同一个"app 层组合
 两个 feature"理由）。本模块只管"索引已经有了（或者确实没有，搜不到就诚实
 说搜不到），怎么问答"。
+
+**事务约定（和 domain 层不同，本模块自己 commit）**：等 LLM 回答时不许攥着
+SQLite 写事务——一次生成可能几分钟，期间别处的写全部 `database is locked`。
+所以用户消息先 commit 再调模型，回答事后写（由调用方 commit）。调用方交进来的
+session 里已有的未提交改动（比如刚建的索引、刚开的会话）会一起提交。
 """
 
 from __future__ import annotations
@@ -30,7 +35,13 @@ from adapters.llm import anthropic, openai_compat
 from adapters.llm.anthropic import AnthropicError
 from adapters.llm.openai_compat import OpenAiCompatError
 from caps.redact import redact_text, with_known_values
-from domain.chat_threads import ChatMessageDTO, ChatThreadDTO, append_message, list_messages
+from domain.chat_threads import (
+    ChatMessageDTO,
+    ChatThreadDTO,
+    ChatThreadNotFound,
+    append_message,
+    list_messages,
+)
 from domain.pdf_chunks import (
     PdfChunkDTO,
     RetrievalHit,
@@ -385,6 +396,7 @@ def _route_via_outline(
     if resolve is not None:
         kwargs["resolve"] = resolve
 
+    db.commit()  # 等模型期间不持有事务
     try:
         result = _complete(provider, kwargs)
     except _PROVIDER_ERRORS:
@@ -420,6 +432,19 @@ def _history_for_llm(messages: Sequence[ChatMessageDTO], *, turns: int) -> list[
     return [{"role": m.role, "content": m.content} for m in recent]
 
 
+def _reply(
+    db: Session, asked: ChatMessageDTO, *, role: str, content: str, citations: list | None = None
+) -> ChatMessageDTO:
+    """写回答。生成期间没有锁，会话可能已经被删掉（SQLite 还会把 id 发给新会话），
+    所以先确认那条问题还在；不在就抛 `ChatThreadNotFound`，什么都不写。"""
+    db.expire_all()  # 别拿本 session 缓存的旧行当「还在」
+    if not any(
+        m.id == asked.id and m.created_at == asked.created_at for m in list_messages(db, asked.thread_id)
+    ):
+        raise ChatThreadNotFound(f"会话不存在：{asked.thread_id}")
+    return append_message(db, asked.thread_id, role=role, content=content, citations=citations)
+
+
 def ask(
     db: Session,
     thread: ChatThreadDTO,
@@ -435,8 +460,12 @@ def ask(
     work_context: str | None = None,
     transport=None,
     resolve=None,
+    asked: ChatMessageDTO | None = None,
 ) -> ChatMessageDTO:
     """问一轮，返回助手（或诚实兜底）那条消息的 DTO。
+
+    `asked`：调用方已经存好的那条用户消息（面板后台生成走这条）；不给就由本函数
+    存。两种情况下调 LLM 之前都已经 commit（见模块说明），LLM 失败时用户消息留着。
 
     `work_context`（文献元信息：标题/作者/期刊/年份/摘要）**不管
     `has_full_text` 是真是假都会用**——这是 `domain.works` 里已经确认过
@@ -464,12 +493,18 @@ def ask(
     不改存下来的历史。
     """
     prior_messages = list_messages(db, thread.id)
-    append_message(db, thread.id, role="user", content=question)
+    if asked is None:
+        asked = append_message(db, thread.id, role="user", content=question)
+    else:
+        # 历史只取这个问题之前的（同一会话别的入口可能在它之后又写了东西）
+        position = next((i for i, m in enumerate(prior_messages) if m.id == asked.id), None)
+        prior_messages = prior_messages[:position]
+    db.commit()
     history = _history_for_llm(prior_messages, turns=history_turns)
 
     if _is_availability_question(question):
         answer = _availability_answer(db, thread.work_id, question, has_full_text=has_full_text)
-        return append_message(db, thread.id, role="assistant", content=answer, citations=[])
+        return _reply(db, asked, role="assistant", content=answer, citations=[])
 
     status_note = _full_text_note(db, thread.work_id) if has_full_text else ""
     outdated = bool(status_note) and any(
@@ -486,9 +521,9 @@ def ask(
         )
         if direct_answer is not None:
             answer = redact_text(direct_answer, policy=with_known_values([api_key]))
-            return append_message(db, thread.id, role="assistant", content=answer, citations=[])
+            return _reply(db, asked, role="assistant", content=answer, citations=[])
         if not keyword_hits and not section_chunks:
-            return append_message(db, thread.id, role="system", content=NO_HITS_MESSAGE)
+            return _reply(db, asked, role="system", content=NO_HITS_MESSAGE)
 
         parts: list[str] = []
         citations: list[dict] = []
@@ -509,7 +544,7 @@ def ask(
         user_turn = turn_note + "\n\n".join(parts) + f"\n\n问题：{question}"
     else:
         if not work_context:
-            return append_message(db, thread.id, role="system", content=NO_CONTEXT_MESSAGE)
+            return _reply(db, asked, role="system", content=NO_CONTEXT_MESSAGE)
         user_turn = (
             f"这篇文献的元信息（没有可用的全文索引，只能依据这些回答）：\n\n"
             f"{work_context}\n\n问题：{question}"
@@ -530,13 +565,14 @@ def ask(
     if resolve is not None:
         kwargs["resolve"] = resolve
 
+    db.commit()  # 等模型期间不持有事务
     try:
         result = _complete(provider, kwargs)
     except _PROVIDER_ERRORS as exc:
         raise AiChatError(f"调用 LLM 失败：{exc}") from exc
 
     answer = redact_text(result.answer, policy=with_known_values([api_key]))
-    return append_message(db, thread.id, role="assistant", content=answer, citations=citations)
+    return _reply(db, asked, role="assistant", content=answer, citations=citations)
 
 
 # ── 收尾摘要（Telegram 聊天通道「聊完了」用；网页也能用）─────────────────────
