@@ -72,7 +72,10 @@
     el.appendChild(document.createTextNode(s.slice(last)));
   }
 
+  var seen = {};   // 已经画过的消息 id：并发的两次轮询拿到同一批消息时不重复画
   function draw(m, older) {
+    if (seen[m.id]) { return null; }
+    seen[m.id] = true;
     var box = document.createElement('div'); box.className = 'aic-msg ' + m.direction; box.dataset.id = m.id;
     if (m.origin === 'telegram' || (m.origin === 'web' && telegramOn())) {
       var tag = document.createElement('div'); tag.className = 'aic-from';
@@ -139,15 +142,17 @@
     var h = log.scrollHeight;
     api('/ai/history?room=' + room + '&before=' + oldest).then(function (j) {
       var anchor = moreBtn ? moreBtn.nextSibling : log.firstChild;
-      j.messages.forEach(function (m) { log.insertBefore(draw(m, true), anchor); });
+      j.messages.forEach(function (m) { var box = draw(m, true); if (box) { log.insertBefore(box, anchor); } });
       if (j.messages.length) { oldest = j.messages[0].id; }
       setMore(j.has_more);
       log.scrollTop += log.scrollHeight - h;     // 保持原来看的位置不跳
     }).catch(alertErr);
   }
 
+  var inflight = null;
   function poll() {
-    return api('/ai/poll?room=' + room + '&after=' + after).then(function (j) {
+    if (inflight) { return inflight; }     // 同一时间只有一个轮询在飞（发送/点按钮/定时器会同时触发）
+    inflight = api('/ai/poll?room=' + room + '&after=' + after).then(function (j) {
       if (!oldest && j.messages.length) { oldest = j.messages[0].id; setMore(j.has_more); }
       var stick = log.scrollTop + log.clientHeight >= log.scrollHeight - 40;
       j.messages.forEach(draw);
@@ -157,7 +162,8 @@
       text.disabled = !!(cur && cur.status === 'closed');
       if (text.disabled) { text.placeholder = '这个会话已结束；回「命令」栏重新开聊'; }
       if (stick || j.messages.length) { log.scrollTop = log.scrollHeight; }
-    }).catch(function () {});
+    }).catch(function () {}).then(function () { inflight = null; });
+    return inflight;
   }
 
   form.addEventListener('submit', function (ev) {
