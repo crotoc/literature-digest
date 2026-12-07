@@ -8,3 +8,5 @@ data
 .ruff_cache
 *.egg-info
 docs
+prod-data
+.env.prod

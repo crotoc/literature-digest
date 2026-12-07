@@ -1,0 +1,77 @@
+# literature-digest-v2 生产版（Docker）。和开发环境完全隔离：
+#   - 独立的 compose 项目名（ld2-prod）、独立的容器名和端口（默认 127.0.0.1:18012）
+#   - 独立的数据目录 ./prod-data（全新的 SQLite 库、blobs、bot 状态），不碰开发用的 ./data
+#   - 独立的密钥文件 .env.prod（不是开发用的 .env）
+#   - 不带 --reload，镜像里是某一时刻的代码快照；要更新就重新构建
+#
+# 用法（都在本目录下）：
+#   docker compose -f docker-compose.prod.yml up -d --build      # 构建并启动
+#   docker compose -f docker-compose.prod.yml ps                 # 状态
+#   docker compose -f docker-compose.prod.yml logs -f bot        # 看 web|worker|bot 日志
+#   docker compose -f docker-compose.prod.yml down               # 停（数据留在 ./prod-data）
+# 备份：先 down，再拷贝 ./prod-data（库、文件、bot 令牌都在里面）。
+#
+# 想让开发环境的机器人和生产版同时跑：Telegram 一个机器人令牌只能有一个进程收消息，
+# 生产版的账号请用**另一个机器人**和另一个群，否则两边抢消息。
+name: ld2-prod
+
+x-app: &app
+  build: .
+  image: literature-digest-v2:prod
+  restart: unless-stopped
+  env_file: .env.prod
+  environment: &env
+    APP_ENV: production
+    DATABASE_URL: sqlite:///./data/prod.sqlite3
+    BLOB_ROOT: /app/data/blobs
+    LOG_FILE: /app/data/app.log
+  volumes:
+    - ./prod-data:/app/data
+  logging:
+    driver: json-file
+    options: {max-size: "10m", max-file: "5"}
+
+services:
+  web:
+    <<: *app
+    container_name: ld2-prod-web
+    # 先升级数据库结构（幂等），只有它做迁移；worker/bot 等它健康后才起
+    command: sh -c "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 18002"
+    ports:
+      # 默认只绑本机。要从别的机器访问就设 LD_PROD_BIND=0.0.0.0（建议前面再挂反向代理 + HTTPS）
+      - "${LD_PROD_BIND:-127.0.0.1}:${LD_PROD_PORT:-18012}:18002"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18002/login', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 40s
+    # 接 Traefik：取消注释、换域名、解开文件末尾的 my-shared-network
+    # labels:
+    #   - traefik.enable=true
+    #   - traefik.http.routers.ld2-prod.rule=Host(`ld2.example.com`)
+    #   - traefik.http.services.ld2-prod.loadbalancer.server.port=18002
+    # networks: [default, my-shared-network]
+
+  worker:
+    <<: *app
+    container_name: ld2-prod-worker
+    command: ["python", "-m", "app.worker"]
+    depends_on:
+      web: {condition: service_healthy}
+    stop_grace_period: 30s
+
+  bot:
+    <<: *app
+    container_name: ld2-prod-bot
+    command: ["python", "-m", "app.bot"]
+    environment:
+      <<: *env
+      BOT_API_BASE: http://web:18002      # bot 只经 REST 操作文献库，同网络内走服务名
+    depends_on:
+      web: {condition: service_healthy}
+    stop_grace_period: 15s
+
+# networks:
+#   my-shared-network:
+#     external: true

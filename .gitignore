@@ -10,3 +10,5 @@ data/
 build/
 dist/
 .cache/
+.env.prod
+prod-data/
