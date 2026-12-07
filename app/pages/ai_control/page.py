@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, Form, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from app.bot.config import mirror_target
+from app.shell.chat_rooms import drop_room_for_thread
 from app.shell.deps import current_account, db
 from app.shell.registry import NavItem
 from app.shell.templating import templates
@@ -19,8 +20,7 @@ from domain.ai_control import (
     post_user_button,
     post_user_text,
 )
-from domain.rooms import KIND_CHAT, forget_room
-from domain.rooms import list_rooms as list_platform_rooms
+from domain.chat_threads import ChatThreadNotFound, delete_thread
 from features.chat_delivery import delete_topic_for_destination
 
 router = APIRouter()
@@ -130,18 +130,24 @@ def ai_control_delete_room(
         room = get_room(session, account_id=account.id, room_id=room_id)
     except RoomNotFound:
         return JSONResponse({"detail": "会话不存在"}, status_code=404)
-    # 同一份对话的另一个窗口：Telegram 里的话题也一起删（失败就保留会话，让用户能重试）
-    if room.telegram_thread_id is not None and room.telegram_destination_id is not None:
-        try:
+    # 同一份对话的另一个窗口：Telegram 里的话题也一起删（失败就保留会话，让用户能重试）。
+    # 绑了「聊文献」会话的，聊天记录本身也只有这一份，一起删。
+    try:
+        if room.chat_thread_id is not None:
+            drop_room_for_thread(session, account.id, room.chat_thread_id)
+            try:
+                delete_thread(session, room.chat_thread_id, account_id=account.id)
+            except ChatThreadNotFound:
+                pass
+            session.commit()
+            return {"ok": True}
+        if room.telegram_thread_id is not None and room.telegram_destination_id is not None:
             delete_topic_for_destination(
                 session, account_id=account.id, destination_id=room.telegram_destination_id,
                 thread_id=room.telegram_thread_id)
-        except Exception as exc:  # noqa: BLE001 — 没权限/目的地没了等；原话给用户看
-            return JSONResponse({"detail": f"Telegram 里的话题没删掉：{exc}。会话先保留，处理后再删。"},
-                                status_code=502)
-        for record in list_platform_rooms(session, account.id, owner_kind=KIND_CHAT, owner_id=room.chat_thread_id):
-            if record.room_id == room.telegram_thread_id:
-                forget_room(session, record.id, account_id=account.id)
+    except Exception as exc:  # noqa: BLE001 — 没权限/目的地没了等；原话给用户看
+        return JSONResponse({"detail": f"Telegram 里的话题没删掉：{exc}。会话先保留，处理后再删。"},
+                            status_code=502)
     delete_room(session, account_id=account.id, room_id=room_id)
     session.commit()
     return {"ok": True}

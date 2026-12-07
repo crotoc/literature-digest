@@ -21,7 +21,7 @@ from app.bot.channels import ChannelError, WebChannel
 from app.bot.config import BotConfig, get_bot_settings
 from app.bot.exe_client import ExeClient
 from app.bot.runner import AccountBot, ensure_api_token
-from domain.ai_control import accounts_with_pending, claim_pending, list_rooms, post_agent_message
+from domain.ai_control import RoomNotFound, accounts_with_pending, claim_pending, get_room, post_agent_message
 from infra.db import SessionFactory
 
 log = logging.getLogger(__name__)
@@ -46,21 +46,21 @@ class WebSession(AccountBot):
         self.agent: Agent = self._make_agent(exe, self.channel, self._load_state(self.channel))
         self.last_active = time.time()
 
-    def _adopt_rooms(self) -> None:
-        """库里已经绑好聊天会话、但 Agent 还不知道的开着的会话，接过来当聊天通道。
-
-        两种来源：从文献库聊天面板「转到 Telegram 继续聊」的（路由直接建的会话，Agent 没经手），
-        以及 Agent 重建后（重启/闲置被丢弃）状态文件里没有的。以数据库为准，Agent 的聊天状态
-        因此是可恢复的，不只靠状态文件。"""
+    def _adopt_room(self, room_id: int | None) -> None:
+        """这场会话绑着「聊文献」会话、但 Agent 还不知道（文献库面板建的、或 Agent 重建后状态文件里没有）：
+        用户在里面说话时才接过来当聊天通道。不在闲着时就接，免得没人碰的会话被「闲置收口」写备注。"""
+        if room_id is None or room_id in self.agent.chats:
+            return
         with SessionFactory() as db:
-            rooms = list_rooms(db, account_id=self.config.account_id)
-        for room in rooms:
-            if room.status == "open" and room.chat_thread_id is not None and room.id not in self.agent.chats:
-                self.agent.chats[room.id] = ChatMode(room.chat_thread_id, room.title, time.time())
+            try:
+                room = get_room(db, account_id=self.config.account_id, room_id=room_id)
+            except RoomNotFound:
+                return
+        if room.status == "open" and room.chat_thread_id is not None:
+            self.agent.chats[room.id] = ChatMode(room.chat_thread_id, room.title, time.time())
 
     def step(self) -> None:
         """处理收发箱里的新消息，再跑一次 Agent 的定时活（聊天空闲收口、任务观察）。"""
-        self._adopt_rooms()
         try:
             events = self.channel.poll(busy=self.agent.busy())
         except ChannelError as exc:
@@ -68,6 +68,7 @@ class WebSession(AccountBot):
             return
         for event in events:
             self.last_active = time.time()
+            self._adopt_room(event.room)
             try:
                 self._handle(self.agent, self.channel, event)
             except Exception:  # noqa: BLE001

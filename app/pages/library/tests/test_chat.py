@@ -10,6 +10,7 @@ import json
 import re
 
 import httpx
+import pytest
 
 from app.shell.deps import ai_llm_transport as ai_llm_transport_dependency
 from app.shell.deps import blob_store as blob_store_dependency
@@ -451,3 +452,70 @@ def test_handoff_refuses_when_telegram_is_not_set_up_and_checks_ownership(client
     anon = client.post(f"{library_url}works/{work_id}/chat/threads/{thread_id}/to-telegram",
                        follow_redirects=False)
     assert anon.headers["location"] == "/login"
+
+
+# ── 一份历史、三个窗口：面板里的聊天同步进 AI 控制/Telegram ─────────────────────
+
+
+def _talk_in_panel(client, text):
+    """建好文献+PDF+AI 连接，在面板里聊一句，返回 (library_url, work_id, thread_id, session)。"""
+    library_id = _library_id(client)
+    library_url = _library_url(client)
+    work_id = _import_sample(client)
+    _attach_main_pdf(client, library_id=library_id, work_id=work_id)
+    _create_ai_profile(client)
+    created = client.post(f"{library_url}works/{work_id}/chat/threads")
+    thread_id = int(re.search(r"thread_id=(\d+)", str(created.url)).group(1))
+    client.app.dependency_overrides[ai_llm_transport_dependency] = lambda: _answer_transport("答案一")
+    client.post(f"{library_url}works/{work_id}/chat/threads/{thread_id}/messages", data={"question": text})
+    return library_url, work_id, thread_id, next(client.app.dependency_overrides[db_dependency]())
+
+
+def test_panel_turns_show_up_in_the_ai_control_room_for_that_chat(client):
+    from domain.ai_control import list_messages, list_rooms
+    _register(client, username="sy1", email="sy1@example.org")
+    library_url, work_id, thread_id, session = _talk_in_panel(client, "what does baicalin do")
+    rooms = list_rooms(session, account_id=1)
+    assert [(r.chat_thread_id, r.telegram_state, r.status) for r in rooms] == [(thread_id, "off", "open")]
+    shown = [(m.direction, m.body) for m in list_messages(session, account_id=1, room_id=rooms[0].id)]
+    assert shown[0] == ("in", "what does baicalin do") and shown[-1][0] == "out" and "答案一" in shown[-1][1]
+    from domain.ai_control import accounts_with_pending
+    assert accounts_with_pending(session) == []          # 同步进去的用户话是「已处理」，机器人不会再答一遍
+    client.post(f"{library_url}works/{work_id}/chat/threads/{thread_id}/messages", data={"question": "again"})
+    assert len(list_rooms(session, account_id=1)) == 1
+    assert len(list_messages(session, account_id=1, room_id=rooms[0].id)) == len(shown) + 2
+
+
+def test_handoff_keeps_one_history_and_only_new_talk_goes_to_telegram(client, monkeypatch):
+    from domain.ai_control import list_rooms, list_unmirrored
+    _register(client, username="sy2", email="sy2@example.org")
+    library_url, work_id, thread_id, session = _talk_in_panel(client, "first question")
+    _telegram_on(monkeypatch)
+    client.post(f"{library_url}works/{work_id}/chat/threads/{thread_id}/to-telegram")
+    [room] = list_rooms(session, account_id=1)
+    assert room.telegram_state == "pending"
+    queued = [i.message.body for i in list_unmirrored(session, account_id=1)]
+    assert len(queued) == 1 and "已从文献库转到这里继续" in queued[0]        # 旧记录不补发
+    client.post(f"{library_url}works/{work_id}/chat/threads/{thread_id}/messages", data={"question": "later"})
+    assert [i.message.body for i in list_unmirrored(session, account_id=1)][1] == "later"   # 之后的说话会镜像
+
+
+def test_rename_and_delete_in_the_panel_follow_to_the_room(client):
+    from domain.ai_control import list_rooms
+    _register(client, username="sy3", email="sy3@example.org")
+    library_url, work_id, thread_id, session = _talk_in_panel(client, "q")
+    client.post(f"{library_url}works/{work_id}/chat/threads/{thread_id}/rename", data={"title": "新名字"})
+    assert [r.title for r in list_rooms(session, account_id=1)] == ["💬 新名字"]
+    client.post(f"{library_url}works/{work_id}/chat/threads/{thread_id}/delete")
+    assert list_rooms(session, account_id=1) == []
+
+
+def test_deleting_the_ai_control_room_deletes_the_shared_chat_too(client):
+    from domain.ai_control import list_rooms
+    from domain.chat_threads import ChatThreadNotFound, get_thread
+    _register(client, username="sy4", email="sy4@example.org")
+    _lib, _work, thread_id, session = _talk_in_panel(client, "q")
+    [room] = list_rooms(session, account_id=1)
+    assert client.post(f"/ai/rooms/{room.id}/delete").status_code == 200
+    with pytest.raises(ChatThreadNotFound):
+        get_thread(session, thread_id, account_id=1)

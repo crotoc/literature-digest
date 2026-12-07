@@ -35,11 +35,12 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 
 from app.bot.config import mirror_target
 from app.pages.library.guards import _require_library, _require_work_in_library
+from app.shell.chat_rooms import drop_room_for_thread, ensure_room, rename_for_thread, sync_turn
 from app.shell.deps import ai_llm_resolve, ai_llm_transport, blob_store, current_account, db
 from app.shell.templating import templates
 from app.shell.work_chat import chat_turn, ensure_indexed
 from domain.accounts import AccountDTO
-from domain.ai_control import bind_chat_thread, find_open_room_for_chat, open_room, post_agent_message
+from domain.ai_control import enable_telegram, get_room, post_agent_message
 from domain.chat_threads import (
     ChatThreadDTO,
     ChatThreadNotFound,
@@ -196,15 +197,16 @@ def hand_off_to_telegram_route(
     if not _handoff_available(session, account.id):
         raise HTTPException(
             status_code=409, detail="先在设置页开启 Telegram 命令机器人，并选一个开了话题的群作为命令频道。")
-    room = find_open_room_for_chat(session, account_id=account.id, chat_thread_id=thread.id)
-    if room is None:
-        title = f"💬 {_thread_label(session, thread)}"
-        room = open_room(session, account_id=account.id, title=title, mirror=True)
-        bind_chat_thread(session, account_id=account.id, room_id=room.id, chat_thread_id=thread.id)
+    earlier = list_messages(session, thread.id)
+    label = _thread_label(session, thread)
+    room = ensure_room(session, account.id, thread, label, earlier)
+    if get_room(session, account_id=account.id, room_id=room.id).telegram_state in ("off", "closed"):
+        enable_telegram(session, account_id=account.id, room_id=room.id)
         post_agent_message(
             session, account_id=account.id, room_id=room.id, mirror=True,
-            text=f"💬 已从文献库转到这里继续：《{_thread_label(session, thread)}》\n"
-                 "之前的聊天记录在文献库那一篇的聊天面板里；直接发问，发「聊完了」结束并把摘要写进这篇的备注。")
+            text=f"💬 已从文献库转到这里继续：《{label}》\n"
+                 "此前的聊天记录在文献库那一篇的聊天面板里（和这里是同一份）；直接发问，"
+                 "发「聊完了」结束并把摘要写进这篇的备注。")
         session.commit()
     return RedirectResponse(f"/ai?room={room.id}", status_code=303)
 
@@ -251,6 +253,8 @@ def post_chat_message_route(
     new_messages = chat_turn(
         session, account.id, work, thread, question, store=store, transport=transport, resolve=resolve
     )
+    # 同一段聊天的另一个窗口（AI 控制/Telegram）要看得到面板里说的话
+    sync_turn(session, account.id, thread, _thread_label(session, thread), new_messages)
 
     if partial:
         return templates.TemplateResponse(request, "library/_chat_turn.html", {"messages": new_messages})
@@ -271,9 +275,10 @@ def rename_chat_thread_route(
     library_id = _require_library(session, account.id, slug_and_id)
     _require_work_in_library(session, library_id, work_id)
     try:
-        rename_thread(session, thread_id, account_id=account.id, title=title)
+        renamed = rename_thread(session, thread_id, account_id=account.id, title=title)
     except ChatThreadNotFound:
         raise HTTPException(status_code=404, detail="会话不存在") from None
+    rename_for_thread(session, account.id, thread_id, _thread_label(session, renamed))
 
     return RedirectResponse(_chat_url(slug_and_id, work_id, thread_id=thread_id), status_code=303)
 
@@ -291,8 +296,14 @@ def delete_chat_thread_route(
     library_id = _require_library(session, account.id, slug_and_id)
     _require_work_in_library(session, library_id, work_id)
     try:
-        delete_thread(session, thread_id, account_id=account.id)
+        get_thread(session, thread_id, account_id=account.id)
     except ChatThreadNotFound:
         raise HTTPException(status_code=404, detail="会话不存在") from None
+    try:
+        drop_room_for_thread(session, account.id, thread_id)   # 其他窗口一起删；Telegram 删不掉就整个不删
+    except Exception as exc:  # noqa: BLE001 — 没权限/目的地没了等；原话给用户看
+        raise HTTPException(
+            status_code=502, detail=f"Telegram 里的话题没删掉：{exc}。聊天先保留，处理后再删。") from None
+    delete_thread(session, thread_id, account_id=account.id)
 
     return RedirectResponse(_chat_url(slug_and_id, work_id), status_code=303)

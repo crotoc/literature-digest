@@ -101,6 +101,49 @@ def find_open_room_for_chat(db: Session, *, account_id: int, chat_thread_id: int
     return _room_dto(row) if row else None
 
 
+def find_room_for_chat(db: Session, *, account_id: int, chat_thread_id: int) -> RoomDTO | None:
+    """这个「聊文献」会话对应的 AI 控制会话（开着的或已收口的，取最新一个）。文献库面板、
+    AI 控制、Telegram 三处看的是同一段聊天，靠这个对上号。"""
+    row = db.scalars(select(AiControlRoom).where(
+        AiControlRoom.account_id == account_id, AiControlRoom.chat_thread_id == chat_thread_id,
+    ).order_by(AiControlRoom.id.desc())).first()
+    return _room_dto(row) if row else None
+
+
+def reopen_room(db: Session, *, account_id: int, room_id: int) -> None:
+    _own_room(db, account_id, room_id)
+    db.get(AiControlRoom, room_id).status = "open"
+    db.flush()
+
+
+def rename_room(db: Session, *, account_id: int, room_id: int, title: str) -> None:
+    _own_room(db, account_id, room_id)
+    db.get(AiControlRoom, room_id).title = (title or "新会话").strip()[:200] or "新会话"
+    db.flush()
+
+
+def enable_telegram(db: Session, *, account_id: int, room_id: int) -> None:
+    """让这场会话从现在起镜像到 Telegram（建话题；已有的历史不补发）。已经在镜像就什么也不做。"""
+    _own_room(db, account_id, room_id)
+    row = db.get(AiControlRoom, room_id)
+    if row.telegram_state in ("off", "closed"):
+        row.telegram_state = "pending"
+        row.telegram_thread_id = None
+        row.telegram_destination_id = None
+        db.flush()
+
+
+def post_synced(
+    db: Session, *, account_id: int, room_id: int, role: str, text: str, mirror: bool,
+) -> MessageDTO:
+    """把文献库面板里发生的一句话记进会话：用户说的记成「已处理」的收件（机器人不会再去回答它），
+    回答/系统提示记成机器人的话。镜像规则和别处一样由会话的 Telegram 状态决定。"""
+    user = role == "user"
+    return _message_dto(_add(
+        db, account_id=account_id, room_id=room_id, direction="in" if user else "out", kind="text",
+        body=text[:MAX_TEXT_CHARS], origin="web" if user else "agent", mirror=mirror, handled=True if user else None))
+
+
 def bind_chat_thread(db: Session, *, account_id: int, room_id: int, chat_thread_id: int) -> None:
     """记下这场会话聊的是哪个「聊文献」会话；Telegram 话题要凭它登记进 `rooms` 表才删得掉。"""
     _own_room(db, account_id, room_id)
@@ -132,6 +175,7 @@ def delete_room(db: Session, *, account_id: int, room_id: int) -> None:
 
 def _add(
     db, *, account_id, room_id, direction, kind, body, buttons=None, origin="agent", mirror=False,
+    handled=None,
 ) -> AiControlMessage:
     _own_room(db, account_id, room_id)
     # 要不要镜像到 Telegram：账号开着 Telegram，且这场会话没有被摘出镜像（`off`）。
@@ -148,7 +192,7 @@ def _add(
     row = AiControlMessage(
         account_id=account_id, room_id=room_id, direction=direction, kind=kind,
         body=body, buttons=json.dumps(buttons, ensure_ascii=False) if buttons else None,
-        handled=direction == "out", origin=origin, tg_sent=mirrored,
+        handled=(direction == "out") if handled is None else handled, origin=origin, tg_sent=mirrored,
         tg_buttons_cleared=not (buttons and not mirrored),
     )
     db.add(row)

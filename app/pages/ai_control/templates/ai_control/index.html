@@ -113,7 +113,7 @@
         d.textContent = '✕';
         d.onclick = function (ev) {
           ev.preventDefault(); ev.stopPropagation();
-          if (!confirm('删除这个会话和它的全部消息？（不可撤销）')) { return; }
+          if (!confirm('删除这个会话和它的全部消息？（不可撤销；如果是聊文献的会话，文献库里的这段聊天记录和 Telegram 话题也会一起删）')) { return; }
           api('/ai/rooms/' + id + '/delete', {}).then(function () {
             if (id === room) { location.href = '/ai'; } else { poll(); }
           }).catch(alertErr);
