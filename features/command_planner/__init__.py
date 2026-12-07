@@ -7,8 +7,9 @@ from features.command_planner.contract import (
     SegmentCard,
     describe_segment,
     plan_command,
+    screen_works,
     summarize_dialogue,
 )
 
-__all__ = ["MAX_MESSAGES", "Plan", "PlannerError", "SegmentCard", "describe_segment", "plan_command",
+__all__ = ["MAX_MESSAGES", "Plan", "PlannerError", "SegmentCard", "describe_segment", "plan_command", "screen_works",
            "summarize_dialogue"]

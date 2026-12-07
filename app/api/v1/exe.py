@@ -124,7 +124,7 @@ from domain.rooms import (
 )
 from domain.schedules import delete_schedule, get_schedule, upsert_schedule
 from domain.tags import delete_tag, list_tags
-from domain.works import find_by_identifier, get_work, metadata_field_count
+from domain.works import find_by_identifier, get_work, list_works, metadata_field_count
 from features.ai_chat import AiChatError
 from features.ai_enrichment import (
     NO_AI_PROFILE_ERROR,
@@ -147,6 +147,7 @@ from features.chat_delivery import (
     list_destinations,
     list_push_targets,
 )
+from features.command_planner import PlannerError, screen_works
 from features.dedupe_review import (
     bulk_dismiss_candidates,
     list_pending_candidates,
@@ -374,6 +375,50 @@ def _filters(session: Session, *, library_id: int, p: SelectorParams) -> tuple[i
     return (folder.id if folder else None), _tag_ids(
         session, library_id=library_id, names=p.tag or []
     )
+
+
+#: screen 一次最多读多少篇（每 15 篇一次 AI 请求）
+SCREEN_MAX = 120
+
+
+class ScreenParams(SelectorParams):
+    question: str = Field(min_length=2, description="要判断的问题，比如「用了单细胞或空间转录组数据吗」")
+
+
+def _run_screen(ctx: Ctx, p: ScreenParams) -> Any:
+    """让 AI 读标题和摘要，逐篇判断哪些符合 `question`。**只读**，不打标签不改任何数据。
+    范围和 `ls` 一样用 dir / tag / q 圈定（至少一个）。"""
+    resolved = resolve_library(ctx.session, ctx.account_id, p.library)
+    ids = _select_works(ctx.session, library_id=resolved.id, p=p)
+    connection_id = default_ai_profile_id(ctx.session, account_id=ctx.account_id)
+    if connection_id is None:
+        raise HTTPException(status_code=400, detail=NO_AI_PROFILE_ERROR)
+    provider, model, base_url, api_key = resolve_ai_profile(ctx.session, connection_id)
+    rows = list_works(ctx.session, library_id=resolved.id, work_ids=ids[:SCREEN_MAX]) if ids else []
+    works = [{"id": w.id, "title": w.title, "year": w.year, "abstract": w.abstract} for w in rows]
+    ctx.session.commit()      # 等 AI 的这段时间不能攥着 SQLite 写事务
+    try:
+        verdicts = screen_works(
+            p.question, works, provider=provider, model=model, api_key=api_key, base_url=base_url,
+            transport=ctx.ai_transport, resolve=ctx.ai_resolve,
+        ) if works else {}
+    except PlannerError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from None
+
+    def picked(kind: str) -> list[dict]:
+        return [{"id": w["id"], "title": w["title"], "year": w["year"], "reason": verdicts[w["id"]][1]}
+                for w in works if verdicts.get(w["id"], ("", ""))[0] == kind]
+
+    out: dict[str, Any] = {
+        "question": p.question, "in_scope": len(ids), "read": len(works),
+        "yes": picked("yes"), "maybe": picked("maybe"),
+        "no_count": sum(1 for v, _r in verdicts.values() if v == "no"),
+        "without_abstract": sum(1 for w in works if not w["abstract"]),
+        "unjudged": [w["id"] for w in works if w["id"] not in verdicts],
+    }
+    if len(ids) > len(works):
+        out["_note"] = f"范围里有 {len(ids)} 篇，只读了前 {len(works)} 篇；缩小范围再查剩下的"
+    return out
 
 
 def _select_works(session: Session, *, library_id: int, p: SelectorParams) -> list[int]:
@@ -2318,6 +2363,8 @@ _TABLE: dict[str, Cmd] = {
             help="按 PMID 或标题建文献；查不到的逐条报，不编"),
         Cmd("ls", LsParams, _run_ls, writes=False,
             help="列这个库里的文献，可按 dir / tag / q 筛"),
+        Cmd("screen", ScreenParams, _run_screen, writes=False,
+            help="AI 读标题和摘要逐篇判断哪些符合 question（需要理解内容的问题用它，不要用关键词匹配）"),
         Cmd("dirs", LibraryOnlyParams, _run_dirs, writes=False,
             help="列文件夹的完整路径，可原样填进 dir"),
         Cmd("tags", TagsParams, _run_tags, writes=False,
