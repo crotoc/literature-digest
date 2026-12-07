@@ -5,7 +5,7 @@ import pytest
 
 from domain.chat_threads import append_message, list_messages
 from domain.pdf_chunks import ChunkInput, index_work
-from features.ai_chat import NO_CONTEXT_MESSAGE, ask
+from features.ai_chat import NO_CONTEXT_MESSAGE, NO_HITS_MESSAGE, ask
 
 API_KEY = "sk-test"
 _FAKE_RESOLVE = lambda host: ["93.184.216.34"]  # noqa: E731
@@ -29,6 +29,35 @@ def _boom_transport():
     return httpx.MockTransport(handler)
 
 
+def _sequential_transport(*json_bodies: str, captured_bodies: list | None = None):
+    """选中了章节/关键词/全文时要发第二次请求（真正回答）——按顺序各自回
+    不同的 JSON。多发一次就 `IndexError`，比"静默回最后一条"更早暴露
+    "调用次数不对"这类 bug。"""
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if captured_bodies is not None:
+            captured_bodies.append(json.loads(request.content))
+        content = json_bodies[calls["n"]]
+        calls["n"] += 1
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    return httpx.MockTransport(handler)
+
+
+def _outline_json(
+    *, answer=None, need_full_text=False, need_sections=None, search_keywords=None
+) -> str:
+    return json.dumps({
+        "answer": answer, "need_full_text": need_full_text,
+        "need_sections": need_sections or [], "search_keywords": search_keywords or [],
+    })
+
+
+def _answer_json(text: str) -> str:
+    return json.dumps({"answer": text})
+
+
 def _ask(db, thread, question, *, transport, **kwargs):
     return ask(
         db, thread, question,
@@ -37,25 +66,42 @@ def _ask(db, thread, question, *, transport, **kwargs):
     )
 
 
-# ── 有全文索引：整篇发给模型，不检索、不截断 ────────────────────────────────
+# ── AI 判断都帮不上忙：诚实兜底，判断这一步已经调了一次 LLM ────────────────
 
 
-def test_full_text_is_sent_to_the_model(db, thread):
-    captured: dict = {}
-    result = _ask(
-        db, thread, "what does baicalin do",
-        transport=_answer_transport("baicalin 能降低细胞凋亡（见第3页）。", captured=captured),
-    )
+def test_no_hits_when_ai_finds_nothing_useful(db, thread):
+    transport = _sequential_transport(_outline_json())
 
-    assert result.role == "assistant"
-    sent = [m["content"] for m in captured["body"]["messages"][1:]]
-    assert any("baicalin reduces apoptosis in cells" in c for c in sent)
+    result = _ask(db, thread, "zebra migration patterns", transport=transport)
+
+    assert result.role == "system"
+    assert result.content == NO_HITS_MESSAGE
     assert result.citations == []
 
 
-def test_full_text_includes_every_page_not_just_a_sample(db):
-    """曾经把整节/全文截断到固定条数，长文章后半段（含小标题、图）会被
-    悄悄漏发给模型——这里用 20 个跨页的块验证不会再发生。"""
+def test_no_hits_still_records_the_users_question(db, thread):
+    transport = _sequential_transport(_outline_json())
+    _ask(db, thread, "zebra migration patterns", transport=transport)
+    messages = list_messages(db, thread.id)
+    assert [m.role for m in messages] == ["user", "system"]
+
+
+# ── AI 判断该怎么找材料：目录直接答 / 全文 / 章节 / 关键词 ─────────────────
+
+
+def test_outline_direct_answer_skips_fetching_anything(db, sectioned_thread):
+    transport = _sequential_transport(_outline_json(answer="这篇分三部分：introduction、methods、results。"))
+
+    result = _ask(db, sectioned_thread, "这篇大概分几个部分", transport=transport)
+
+    assert result.role == "assistant"
+    assert "introduction" in result.content
+    assert result.citations == []
+
+
+def test_need_full_text_sends_every_page_not_just_a_sample(db):
+    """曾经把材料截断到固定条数，长文章后半段会被悄悄漏发——这里用 20 个
+    跨页的块验证 `need_full_text` 不会再截断。"""
     from domain.chat_threads import create_thread
 
     work_id = 999
@@ -66,32 +112,173 @@ def test_full_text_includes_every_page_not_just_a_sample(db):
     index_work(db, work_id, chunks)
     thread = create_thread(db, work_id=work_id, account_id=1)
 
-    captured: dict = {}
-    _ask(db, thread, "总结一下", transport=_answer_transport("答案", captured=captured))
+    captured: list = []
+    transport = _sequential_transport(
+        _outline_json(need_full_text=True), _answer_json("答案"), captured_bodies=captured
+    )
+    _ask(db, thread, "总结一下", transport=transport)
 
-    sent = " ".join(m["content"] for m in captured["body"]["messages"][1:])
+    final_content = captured[1]["messages"][-1]["content"]
     for i in range(1, 21):
-        assert f"marker page {i} content" in sent
+        assert f"marker page {i} content" in final_content
 
 
-def test_work_context_is_included_alongside_full_text(db, thread):
-    captured: dict = {}
+def test_need_sections_fetches_the_whole_section_not_a_sample(db):
+    """同样验证不截断，但走的是"只要某一节"这条路——节本身可以有很多块。"""
+    from domain.chat_threads import create_thread
+
+    work_id = 998
+    chunks = [
+        ChunkInput(
+            page=1, char_start=i * 10, char_end=i * 10 + 10, hash=f"r{i}",
+            text=f"results chunk {i}", section="results",
+        )
+        for i in range(30)
+    ]
+    index_work(db, work_id, chunks)
+    thread = create_thread(db, work_id=work_id, account_id=1)
+
+    captured: list = []
+    transport = _sequential_transport(
+        _outline_json(need_sections=["results"]), _answer_json("答案"), captured_bodies=captured
+    )
+    _ask(db, thread, "results 里有哪些小标题", transport=transport)
+
+    final_content = captured[1]["messages"][-1]["content"]
+    for i in range(30):
+        assert f"results chunk {i}" in final_content
+
+
+def test_need_sections_fetches_a_single_section(db, sectioned_thread):
+    transport = _sequential_transport(
+        _outline_json(need_sections=["methods"]), _answer_json("用了配对 t 检验（见第2页）。")
+    )
+
+    result = _ask(db, sectioned_thread, "what statistical analysis did they use", transport=transport)
+
+    assert result.role == "assistant"
+    assert "t 检验" in result.content
+    methods_text = "cells were treated with baicalin for twenty four hours"
+    assert result.citations == [{"page": 2, "snippet": methods_text[:200]}]
+
+
+def test_need_sections_can_list_several_at_once(db, sectioned_thread):
+    transport = _sequential_transport(
+        _outline_json(need_sections=["introduction", "methods", "results"]),
+        _answer_json("全文讲的是 baicalin 对细胞凋亡的影响。"),
+    )
+
+    result = _ask(db, sectioned_thread, "总结一下这篇文章", transport=transport)
+
+    assert result.role == "assistant"
+    assert len(result.citations) == 3
+
+
+def test_search_keywords_uses_an_ai_chosen_term_not_the_users_wording(db, thread):
+    transport = _sequential_transport(
+        _outline_json(search_keywords=["baicalin"]),
+        _answer_json("baicalin 能降低细胞凋亡（见第3页）。"),
+    )
+
+    result = _ask(db, thread, "what does baicalin do", transport=transport)
+
+    assert result.role == "assistant"
+    assert result.citations == [{"page": 3, "snippet": "baicalin reduces apoptosis in cells"}]
+
+
+def test_search_keywords_works_even_without_any_recognized_sections(db, thread):
+    """`thread`/`indexed_work` 没有 section——关键词这条路不依赖章节结构，
+    没识别出任何章节的论文也能用它找到材料。"""
+    transport = _sequential_transport(
+        _outline_json(search_keywords=["baicalin", "apoptosis"]), _answer_json("答案")
+    )
+
+    result = _ask(db, thread, "what does baicalin do", transport=transport)
+
+    assert result.role == "assistant"
+    assert len(result.citations) == 1
+
+
+def test_need_sections_and_search_keywords_can_combine(db, sectioned_thread):
+    captured: list = []
+    transport = _sequential_transport(
+        _outline_json(need_sections=["methods"], search_keywords=["baicalin"]),
+        _answer_json("答案"),
+        captured_bodies=captured,
+    )
+
+    result = _ask(db, sectioned_thread, "方法部分提到的 baicalin 处理时长是多久", transport=transport)
+
+    assert result.role == "assistant"
+    assert len(result.citations) == 2  # 1 个章节块 + 1 个关键词命中
+    final_content = captured[1]["messages"][-1]["content"]
+    assert "这节的原文" in final_content
+    assert "按关键词检索到的片段" in final_content
+
+
+def test_hallucinated_section_name_is_not_fetched(db, sectioned_thread):
+    transport = _sequential_transport(_outline_json(need_sections=["statistics"]))
+
+    result = _ask(db, sectioned_thread, "what statistical analysis did they use", transport=transport)
+
+    assert result.role == "system"
+    assert result.content == NO_HITS_MESSAGE
+
+
+def test_outline_reaction_failure_is_not_fatal(db, sectioned_thread):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, json={"error": "invalid api key"})
+
+    result = _ask(db, sectioned_thread, "zebra", transport=httpx.MockTransport(handler))
+
+    assert result.role == "system"
+    assert result.content == NO_HITS_MESSAGE
+
+
+# ── 元信息：标题/作者/期刊/年份/摘要，随时都带上 ───────────────────────────
+
+
+def test_work_context_is_included_in_the_outline_call(db, thread):
+    captured: list = []
+    transport = _sequential_transport(
+        _outline_json(search_keywords=["baicalin"]), _answer_json("答案"), captured_bodies=captured
+    )
+
     _ask(
-        db, thread, "what does baicalin do",
-        transport=_answer_transport("答案", captured=captured),
+        db, thread, "what does baicalin do", transport=transport,
         work_context="标题：Baicalin review\n年份：2020",
     )
 
-    sent = " ".join(m["content"] for m in captured["body"]["messages"][1:])
-    assert "Baicalin review" in sent
-    assert "baicalin reduces apoptosis in cells" in sent
+    first_call_content = captured[0]["messages"][-1]["content"]
+    assert "Baicalin review" in first_call_content
 
 
-def test_hit_appends_both_user_and_assistant_messages(db, thread):
-    _ask(db, thread, "what does baicalin do", transport=_answer_transport("答案"))
-    messages = list_messages(db, thread.id)
-    assert [m.role for m in messages] == ["user", "assistant"]
-    assert messages[0].content == "what does baicalin do"
+def test_outline_can_answer_directly_from_work_context(db, thread):
+    transport = _sequential_transport(_outline_json(answer="这篇发表于 2020 年。"))
+
+    result = _ask(
+        db, thread, "这篇论文哪年发表的", transport=transport,
+        work_context="标题：Baicalin review\n年份：2020",
+    )
+
+    assert result.role == "assistant"
+    assert "2020" in result.content
+
+
+def test_work_context_is_prepended_to_the_final_answer_material(db, thread):
+    captured: list = []
+    transport = _sequential_transport(
+        _outline_json(search_keywords=["baicalin"]), _answer_json("答案"), captured_bodies=captured
+    )
+
+    _ask(
+        db, thread, "what does baicalin do", transport=transport,
+        work_context="标题：Baicalin review\n年份：2020",
+    )
+
+    final_content = captured[1]["messages"][-1]["content"]
+    assert "这篇文献的元信息" in final_content
+    assert "Baicalin review" in final_content
 
 
 # ── 没有材料：没有全文索引、也没有元信息 ───────────────────────────────────
@@ -128,13 +315,11 @@ def test_history_excludes_system_messages(db, thread):
     append_message(db, thread.id, role="user", content="第一个问题")
     append_message(db, thread.id, role="system", content=NO_CONTEXT_MESSAGE)
 
-    captured: dict = {}
-    result = _ask(
-        db, thread, "what does baicalin do",
-        transport=_answer_transport("答案", captured=captured),
-    )
+    captured: list = []
+    transport = _sequential_transport(_outline_json(answer="答案"), captured_bodies=captured)
+    result = _ask(db, thread, "what does baicalin do", transport=transport)
 
-    sent_messages = captured["body"]["messages"][1:]
+    sent_messages = captured[0]["messages"][1:]
     assert NO_CONTEXT_MESSAGE not in [m["content"] for m in sent_messages]
     assert {"role": "user", "content": "第一个问题"} in sent_messages
     assert result.role == "assistant"
@@ -145,15 +330,12 @@ def test_history_is_truncated_to_recent_turns(db, thread):
         append_message(db, thread.id, role="user", content=f"问题{i}")
         append_message(db, thread.id, role="assistant", content=f"回答{i}")
 
-    captured: dict = {}
-    _ask(
-        db, thread, "what about baicalin",
-        transport=_answer_transport("答案", captured=captured),
-        history_turns=2,
-    )
+    captured: list = []
+    transport = _sequential_transport(_outline_json(answer="答案"), captured_bodies=captured)
+    _ask(db, thread, "what about baicalin", transport=transport, history_turns=2)
 
-    sent_messages = captured["body"]["messages"][1:]
-    history_part = sent_messages[:-1]  # 最后一条是这次问题+材料
+    sent_messages = captured[0]["messages"][1:]
+    history_part = sent_messages[:-1]  # 最后一条是这次 outline 请求
     assert len(history_part) == 4  # 2 轮 = 4 条（2 user + 2 assistant）
     assert history_part[0]["content"] == "问题3"
     assert history_part[-1]["content"] == "回答4"
@@ -218,19 +400,18 @@ def test_availability_question_without_full_text_says_no(db, thread, question):
     ],
 )
 def test_content_questions_are_not_mistaken_for_availability_questions(db, thread, question):
-    transport = _answer_transport("模型答的")
+    transport = _sequential_transport(_outline_json(answer="模型答的"))
 
     assert _ask(db, thread, question, transport=transport).content == "模型答的"
 
 
-def test_the_llm_call_is_told_the_full_text_is_indexed(db, sectioned_thread):
-    captured: dict = {}
-    _ask(
-        db, sectioned_thread, "what statistical analysis did they use",
-        transport=_answer_transport("答案", captured=captured),
-    )
+def test_the_outline_call_is_told_the_full_text_is_indexed(db, sectioned_thread):
+    captured: list = []
+    transport = _sequential_transport(_outline_json(answer="答"), captured_bodies=captured)
 
-    system = captured["body"]["messages"][0]["content"]
+    _ask(db, sectioned_thread, "what statistical analysis did they use", transport=transport)
+
+    system = captured[0]["messages"][0]["content"]
     assert "全文已经" in system
     assert "3 个文本块" in system and "覆盖 3 页" in system and "methods" in system
 
@@ -247,11 +428,13 @@ def test_the_llm_call_is_told_the_full_text_is_indexed(db, sectioned_thread):
 def test_earlier_no_full_text_replies_are_marked_outdated_for_the_model_only(db, thread, old_answer):
     append_message(db, thread.id, role="user", content="第一问")
     append_message(db, thread.id, role="assistant", content=old_answer)
-    captured: dict = {}
+    captured: list = []
+    transport = _sequential_transport(_outline_json(search_keywords=["baicalin"]), _answer_json("答案"), captured_bodies=captured)
 
-    _ask(db, thread, "confirm again", transport=_answer_transport("答案", captured=captured))
+    _ask(db, thread, "confirm again", transport=transport)
 
-    assert "已经过时" in captured["body"]["messages"][-1]["content"]
+    for body in captured:
+        assert "已经过时" in body["messages"][-1]["content"]
     stored = [m.content for m in list_messages(db, thread.id)]
     assert stored == ["第一问", old_answer, "confirm again", "答案"]
 
@@ -259,8 +442,9 @@ def test_earlier_no_full_text_replies_are_marked_outdated_for_the_model_only(db,
 def test_no_outdated_note_when_history_never_denied_full_text(db, thread):
     append_message(db, thread.id, role="user", content="第一问")
     append_message(db, thread.id, role="assistant", content="用了配对 t 检验（见第2页）。")
-    captured: dict = {}
+    captured: list = []
+    transport = _sequential_transport(_outline_json(answer="答"), captured_bodies=captured)
 
-    _ask(db, thread, "再说说", transport=_answer_transport("答", captured=captured))
+    _ask(db, thread, "再说说", transport=transport)
 
-    assert "已经过时" not in captured["body"]["messages"][-1]["content"]
+    assert "已经过时" not in captured[0]["messages"][-1]["content"]

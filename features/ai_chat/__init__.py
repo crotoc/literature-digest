@@ -3,6 +3,7 @@
 from features.ai_chat.contract import (
     DEFAULT_HISTORY_TURNS,
     NO_CONTEXT_MESSAGE,
+    NO_HITS_MESSAGE,
     AiChatError,
     ThreadSummary,
     ask,
@@ -12,6 +13,7 @@ from features.ai_chat.contract import (
 __all__ = [
     "DEFAULT_HISTORY_TURNS",
     "NO_CONTEXT_MESSAGE",
+    "NO_HITS_MESSAGE",
     "AiChatError",
     "ThreadSummary",
     "ask",

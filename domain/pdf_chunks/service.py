@@ -172,11 +172,12 @@ def search(
     db: Session,
     query: str,
     *,
-    limit: int = 20,
+    limit: int | None = 20,
     work_id: int | None = None,
     section: str | None = None,
 ) -> list[RetrievalHit]:
-    """关键词检索，`query` 是 FTS5 的 MATCH 表达式（短语用双引号包起来，比如
+    """关键词检索，`limit=None` 不限（全部命中都要，比如 `features/ai_chat`
+    拿到 AI 自己选的关键词后不该再悄悄截断）。`query` 是 FTS5 的 MATCH 表达式（短语用双引号包起来，比如
     `'"gene expression"'`；本函数不替调用方转义/改写，语法是 SQLite FTS5 自己
     的）。`work_id` 给了就只在这一篇里面搜——`features/pdf_index.search_work`
     就是靠这个参数实现"只聊这一篇"的范围限定，不用自己在 Python 里过滤。
@@ -207,14 +208,17 @@ def search(
         JOIN pdf_chunks ON pdf_chunks.id = pdf_chunks_fts.rowid
         WHERE pdf_chunks_fts MATCH :query
     """
-    params: dict[str, object] = {"query": query, "limit": limit}
+    params: dict[str, object] = {"query": query}
     if work_id is not None:
         sql += " AND pdf_chunks.work_id = :work_id"
         params["work_id"] = work_id
     if section is not None:
         sql += " AND pdf_chunks.section = :section"
         params["section"] = section
-    sql += " ORDER BY bm25(pdf_chunks_fts) LIMIT :limit"
+    sql += " ORDER BY bm25(pdf_chunks_fts)"
+    if limit is not None:
+        sql += " LIMIT :limit"
+        params["limit"] = limit
 
     # 原生 SQL 没有「表」可供 Session 选库，显式指给文库库（分库布局下 pdf_chunks 与 FTS 虚表同在文库库）
     rows = db.execute(sa.text(sql), params, bind_arguments={"bind": db.get_bind(PdfChunk)}).all()

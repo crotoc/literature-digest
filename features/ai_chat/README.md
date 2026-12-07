@@ -5,11 +5,11 @@
 
 ## 对外表面
 
-- `DEFAULT_RETRIEVAL_LIMIT` / `DEFAULT_HISTORY_TURNS`
-- `NO_HITS_MESSAGE`：AI 判断"章节列表和关键词都帮不上忙"时存的那条诚实
+- `DEFAULT_HISTORY_TURNS`
+- `NO_HITS_MESSAGE`：AI 判断"全文/章节/关键词都帮不上忙"时存的那条诚实
   消息的原文，调用方可以用它判断"这轮是不是没找到材料"
 - `AiChatError(AppError, status_code=502)`：调 LLM 失败或模型没输出可解析的回答
-- `ask(db, thread, question, *, provider, model, api_key, base_url=None, limit=8, history_turns=3, has_full_text=True, work_context=None, transport=None, resolve=None, asked=None) -> ChatMessageDTO`
+- `ask(db, thread, question, *, provider, model, api_key, base_url=None, history_turns=3, has_full_text=True, work_context=None, transport=None, resolve=None, asked=None) -> ChatMessageDTO`
   ——**会自己 commit**：调 LLM 之前不持有 SQLite 写事务；用户消息先落库，回答事后写
   （由调用方 commit）。`asked` 是调用方已经存好的用户消息（后台生成用）
 
@@ -49,17 +49,21 @@
 
 1. `answer` 非空——光看目录结构和/或元信息就能答，直接拿这个当最终回答，
    不再发第二次请求去抓正文；
-2. `need_sections` 非空——需要看这些章节的正文才能回答，可以是一个，也
-   可以是好几个（"总结全文"这类问题可以把相关章节都列进来，不需要另写
-   一条"广泛问题"正则去猜）；
-3. `search_keywords` 非空——这是"找个具体提法/数字/术语"类问题，整节
-   内容太贵/没必要，模型自己给出它判断原文可能实际使用的说法去检索。
-   **这条路不依赖章节结构**——没识别出任何章节的论文，也能靠这条路找到
-   材料，不会像旧设计一样彻底哑掉；
-4. `need_sections` 和 `search_keywords` 可以同时给，两种材料分别取、合并
-   当材料；三项都空，或这次请求本身失败，统一退回 `NO_HITS_MESSAGE`，不
-   往上抛异常——判断这一步本身已经调了一次 LLM（便宜的结构化小请求，不
-   带正文），不是"跳过调用"，只是没找到材料，不该让整轮问答报错。
+2. `need_full_text` 为真——要纵览全篇才能答（总结全文、列出全文所有图/
+   所有小标题），给这篇索引到的全部正文；
+3. `need_sections` 非空——只需要看某几节的正文，可以是一个也可以是好几
+   个；
+4. `search_keywords` 非空——找个具体提法/数字/术语，模型自己给出它判断
+   原文可能实际使用的说法去检索，**不依赖章节结构**，没识别出任何章节
+   的论文也能靠这条路找到材料；
+5. 2/3/4 选中哪个，取到的就是**全部**，没有数量上限（`list_chunks_for_
+   section`/`search` 都不传 `limit`）——"要这节"或"关键词命中的"就该是
+   全部，不是抽样：早期版本在这里设过一个固定上限（`limit=8`），长章节
+   （比如某篇 Results 有 77 个块）只发出去前 8 个，后面的小标题、图全部
+   漏发给模型却没有任何提示，这是真实出过的 bug，别再加回来。三项（2/3/4）
+   都空，或这次请求本身失败，统一退回 `NO_HITS_MESSAGE`，不往上抛异常——
+   判断这一步本身已经调了一次 LLM（便宜的结构化小请求，不带正文），不是
+   "跳过调用"，只是没找到材料，不该让整轮问答报错。
 
 ### 为什么文献元信息不管有没有全文索引都会发给 AI
 
@@ -131,6 +135,6 @@ assistant），避免 context 随对话轮数无限变长；`role="system"` 的�
 | 检索、PDF 抽块、建索引 | `domain/pdf_chunks` + `caps/pdftext`（通过 app 层调 `features/pdf_index`） |
 | 解析用哪个 AI 连接 | app 层（`routes_chat.py`），调 `features/ai_enrichment` 的公开函数 |
 | 多篇文献对比问答 | 不在本期范围（旧档案的"多篇模式"，用户这次要的是单篇卡片入口） |
-| 默认把全文直接发给模型（不经检索） | 暂不做——先验证现在这套 AI 路由设计够不够用，不够再加 |
+| 不管问题是什么，默认都把全文发给模型 | 试过又撤掉了——每轮都发全文会让"元信息+全文"这块本该可复用的大段内容每次都出现在对话历史里变化的位置（跟着新问题一起在最后一条消息里），拿不到 provider 的上下文缓存折扣，比按需（`need_full_text`）取贵得多；现在全文只在 AI 判断"确实要纵览全篇"时才整段发出去 |
 | 流式回答 | 不做——全站没有 SSE/WebSocket 基础设施 |
 | 聊天系统提示模板化 | 不做——固定行为，写死在 `_SYSTEM_PROMPT` 常量 |

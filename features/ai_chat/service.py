@@ -42,7 +42,12 @@ from domain.chat_threads import (
     append_message,
     list_messages,
 )
-from domain.pdf_chunks import list_chunks_for_work, list_sections_for_work
+from domain.pdf_chunks import (
+    list_chunks_for_section,
+    list_chunks_for_work,
+    list_sections_for_work,
+    search,
+)
 from infra.errors import AppError
 
 _PROVIDER_FNS = {
@@ -60,6 +65,10 @@ NO_CONTEXT_MESSAGE = (
     "这篇没有可用的全文索引，标题和摘要也拿不到，没法回答——"
     "先去补一下这篇的标题/摘要，或者挂一个主 PDF 附件再回来。"
 )
+
+#: AI 判断「章节/关键词/全文都帮不上忙」时的诚实回复——判断这一步本身已经
+#: 调了一次 LLM，不是跳过调用，只是没找到材料。
+NO_HITS_MESSAGE = "没有在这篇文献的正文里检索到和这个问题相关的段落，换个问法再试试？"
 
 # ── 全文状态：告诉模型「有全文」，并处理问「有没有全文」的问题 ────────────────
 
@@ -166,8 +175,10 @@ _SYSTEM_PROMPT = (
     "1）这篇文献的元信息（标题/作者/期刊/年份/摘要）——这种材料没有页码，"
     "不要编页码；如果这是你手头唯一的材料，不要暗示自己读过全文，如实用"
     "「根据标题和摘要来看……」这类措辞。\n"
-    "2）这篇文献的全文——按页标注，你回答里用到某一段时也要在那句话后面"
-    "标注页码，格式是「（见第N页）」。\n"
+    "2）这篇文献的正文——按页标注，可能是全文，也可能只是其中一部分（某几节、"
+    "或按关键词挑出来的片段），回答里用到某一段时也要在那句话后面标注页码，"
+    "格式是「（见第N页）」；材料明显只是部分内容时，答不出来就老实说，"
+    "不要硬凑。\n"
     "材料里没有写的内容一律说「提供的材料里没有找到这部分信息」，不要凭常识"
     "或训练知识编造。用中文回答，除非用户用英文提问。"
 )
@@ -175,6 +186,47 @@ _SYSTEM_PROMPT = (
 
 class _ChatAnswer(BaseModel):
     answer: str
+
+
+class _OutlineReaction(BaseModel):
+    """AI 判断该怎么找材料，几条出路可以同时选，见 `_OUTLINE_PROMPT`。"""
+
+    answer: str | None = None
+    need_full_text: bool = False
+    need_sections: list[str] = []
+    search_keywords: list[str] = []
+
+
+_OUTLINE_PROMPT = (
+    "你是一个帮用户在学术文献里定位内容的助手。下面会给你这篇文献识别出来的"
+    "章节名字列表（可能是空的）、可能还有文献元信息，以及用户的问题。按下面"
+    "的规则只回一个结构化结果，不要加多余文字：\n"
+    "1）光看目录结构/元信息就能答（问大概分几部分、作者是谁、哪年发表），"
+    "写进 answer，不要编目录/元信息之外的具体内容。\n"
+    "2）要纵览全篇才能答（总结全文、列出全文所有图/所有小标题、问题跨越"
+    "好几个不相关的章节），need_full_text 填 true。\n"
+    "3）只需要看某几个章节的正文，need_sections 填那些章节名（可以多个，"
+    "必须和列表里的完全一致）。\n"
+    "4）只是找个具体提法/数字/术语，search_keywords 填你判断原文可能实际"
+    "使用的说法（列够几个同义词，不要只给一个——原文措辞和用户问法常不"
+    "一样）。\n"
+    "2/3/4 可以同时选；都看不出和问题有什么关系就全部留空。"
+)
+
+
+_TOKEN_RE = re.compile(r"[A-Za-z0-9]+|[^\W_a-zA-Z0-9]+", re.UNICODE)
+
+
+def _keyword_fts_query(phrases: Sequence[str]) -> str | None:
+    """AI 选的关键词短语变成 FTS5 MATCH 表达式：每个短语内部词序相邻匹配
+    （不拆成独立 token，否则"t-test"会被拆成"t"和"test"分别匹配），多个
+    短语之间用 OR——覆盖面靠多给几个短语，不是靠放弱单个短语的精确度。"""
+    blocks = []
+    for phrase in phrases:
+        tokens = _TOKEN_RE.findall(phrase)
+        if tokens:
+            blocks.append('"' + " ".join(tokens) + '"')
+    return " OR ".join(dict.fromkeys(blocks)) if blocks else None
 
 
 #: LLM 调用失败时额外重试几次（第一次保持多轮原样，重试改用「压平历史」，见 `_complete`）。
@@ -243,6 +295,84 @@ def _reply(
     return append_message(db, asked.thread_id, role=role, content=content, citations=citations)
 
 
+def _route_via_outline(
+    db: Session,
+    work_id: int,
+    question: str,
+    *,
+    history: list[dict],
+    provider: str,
+    model: str,
+    api_key: str,
+    base_url: str | None,
+    work_context: str | None,
+    status_note: str,
+    turn_note: str,
+    transport,
+    resolve,
+) -> tuple[str | None, list[str], list[dict]]:
+    """问 AI 该怎么找材料。返回 `(直接答案, 材料块文字列表, citations)`。
+    直接答案非空就是最终回答；否则材料块列表可能是 0/1/多块，拼起来当
+    回答用那次调用的材料。章节/关键词都不设数量上限——"要这节"或"AI 选的
+    关键词命中的"就是要全部，不是抽样，不然又会悄悄漏掉内容。"""
+    sections = list_sections_for_work(db, work_id)
+    section_note = f"章节列表：{', '.join(sections)}" if sections else "章节列表：（没有识别出任何章节）"
+    meta_note = f"文献元信息：\n{work_context}\n\n" if work_context else ""
+    outline_turn = f"{turn_note}{meta_note}{section_note}\n\n问题：{question}"
+    kwargs: dict[str, object] = {
+        "response_model": _OutlineReaction,
+        "messages": [*history, {"role": "user", "content": outline_turn}],
+        "model": model,
+        "api_key": api_key,
+        "system": _OUTLINE_PROMPT + status_note,
+    }
+    if base_url:
+        kwargs["base_url"] = base_url
+    if transport is not None:
+        kwargs["transport"] = transport
+    if resolve is not None:
+        kwargs["resolve"] = resolve
+
+    db.commit()  # 等模型期间不持有事务
+    try:
+        result = _complete(provider, kwargs)
+    except _PROVIDER_ERRORS:
+        return None, [], []
+
+    if result.answer and result.answer.strip():
+        return result.answer.strip(), [], []
+
+    parts: list[str] = []
+    citations: list[dict] = []
+
+    if result.need_full_text:
+        chunks = list_chunks_for_work(db, work_id)
+        if chunks:
+            block = "\n\n".join(f"[第{c.page}页]\n{c.text}" for c in chunks)
+            parts.append(f"全文：\n\n{block}")
+        return None, parts, citations
+
+    for section in dict.fromkeys(result.need_sections):
+        if section not in sections:
+            continue
+        chunks = list_chunks_for_section(db, work_id, section)
+        if not chunks:
+            continue
+        block = "\n\n".join(f"[第{c.page}页]\n{c.text}" for c in chunks)
+        parts.append(f"「{section}」这节的原文：\n\n{block}")
+        citations += [{"page": c.page, "snippet": c.text[:200]} for c in chunks]
+
+    keyword_query = _keyword_fts_query(result.search_keywords)
+    if keyword_query:
+        hits = search(db, keyword_query, work_id=work_id, limit=None)
+        if hits:
+            block = "\n\n".join(f"[第{h.page}页]\n{h.snippet}" for h in hits)
+            parts.append(f"按关键词检索到的片段：\n\n{block}")
+            citations += [{"page": h.page, "snippet": h.snippet} for h in hits]
+
+    return None, parts, citations
+
+
 def ask(
     db: Session,
     thread: ChatThreadDTO,
@@ -261,11 +391,11 @@ def ask(
 ) -> ChatMessageDTO:
     """问一轮，返回助手（或诚实兜底）那条消息的 DTO。
 
-    材料：有索引就把全文整篇发给模型（不做检索/摘要/章节截断——那条路
-    反复出过"悄悄漏发了大半内容"的 bug，别再加回来），元信息
-    （标题/作者/期刊/年份/摘要）随时都带上。都没有才存
-    `NO_CONTEXT_MESSAGE`、不调 LLM。`citations` 恒为空列表：引用页码由
-    模型按 `_SYSTEM_PROMPT` 的要求直接写在回答正文里。
+    有索引就先问 AI 该怎么找材料（`_route_via_outline`）：光看目录/元信息
+    就能答、要看哪几节、要搜什么关键词、还是要纵览全文——章节/关键词/全文
+    一旦选中就是整个给，没有数量上限（曾经悄悄截断过，别再加回来）。都
+    帮不上忙才存 `NO_HITS_MESSAGE`；压根没有索引也没有元信息才存
+    `NO_CONTEXT_MESSAGE`。两种情况都不调回答用的 LLM。
 
     `asked`：调用方已经存好的那条用户消息（面板后台生成走这条）；不给就由本函数
     存。两种情况下调 LLM 之前都已经 commit（见模块说明），LLM 失败时用户消息留着。
@@ -287,8 +417,8 @@ def ask(
         answer = _availability_answer(db, thread.work_id, question, has_full_text=has_full_text)
         return _reply(db, asked, role="assistant", content=answer, citations=[])
 
-    chunks = list_chunks_for_work(db, thread.work_id) if has_full_text else []
-    if not chunks and not work_context:
+    has_index = has_full_text and bool(list_chunks_for_work(db, thread.work_id))
+    if not has_index and not work_context:
         return _reply(db, asked, role="system", content=NO_CONTEXT_MESSAGE)
 
     status_note = _full_text_note(db, thread.work_id) if has_full_text else ""
@@ -297,16 +427,26 @@ def ask(
     )
     turn_note = _OUTDATED_TURN_NOTE if outdated else ""
 
-    parts: list[str] = []
-    if work_context:
-        parts.append(f"这篇文献的元信息：\n\n{work_context}")
-    if chunks:
-        block = "\n\n".join(f"[第{c.page}页]\n{c.text}" for c in chunks)
-        parts.append(f"全文：\n\n{block}")
+    if has_index:
+        direct_answer, material_parts, citations = _route_via_outline(
+            db, thread.work_id, question, history=history,
+            provider=provider, model=model, api_key=api_key, base_url=base_url,
+            work_context=work_context, status_note=status_note, turn_note=turn_note,
+            transport=transport, resolve=resolve,
+        )
+        if direct_answer is not None:
+            answer = redact_text(direct_answer, policy=with_known_values([api_key]))
+            return _reply(db, asked, role="assistant", content=answer, citations=[])
+        if not material_parts:
+            return _reply(db, asked, role="system", content=NO_HITS_MESSAGE)
+        parts = []
+        if work_context:
+            parts.append(f"这篇文献的元信息：\n\n{work_context}")
+        parts += material_parts
     else:
-        parts[-1] += "\n\n（没有可用的全文索引，只能依据以上元信息回答。）"
+        parts = [f"这篇文献的元信息（没有可用的全文索引，只能依据这些回答）：\n\n{work_context}"]
+        citations = []
     user_turn = turn_note + "\n\n".join(parts) + f"\n\n问题：{question}"
-    citations: list[dict] = []
 
     kwargs: dict[str, object] = {
         "response_model": _ChatAnswer,
