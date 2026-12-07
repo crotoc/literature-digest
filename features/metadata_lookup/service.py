@@ -19,7 +19,6 @@ from dataclasses import dataclass
 from adapters.sources.crossref import CrossrefError
 from adapters.sources.crossref import lookup_by_doi as _crossref_lookup_by_doi
 from adapters.sources.pubmed import PubMedError
-from adapters.sources.pubmed import lookup_by_pmid as _pubmed_lookup_by_pmid
 from adapters.sources.pubmed import lookup_by_pmids as _pubmed_lookup_by_pmids
 from adapters.sources.pubmed import search_ids as _pubmed_search_ids
 from adapters.sources.pubmed import title_term as _pubmed_title_term
@@ -189,13 +188,14 @@ def lookup_record(
             if connection is not None
             else None
         )
-        return _pubmed_lookup_by_pmid(
-            identifier,
+        # 单条也走 efetch：esummary 不给摘要，「回补元数据」补了个寂寞
+        return _pubmed_lookup_by_pmids(
+            [identifier],
             api_key=api_key,
             rate_limiter=_PUBMED_RATE_LIMITER,
             transport=transport,
             resolve=resolve,
-        )
+        ).get(identifier)
     except (CrossrefError, PubMedError) as exc:
         raise MetadataLookupFailed(f"查询 {source} 失败：{identifier}") from exc
 

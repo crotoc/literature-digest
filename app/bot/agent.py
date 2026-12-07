@@ -502,8 +502,13 @@ class Agent:
                 ) if waiting else ""
                 self.say(f"✅ 任务 #{watch.job_id}（{watch.label}）完成：{counts}{tail}")
             elif status == "failed":
-                reason = job.get("reason") or "未知原因"
-                self.say(f"❌ 任务 #{watch.job_id}（{watch.label}）失败：{reason}（{counts}）")
+                tally = job.get("counts") or {}
+                if tally.get("done") and tally.get("failed"):       # 批量任务有一条失败整条就记 failed
+                    self.say(f"⚠️ 任务 #{watch.job_id}（{watch.label}）部分完成：成功 {tally['done']} 条，"
+                             f"失败 {tally['failed']} 条（原因多为缺少对应的标识符，如没有 PMID/DOI）")
+                else:
+                    reason = job.get("reason") or "未知原因"
+                    self.say(f"❌ 任务 #{watch.job_id}（{watch.label}）失败：{reason}（{counts}）")
             elif status == "cancelled":
                 self.say(f"🚫 任务 #{watch.job_id}（{watch.label}）已取消")
             elif status == "blocked":

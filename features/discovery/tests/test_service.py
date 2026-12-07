@@ -1,6 +1,7 @@
 import httpx
 import pytest
 
+from adapters.sources.pubmed_testing import efetch_xml
 from domain.intents import (
     create_intent,
     create_intent_version,
@@ -82,9 +83,8 @@ def _combined_transport(
             if pubmed_esearch_status >= 400:
                 return httpx.Response(pubmed_esearch_status, json={"error": "nope"})
             return httpx.Response(200, json={"esearchresult": {"idlist": pubmed_idlist}})
-        if "esummary.fcgi" in url:
-            payload = {"uids": list(pubmed_summaries.keys()), **pubmed_summaries}
-            return httpx.Response(200, json={"result": payload})
+        if "efetch.fcgi" in url:
+            return httpx.Response(200, text=efetch_xml(pubmed_summaries))
         if "api.reporter.nih.gov" in url:
             if reporter_status >= 400:
                 return httpx.Response(reporter_status, json={"error": "nope"})
