@@ -26,7 +26,8 @@ from datetime import date, datetime
 from sqlalchemy import Date, DateTime, insert, select
 from sqlalchemy.orm import Session
 
-from infra.db import Base
+from infra.db import Base, bind_library, is_routed
+from infra.tenancy import LIBRARY, partition_of
 
 TIERS = ("settings", "library", "files")
 _ACCOUNT, _LIBRARY, _PARENT = "account", "library", "parent"
@@ -128,7 +129,8 @@ def export_rows(db: Session, account_id: int, tiers: set[str], *, include_secret
     """读出这个账号的数据：{表名: [行(dict)]}。`rewrap(密文)` 把连接凭据换成包内的一次性密钥加密（不给则不带密钥）。"""
     tables = Base.metadata.tables
     specs = selected_specs(tiers)
-    member_libs = _member_library_ids(db, account_id) if any(sp.select == "libraries" for sp in specs) else []
+    needs_libraries = any(sp.select == "libraries" or partition_of(sp.table) == LIBRARY for sp in specs)
+    member_libs = _member_library_ids(db, account_id) if needs_libraries else []
     rows_by_table: dict[str, list[dict]] = {}
     ids: dict[str, set] = {}
     for spec in specs:
@@ -145,7 +147,15 @@ def export_rows(db: Session, account_id: int, tiers: set[str], *, include_secret
         elif spec.select == _PARENT:
             column, parent = spec.parent
             stmt = stmt.where(table.c[column].in_(ids.get(parent, set())))
-        rows = [dict(r) for r in db.execute(stmt.order_by(table.c.id)).mappings()]
+        stmt = stmt.order_by(table.c.id)
+        if partition_of(spec.table) == LIBRARY:
+            rows = []                                  # 分库时一个文库一个库，挨个读再拼起来
+            for library_id in (member_libs if is_routed(db) else [None]):
+                if library_id is not None:
+                    bind_library(db, library_id)
+                rows += [dict(r) for r in db.execute(stmt).mappings()]
+        else:
+            rows = [dict(r) for r in db.execute(stmt).mappings()]
         if spec.table == "connections":
             for row in rows:
                 cipher = row.get("secret_ciphertext")
@@ -186,6 +196,7 @@ def import_rows(
     idmap: dict[str, dict[int, int]] = {}
     merged: dict[str, set[int]] = {}               # 因「已存在」被合并掉的行（旧 id）
     reports: dict[str, TableReport] = {}
+    home: dict[str, dict[int, int]] = {}           # 表 → 旧 id → 它落进了哪个新文库（分库时要先指对库）
     library_names = _existing_library_names(db, account_id)
 
     for spec in SPECS:
@@ -233,8 +244,19 @@ def import_rows(
                     report.already_present += 1
                     continue
 
+            library_id = None
+            if partition_of(spec.table) == LIBRARY:
+                library_id = row.get("library_id") or next(
+                    (home[parent][raw[column]] for column, parent in spec.fks.items()
+                     if raw.get(column) in home.get(parent, {})), None)
+                if library_id is None:
+                    report.skipped += 1
+                    continue
+                bind_library(db, library_id)
             result = db.execute(insert(table).values(**row))
             idmap[spec.table][old_id] = result.inserted_primary_key[0]
+            if library_id is not None:
+                home.setdefault(spec.table, {})[old_id] = library_id
             report.exported_or_added += 1
     return reports
 

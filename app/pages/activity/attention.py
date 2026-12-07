@@ -82,6 +82,7 @@ def _what_is_it_waiting_on(db, job: JobDTO) -> dict:
     if trace is None:
         return item
     item["work_id"] = trace.work_id
+    bind_library(db, trace.library_id)
     item["title"] = get_work(db, trace.work_id, include_deleted=True).title or ""
     if job.library_id is None:
         return item

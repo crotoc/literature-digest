@@ -461,6 +461,7 @@ def _library_with_a_duplicate_pair(client, account_id, *, name="dup-lib") -> tup
     bind_test_tenant(session)
     try:
         library = create_library(session, owner_account_id=account_id, name=name)
+        bind_test_tenant(session, account_id, library.id)
         left = create_work(session, library_id=library.id, title="同一篇 A")
         right = create_work(session, library_id=library.id, title="同一篇 B")
         candidate = record_duplicate_candidate(

@@ -304,6 +304,7 @@ def test_embed_url_is_private_to_the_account(client):
     assert client.get(f"/ai/rooms/{room.id}/paper").status_code == 404
     # 就算 bob 自己的会话绑上了别人的聊天会话 id，也什么都看不到
     session, bob = _db(client), _account_id(client, "bob")
+    bind_test_tenant(session, bob, 2)
     mine = open_room(session, account_id=bob, title="bob 的")
     bind_chat_thread(session, account_id=bob, room_id=mine.id, chat_thread_id=1)
     session.commit()

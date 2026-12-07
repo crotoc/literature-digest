@@ -70,6 +70,7 @@ from domain.jobs import (
 )
 from domain.traces import add_step, create_trace, finalize_trace, find_trace_for_job
 from domain.works import get_work, list_identifiers
+from infra.db import bind_library
 from infra.errors import AppError
 from infra.worker_wake import wake_worker
 
@@ -1147,7 +1148,7 @@ def list_pending_for_extension(db: Session, *, account_id: int) -> tuple[Pending
         for job in list_jobs(db, account_id=account_id, kind=kind, status="running"):
             if job.reason not in EXTENSION_REASONS:
                 continue  # running 但不是在等人的，是正在跑的那一瞬间，别抢
-            trace = find_trace_for_job(db, job.id)
+            trace = _trace_for_job(db, job.id)
             if trace is None:
                 continue
             if kind == JOB_KIND_PROXY_TEST:
@@ -1166,6 +1167,14 @@ def list_pending_for_extension(db: Session, *, account_id: int) -> tuple[Pending
                 )
             )
     return tuple(pending)
+
+
+def _trace_for_job(db: Session, job_id: int):
+    """trace 在账号库、它指的文献在 `trace.library_id` 那个文库库：拿到就把会话指过去。"""
+    trace = find_trace_for_job(db, job_id)
+    if trace is not None and trace.library_id is not None:
+        bind_library(db, trace.library_id)
+    return trace
 
 
 def _require_owned(db: Session, job_id: int, account_id: int):
@@ -1245,7 +1254,7 @@ def record_observation(db: Session, job_id: int, observation: dict, *, account_i
     "调试方便"往里塞正文。`domain/traces.add_step` 还会再过一遍脱敏。
     """
     _require_owned(db, job_id, account_id)
-    trace = find_trace_for_job(db, job_id)
+    trace = _trace_for_job(db, job_id)
     if not trace:
         raise ValueError(f"No trace for job {job_id}")
 
@@ -1286,7 +1295,7 @@ def record_observation(db: Session, job_id: int, observation: dict, *, account_i
             # **`trace` 是 DTO，是进函数那一刻的快照**（`domain/traces` 不往外给
             # ORM 对象），所以它里面没有刚刚 `add_step` 进去的这一条。重新取一份
             # 再数，不然永远差一。
-            if _rechecks_since_resume(find_trace_for_job(db, job_id) or trace) >= MAX_RESUME_RECHECKS:
+            if _rechecks_since_resume(_trace_for_job(db, job_id) or trace) >= MAX_RESUME_RECHECKS:
                 # 等够久了，收手。不收手的话这条任务会永远每 15 秒敲一次人家的
                 # 403（实测 job 154），而卡片上一直写着"等你在那一页上弄完…"，
                 # 从外面完全看不出它已经没救了。
@@ -1970,7 +1979,7 @@ def next_command_for_job(db: Session, job_id: int, *, account_id: int) -> Comman
         db.commit()
         return Command(op="fail", reason=REASON_PROXY_NOT_SIGNED_IN)
 
-    trace = find_trace_for_job(db, job_id)
+    trace = _trace_for_job(db, job_id)
     if trace is None:
         return Command(op="fail", reason="no_trace")
 
@@ -2459,7 +2468,7 @@ def latest_states_for_works(
     ):
         if len(states) == len(wanted) or scanned >= _STATE_SCAN_LIMIT:
             break
-        trace = find_trace_for_job(db, job.id)
+        trace = _trace_for_job(db, job.id)
         if trace is None or trace.work_id not in wanted or trace.work_id in states:
             continue
         if job.status == "succeeded":
@@ -2526,7 +2535,7 @@ def history_for_work(
     for scanned, job in enumerate(list_jobs(db, account_id=account_id, kind=JOB_KIND_FULLTEXT)):
         if len(entries) >= limit or scanned >= _STATE_SCAN_LIMIT:
             break
-        trace = find_trace_for_job(db, job.id)
+        trace = _trace_for_job(db, job.id)
         if trace is None or trace.work_id != work_id:
             continue
         last = _latest_observation(trace) or {}
@@ -2722,7 +2731,7 @@ def record_upload(
     from caps.fileprobe import FileProbeError, check_upload
 
     _require_owned(db, job_id, account_id)
-    trace = find_trace_for_job(db, job_id)
+    trace = _trace_for_job(db, job_id)
     if not trace:
         _transition_if_not_terminal(db, job_id, "failed", reason="trace_not_found")
         db.commit()

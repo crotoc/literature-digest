@@ -479,7 +479,7 @@ def _talk_in_panel(client, text):
     thread_id = int(re.search(r"thread_id=(\d+)", str(created.url)).group(1))
     client.app.dependency_overrides[ai_llm_transport_dependency] = lambda: _answer_transport("答案一")
     client.post(f"{library_url}works/{work_id}/chat/threads/{thread_id}/messages", data={"question": text})
-    return library_url, work_id, thread_id, next(client.app.dependency_overrides[db_dependency]())
+    return library_url, work_id, thread_id, _session(client)
 
 
 def test_panel_turns_show_up_in_the_ai_control_room_for_that_chat(client):
