@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import logging
 import multiprocessing
-from datetime import UTC, datetime
+from datetime import datetime
 
 from domain.accounts import list_account_ids
 from domain.jobs import list_jobs
@@ -31,7 +31,8 @@ def has_work(session, account_id: int, *, now: datetime | None = None) -> bool:
     infra_db.bind_account(session, account_id)
     if list_jobs(session, account_id=account_id, status="queued"):
         return True
-    return bool(list_due_schedules(session, as_of=now or datetime.now(UTC)))
+    # 不自己造时间：库里的时间不带时区，用 list_due_schedules 的默认值
+    return bool(list_due_schedules(session, as_of=now))
 
 
 def accounts_to_run(*, everyone: bool = False) -> list[int]:

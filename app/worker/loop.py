@@ -288,7 +288,9 @@ def run_forever(*, stopping: Stopping | None = None, idle_seconds: float = IDLE_
     ★ 每一轮**自己开一个 session**，跑完就关。长命 session 会一直攥着一个连接、
     并且缓存着已经被 web 进程改掉的行（`expire_on_commit=False` 之下尤其明显）。
     """
-    stopping = stopping or Stopping()
+    # 不能写 `stopping or Stopping()`：没要停时它是假值，会被换掉，信号就传不进来了
+    if stopping is None:
+        stopping = Stopping()
     wid = worker_id()
     log.info("worker %s 起来了，认得这些 kind：%s", wid, handled_kinds() or "（还没有）")
 
