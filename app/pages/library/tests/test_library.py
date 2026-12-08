@@ -2097,3 +2097,22 @@ def test_ai_tag_route_rejects_work_id_from_another_library(client):
         return
     assert response.status_code == 200
     assert "不属于这个库" in response.text
+
+
+def test_sidebar_draws_fifty_tags_and_finds_the_rest_by_search():
+    from types import SimpleNamespace as NS
+
+    from app.pages.library.context import sidebar_view
+
+    tags = [NS(id=i, name=f"tag{i:03d}") for i in range(1, 121)]
+    side = {"all_tags": tags, "tag_groups": [], "tags_by_group": {}, "ungrouped_tags": tags,
+            "folders": [NS(id=1, name="Aging", parent_folder_id=None), NS(id=2, name="Brain", parent_folder_id=1)]}
+
+    first = sidebar_view(side, tag_ids=[110])
+    drawn = [t.id for _g, members in first["sidebar_tag_sections"] for t in members]
+    assert len(drawn) == 51 and drawn[0] == 110 and first["sidebar_tags_hidden"] == 70      # 选中的也画出来
+    found = sidebar_view(side, q="TAG11")
+    assert [t.id for _g, members in found["sidebar_tag_sections"] for t in members] == list(range(110, 120))
+    assert [f.name for f in sidebar_view(side, q="bra")["sidebar_folders"]] == ["Brain"]    # 子文件夹也搜得到
+    assert [f.name for f in first["sidebar_folders"]] == ["Aging"]
+

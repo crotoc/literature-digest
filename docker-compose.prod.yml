@@ -52,6 +52,9 @@ services:
       - traefik.http.routers.scholarmind-prod.tls=true
       - traefik.http.routers.scholarmind-prod.tls.certresolver=myresolver
       - traefik.http.services.scholarmind-prod.loadbalancer.server.port=18002
+      # 只压文本类响应（文献库页能到几 MB）；PDF、备份文件不压
+      - traefik.http.routers.scholarmind-prod.middlewares=scholarmind-prod-compress
+      - traefik.http.middlewares.scholarmind-prod-compress.compress.includedcontenttypes=text/html,text/css,text/javascript,application/javascript,application/json
 
   scholarmind-worker:
     <<: *app

@@ -8,7 +8,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
-from app.pages.library.context import _build_library_context, _library_url
+from app.pages.library.context import SIDEBAR_STEP, _build_library_context, _library_url, sidebar_data, sidebar_view
 from app.pages.library.guards import _require_library, _require_work_in_library
 from app.pages.library.state import ListState, list_state_from_query
 from app.shell.deps import current_account, db
@@ -208,6 +208,31 @@ def single_work_view(
         error=error, notice=notice, account=account, session=session,
     )
     return templates.TemplateResponse(request, "library/index.html", context)
+
+
+@router.get("/l/{slug_and_id}/sidebar/lists", response_class=HTMLResponse)
+def sidebar_lists_fragment(
+    slug_and_id: str,
+    request: Request,
+    q: str = Query("", max_length=100),
+    tags_shown: int = Query(SIDEBAR_STEP, ge=1, le=5000),
+    folders_shown: int = Query(SIDEBAR_STEP, ge=1, le=5000),
+    state: ListState = Depends(list_state_from_query),
+    account: AccountDTO | None = Depends(current_account),
+    session=Depends(db),
+):
+    """侧栏的搜索和「再显示 50 个」：只回文件夹、标签两个列表。"""
+    if account is None:
+        raise HTTPException(status_code=401, detail="未登录")
+    library_id = _require_library(session, account.id, slug_and_id)
+    side = sidebar_data(session, library_id)
+    context = {
+        **side, **state.scope, "slug_and_id": slug_and_id, "sort_by": state.sort_by, "sort_dir": state.sort_dir,
+        "page": state.page,
+        **sidebar_view(side, q=q, tags_shown=tags_shown, folders_shown=folders_shown,
+                       tag_ids=state.scope.get("tag_ids"), folder_id=state.scope.get("folder_id")),
+    }
+    return templates.TemplateResponse(request, "library/_sidebar_lists.html", context)
 
 
 @router.get("/l/{slug_and_id}/tags/states", response_class=HTMLResponse)

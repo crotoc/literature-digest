@@ -1,0 +1,197 @@
+{% from "library/_state_fields.html" import hidden_state with context %}
+{#- 一个标签一行。抽成宏是因为下面分组那条路要用它三次（组内 / 未分组 /
+    压根没分组的平铺），三份一样的 markup 必然漂。 -#}
+{# 一个标签一行：筛选链接 + 鼠标移上去才浮出来的 `···`。
+
+   `···` 里**只有"对这一个标签"的动作**（重命名 / 改颜色 / 删除）。
+   合并到…、分组、停用·启用 刻意**不在这里**——前两个要一个"目标"，挂不到
+   单独一行上；而停用之后这个标签在侧栏里压根不渲染（`list_tags` 默认就把
+   停用的滤掉了），"再启用回来"的按钮没法长在一个不存在的行上。那几个动作
+   在设置页的「标签库」里，那也是唯一列出停用标签的地方。
+
+   行头**不能 flex-wrap**：名字长了是让它自己截断，不是把 `···` 挤到下一行
+   （和文件夹那一行、§3.6 的附件行同一套三段式）。 #}
+{% macro render_tag(tag, tag_ids, tag_colors, tag_counts, tag_palette, slug_and_id) %}
+  <div class="sidebar-tag-row">
+    <a class="sidebar-link{% if tag.id in tag_ids %} active{% endif %}"
+       href="?view=all&amp;tag_ids={{ tag.id }}">
+      <span><span class="sidebar-tag-dot badge {{ tag_colors.get(tag.id, 'bg-blue-lt') }}" aria-hidden="true"></span>{{ tag.name }}</span>
+      <span class="count">{{ tag_counts.get(tag.id, 0) }}</span>
+    </a>
+    <details class="dropdown-sidebar-more">
+      <summary class="sidebar-more-btn" title="「{{ tag.name }}」的操作：重命名 / 改颜色 / 删除（合并和分组在设置页）"
+               aria-label="标签 {{ tag.name }} 的操作">⋯</summary>
+      <div class="dropdown-panel card p-2">
+        <div class="sidebar-more-list">
+          <button type="button" class="card-more-item" onclick="__sidebarForm(this, 'rename')">✏️ 重命名</button>
+          <button type="button" class="card-more-item" onclick="__sidebarForm(this, 'color')">🎨 改颜色…</button>
+          <div class="card-more-sep"></div>
+          <button type="button" class="card-more-item card-more-danger" onclick="__sidebarForm(this, 'delete')">🗑 删除</button>
+        </div>
+
+        <form method="post" data-sidebar-form="rename" hidden
+              action="/l/{{ slug_and_id }}/tags/{{ tag.id }}/rename">
+          {{ hidden_state() }}
+          <div class="sidebar-form-label">重命名</div>
+          <input type="text" name="name" value="{{ tag.name }}" maxlength="100"
+                 class="form-control form-control-sm mb-1" aria-label="新的标签名">
+          <div class="sidebar-form-actions">
+            <button type="button" class="btn btn-sm" onclick="__sidebarBack(this)">取消</button>
+            <button type="submit" class="btn btn-sm">保存</button>
+          </div>
+        </form>
+
+        <form method="post" data-sidebar-form="color" hidden
+              action="/l/{{ slug_and_id }}/tags/{{ tag.id }}/color">
+          {{ hidden_state() }}
+          <div class="sidebar-form-label">颜色</div>
+          {# 空串 = 回到按名字 hash 出来的默认色，不是"没有颜色"。 #}
+          <select name="color" class="form-select form-select-sm mb-1" aria-label="标签颜色">
+            <option value=""{% if not tag.color %} selected{% endif %}>默认（按名字）</option>
+            {% for class_name, label in tag_palette %}
+              <option value="{{ class_name }}"{% if tag.color == class_name %} selected{% endif %}>{{ label }}</option>
+            {% endfor %}
+          </select>
+          <div class="sidebar-form-actions">
+            <button type="button" class="btn btn-sm" onclick="__sidebarBack(this)">取消</button>
+            <button type="submit" class="btn btn-sm">保存</button>
+          </div>
+        </form>
+
+        <form method="post" data-sidebar-form="delete" hidden
+              action="/l/{{ slug_and_id }}/tags/{{ tag.id }}/delete">
+          {{ hidden_state() }}
+          <div class="sidebar-form-note">
+            删掉标签「{{ tag.name }}」，会从 {{ tag_counts.get(tag.id, 0) }} 篇文献上摘掉它，
+            <strong>文献本身不删</strong>。这一步没法撤销——只想暂时不用它的话，去设置页把它<strong>停用</strong>。
+          </div>
+          <label class="sidebar-form-check"><input type="checkbox" name="confirm" value="true"> 我确认要删</label>
+          <div class="sidebar-form-actions">
+            <button type="button" class="btn btn-sm" onclick="__sidebarBack(this)">取消</button>
+            <button type="submit" class="btn btn-sm btn-outline-danger">删除</button>
+          </div>
+        </form>
+      </div>
+    </details>
+  </div>
+{% endmacro %}
+
+{#- 文件夹行。末尾那个 `···` 是这一行的操作菜单——**真实 Paperpile 就是这么做的**
+    （2026-10-26 在它上面逐个点开核对过：鼠标移到文件夹上浮出 `···`，里面是
+    Rename / Create subfolder… / Share… / Export… / Download files as ZIP… /
+    Delete）。它**没有**任何"管理文件夹的页面"，所以我们原来那个独立的
+    `/folders` 页删掉了，四个动作全搬到这儿。
+
+    `···` 平时 `visibility:hidden`、hover 整行或菜单开着时才显示——用
+    visibility 不用 display，这样它**始终占位**，鼠标移上去文件夹名不会跳
+    （和卡片右上角那个 `···` 同一个理由，§5.2）。
+
+    菜单和四个小表单共用面板里**同一块地方**：点一项，菜单列表收起、那个表单
+    露出来（§39.D1 的"一行里只有一块面板区"）。菜单一关就 reset 回列表，
+    否则下次点开看到的是上次没提交的半成品（§39.D5）。 -#}
+{% macro render_folder(folder, folders, folder_counts, current_folder_id, folder_meta, slug_and_id, flat=false) %}
+  {% set children = [] if flat else folders | selectattr('parent_folder_id', 'equalto', folder.id) | sort(attribute='name') | list %}
+  {% set meta = folder_meta.get(folder.id, {'blocked': [folder.id], 'descendants': 0}) %}
+  <div class="sidebar-folder-node">
+    <div class="sidebar-folder-row">
+      {% if children %}
+        <button type="button" class="folder-toggle" aria-expanded="true"
+                aria-label="折叠/展开 {{ folder.name }}"
+                onclick="var n=this.closest('.sidebar-folder-node'); var open=!n.classList.toggle('collapsed'); this.setAttribute('aria-expanded', open);">▾</button>
+      {% else %}
+        <span class="folder-toggle-spacer" aria-hidden="true"></span>
+      {% endif %}
+      <a class="sidebar-link{% if folder.id == current_folder_id %} active{% endif %}"
+         href="?view=all&amp;folder_id={{ folder.id }}">
+        <span>{{ folder.name }}</span>
+        <span class="count">{{ folder_counts.get(folder.id, 0) }}</span>
+      </a>
+      <details class="dropdown-sidebar-more">
+        <summary class="sidebar-more-btn" title="「{{ folder.name }}」的操作：重命名 / 新建子文件夹 / 移动 / 删除"
+                 aria-label="文件夹 {{ folder.name }} 的操作">⋯</summary>
+        <div class="dropdown-panel card p-2">
+          <div class="sidebar-more-list">
+            <button type="button" class="card-more-item" onclick="__sidebarForm(this, 'rename')">✏️ 重命名</button>
+            <button type="button" class="card-more-item" onclick="__sidebarForm(this, 'sub')">📁 新建子文件夹…</button>
+            <button type="button" class="card-more-item" onclick="__sidebarForm(this, 'move')">↕ 移动到…</button>
+            <div class="card-more-sep"></div>
+            <button type="button" class="card-more-item card-more-danger" onclick="__sidebarForm(this, 'delete')">🗑 删除</button>
+          </div>
+
+          <form method="post" data-sidebar-form="rename" hidden
+                action="/l/{{ slug_and_id }}/folders/{{ folder.id }}/rename">
+            {{ hidden_state() }}
+            <div class="sidebar-form-label">重命名</div>
+            <input type="text" name="name" value="{{ folder.name }}" maxlength="200"
+                   class="form-control form-control-sm mb-1" aria-label="新的文件夹名">
+            <div class="sidebar-form-actions">
+              <button type="button" class="btn btn-sm" onclick="__sidebarBack(this)">取消</button>
+              <button type="submit" class="btn btn-sm">保存</button>
+            </div>
+          </form>
+
+          <form method="post" data-sidebar-form="sub" hidden
+                action="/l/{{ slug_and_id }}/folders/create">
+            {{ hidden_state() }}
+            <input type="hidden" name="parent_folder_id" value="{{ folder.id }}">
+            <div class="sidebar-form-label">在「{{ folder.name }}」里新建子文件夹</div>
+            <input type="text" name="name" placeholder="子文件夹名…" maxlength="200"
+                   class="form-control form-control-sm mb-1" aria-label="子文件夹名">
+            <div class="sidebar-form-actions">
+              <button type="button" class="btn btn-sm" onclick="__sidebarBack(this)">取消</button>
+              <button type="submit" class="btn btn-sm">新建</button>
+            </div>
+          </form>
+
+          {#- 候选里排掉自己和自己的全部子孙（`folder_meta[...].blocked`，在
+              context.py 里纯内存算的）：`move_folder` 自己会抛 FolderCycle，
+              但一个点了必然失败的选项不该摆在菜单里。 -#}
+          <form method="post" data-sidebar-form="move" hidden
+                action="/l/{{ slug_and_id }}/folders/{{ folder.id }}/move">
+            {{ hidden_state() }}
+            <div class="sidebar-form-label">把「{{ folder.name }}」移动到</div>
+            <select name="new_parent_folder_id" class="form-select form-select-sm mb-1"
+                    aria-label="移动到哪个文件夹下">
+              <option value=""{% if not folder.parent_folder_id %} selected{% endif %}>（根目录）</option>
+              {% for other in folders | sort(attribute='name') %}
+                {% if other.id not in meta.blocked %}
+                  <option value="{{ other.id }}"{% if other.id == folder.parent_folder_id %} selected{% endif %}>{{ other.name }}</option>
+                {% endif %}
+              {% endfor %}
+            </select>
+            <div class="sidebar-form-actions">
+              <button type="button" class="btn btn-sm" onclick="__sidebarBack(this)">取消</button>
+              <button type="submit" class="btn btn-sm">移动</button>
+            </div>
+          </form>
+
+          {#- ★ 要勾确认（§10.4 可撤销的不拦、不可撤销的拦）：子树和归属都没了，
+              没有回收站兜着。代价要用数字说出来，那是用户判断自己删对没删对的
+              唯一依据（和「删标签」「删分组」同一档）。 -#}
+          <form method="post" data-sidebar-form="delete" hidden
+                action="/l/{{ slug_and_id }}/folders/{{ folder.id }}/delete">
+            {{ hidden_state() }}
+            <div class="sidebar-form-note">
+              删掉「{{ folder.name }}」{% if meta.descendants %}，<strong>连同它下面的 {{ meta.descendants }} 个子文件夹</strong>{% endif %}；
+              会从 {{ folder_counts.get(folder.id, 0) }} 篇文献上摘掉这个归属，<strong>文献本身不删</strong>。这一步没法撤销。
+            </div>
+            <label class="sidebar-form-check">
+              <input type="checkbox" name="confirm" value="true"> 我确认要删
+            </label>
+            <div class="sidebar-form-actions">
+              <button type="button" class="btn btn-sm" onclick="__sidebarBack(this)">取消</button>
+              <button type="submit" class="btn btn-sm btn-outline-danger">删除</button>
+            </div>
+          </form>
+        </div>
+      </details>
+    </div>
+    {% if children %}
+      <div class="sidebar-folder-children">
+        {% for child in children %}
+          {{ render_folder(child, folders, folder_counts, current_folder_id, folder_meta, slug_and_id) }}
+        {% endfor %}
+      </div>
+    {% endif %}
+  </div>
+{% endmacro %}

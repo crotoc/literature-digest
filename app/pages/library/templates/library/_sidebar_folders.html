@@ -1,0 +1,12 @@
+{% from "library/_sidebar_macros.html" import render_tag, render_folder with context %}
+<div id="sidebar-folders-list">
+  {% for folder in sidebar_folders %}
+    {# 搜索时平铺匹配结果，不带子树 #}
+    {{ render_folder(folder, folders, folder_counts, folder_id, folder_meta, slug_and_id, flat=(sidebar_q != "")) }}
+  {% else %}
+    <span class="sidebar-empty muted">{{ "没有匹配的文件夹" if sidebar_q else "还没有文件夹" }}</span>
+  {% endfor %}
+  {% if sidebar_folders_hidden %}
+    <button type="button" class="btn btn-link btn-sm" data-sidebar-more="folders">再显示 50 个（还有 {{ sidebar_folders_hidden }} 个）</button>
+  {% endif %}
+</div>

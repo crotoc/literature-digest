@@ -49,6 +49,161 @@ def _tag_color_class(name: str, color: str = "") -> str:
     return tag_color_class(name, color)
 
 
+#: 侧栏一次画多少个标签 / 顶层文件夹。全画出来时 669 个标签占了整页 6 MB 里的 4 MB。
+SIDEBAR_STEP = 50
+
+
+def sidebar_data(session, library_id: int) -> dict:
+    """左侧栏要的数据（整页和「搜索 / 再显示」片段共用）。"""
+    # 给每张卡片"加入文件夹"下拉、以及侧栏"按文件夹筛选"共用——库内文件夹
+    # 数量级和标签池一样小，一次查询够用，不需要为此单开 features 函数。
+    folders = list_folders(session, library_id=library_id)
+    # 侧栏"按标签 AND 筛选"用；同一份 all_tags 也给上面"打标签"下拉、标签
+    # 合并选框、AI 提案展示（按 id 查名字）复用——省掉额外查询。
+    all_tags = list_tags(session, library_id=library_id)
+    # 侧栏把标签按分组分堆用。和 folders/all_tags 同一个权衡（库内这几张列表
+    # 量级都小，不值得为此单开一个 features 函数）。**一个库一个分组都没有时
+    # 这是空列表**，模板那边就按老样子平铺——没分组的人看到的侧栏和改之前
+    # 一模一样。
+    tag_groups = list_tag_groups(session, library_id=library_id)
+
+    # 左侧栏：All/Trash 总数 + 每个文件夹/标签各自的计数——都是逐项 N+1
+    # 查询，和上面 folders/all_tags 同一个权衡：库内这两张列表量级都小，
+    # 不值得为"批量算计数"单开一个 features 函数。
+    all_count = count_works(session, library_id=library_id)
+    # 侧栏 ★已收藏 的计数。和分面面板里 `starred` 那一行**不是**同一个数：这里
+    # 是整库（没有任何筛选条件）的收藏数，面板里那个是"在当前筛选结果里有几篇
+    # 是收藏的"。侧栏是导航（点进去看全部收藏），面板是在当前这批里再收窄。
+    starred_count = len(list_work_ids_starred(session, library_id=library_id))
+    trash_count = count_works(session, library_id=library_id, deleted_only=True)
+    folder_counts = {
+        folder.id: count_works(
+            session,
+            library_id=library_id,
+            work_ids=list_work_ids_in_folder(session, folder.id),
+        )
+        for folder in folders
+    }
+    # 侧栏每个文件夹行上那个 `···` 要的两样东西。**纯内存计算，一条查询都不加**
+    # （`folders` 已经在手上了）：
+    #   blocked      —— 「移动到…」里不能出现的目标：自己和自己的全部子孙。
+    #                   `move_folder` 自己会抛 `FolderCycle`，但一个点了必然
+    #                   失败的选项不该摆进菜单里。
+    #   descendants  —— 子孙文件夹数，给删除那块面板写清代价用（§10.4：不可
+    #                   撤销的要拦，而且要把代价说出来）。
+    children_by_parent: dict[int | None, list[int]] = {}
+    for folder in folders:
+        children_by_parent.setdefault(folder.parent_folder_id, []).append(folder.id)
+
+    def _subtree_ids(root_id: int) -> set[int]:
+        found: set[int] = set()
+        stack = [root_id]
+        while stack:
+            current = stack.pop()
+            if current in found:
+                continue
+            found.add(current)
+            stack.extend(children_by_parent.get(current, ()))
+        return found
+
+    folder_meta = {}
+    for folder in folders:
+        subtree = _subtree_ids(folder.id)
+        folder_meta[folder.id] = {"blocked": subtree, "descendants": len(subtree) - 1}
+    tag_counts = count_works_by_tag(session, library_id=library_id)
+    # 侧栏那个组标题后面的计数 = **点它会得到几篇**（组内取并集，所以不等于
+    # 组里各标签计数之和——一篇文献被同组的两个标签标过只算一次）。
+    # 分组数量比标签还少，和 folder_counts/tag_counts 同一个 N+1 权衡。
+    tag_group_counts = {group.id: len(list_work_ids_for_group(session, group.id)) for group in tag_groups}
+    tag_colors = {tag.id: _tag_color_class(tag.name, tag.color) for tag in all_tags}
+    # 侧栏那一行 `···` 里的颜色下拉。设置页的「标签库」也有一份一模一样的列表，
+    # 两边都是**从 `app/shell/tagcolors` 现算**的——那个模块就是为了这件事才放在
+    # app/shell 的（跨 page 模块 import 是禁止的，各抄一份调色板必然漂，§29.2④）。
+    tag_palette = [(name, TAG_COLOR_LABELS.get(name, name)) for name in TAG_COLOR_PALETTE]
+    # 侧栏按分组分堆。**成员关系是多对多的**（2026-10-22 起），所以一个标签会在
+    # 它所属的每个组下各出现一次——分区那条性质没了，这是那次改动的代价，写在
+    # `domain/tags/README.md` 的「标签 vs 分组」那一节里。
+    #
+    # 按 `all_tags` 的顺序筛（= 标签自己的 `sort_order`，组内不单独排序），顺带
+    # 把停用的标签挡在外面：`list_group_member_ids` 刻意把停用的也算进去，那是给
+    # 设置页"把它取消勾选"用的，侧栏不该看见。
+    member_ids = list_group_member_ids(session, library_id=library_id)
+    tags_by_group: dict[int, list] = {}
+    for group in tag_groups:
+        members = set(member_ids.get(group.id, ()))
+        tags_by_group[group.id] = [tag for tag in all_tags if tag.id in members]
+    # 「未分组」= **不属于任何一个已知组**，不是"零条成员关系"。万一有一条指向
+    # 已经删掉的组，那个标签要照样被列出来，而不是从两边都消失。
+    grouped_ids = {tag_id for group in tag_groups for tag_id in member_ids.get(group.id, ())}
+    ungrouped_tags = [tag for tag in all_tags if tag.id not in grouped_ids]
+    return {
+        "folders": folders,
+        "all_tags": all_tags,
+        "tag_groups": tag_groups,
+        "all_count": all_count,
+        "starred_count": starred_count,
+        "trash_count": trash_count,
+        "folder_counts": folder_counts,
+        "folder_meta": folder_meta,
+        "tag_counts": tag_counts,
+        "tag_group_counts": tag_group_counts,
+        "tag_colors": tag_colors,
+        "tag_palette": tag_palette,
+        "tags_by_group": tags_by_group,
+        "ungrouped_tags": ungrouped_tags,
+    }
+
+
+def sidebar_view(
+    side: dict, *, q: str = "", tags_shown: int = SIDEBAR_STEP, folders_shown: int = SIDEBAR_STEP,
+    tag_ids: list[int] | None = None, folder_id: int | None = None,
+) -> dict:
+    """决定侧栏这一次画哪些行。有搜索词时标签、文件夹都按名字平铺匹配结果；当前选中的永远画出来。"""
+    q = q.strip().casefold()
+    selected = set(tag_ids or ())
+    folders = sorted(side["folders"], key=lambda f: f.name)
+
+    if q:
+        matched = [f for f in folders if q in f.name.casefold()]
+    else:
+        matched = [f for f in folders if f.parent_folder_id is None]
+    shown_folders = matched[:folders_shown]
+    if folder_id and not q:                      # 选中的文件夹在后面：把它所在的顶层带上
+        by_id = {f.id: f for f in folders}
+        top = by_id.get(folder_id)
+        while top is not None and top.parent_folder_id in by_id:
+            top = by_id[top.parent_folder_id]
+        if top is not None and top not in shown_folders:
+            shown_folders = [*shown_folders, top]
+
+    # 标签行：(分组标题或 None, 标签列表)
+    if q:
+        sections = [(None, [t for t in side["all_tags"] if q in t.name.casefold()])]
+    elif not side["tag_groups"]:
+        sections = [(None, side["all_tags"])]
+    else:
+        sections = [(g, side["tags_by_group"].get(g.id, [])) for g in side["tag_groups"]]
+        loose = side["ungrouped_tags"]
+        plain = "未分组" if len(loose) != len(side["all_tags"]) else None
+        sections.append((plain, loose))
+    shown_sections, room, hidden, visible = [], tags_shown, 0, set()
+    for group, members in sections:
+        take = members[:max(room, 0)]
+        room -= len(take)
+        hidden += len(members) - len(take)
+        visible.update(t.id for t in take)
+        if take:
+            shown_sections.append((group, take))
+    missing = [t for t in side["all_tags"] if t.id in selected and t.id not in visible]
+    if missing and not q:
+        shown_sections.insert(0, (None, missing))
+    return {
+        "sidebar_q": q, "sidebar_folders": shown_folders,
+        "sidebar_folders_hidden": max(len(matched) - folders_shown, 0),
+        "sidebar_tag_sections": shown_sections, "sidebar_tags_hidden": hidden,
+    }
+
+
 def _build_library_context(
     *,
     slug_and_id: str,
@@ -155,87 +310,8 @@ def _build_library_context(
         work_ids=[card.work.id for card in library_page.items],
     )
 
-    # 给每张卡片"加入文件夹"下拉、以及侧栏"按文件夹筛选"共用——库内文件夹
-    # 数量级和标签池一样小，一次查询够用，不需要为此单开 features 函数。
-    folders = list_folders(session, library_id=library_id)
-    # 侧栏"按标签 AND 筛选"用；同一份 all_tags 也给上面"打标签"下拉、标签
-    # 合并选框、AI 提案展示（按 id 查名字）复用——省掉额外查询。
-    all_tags = list_tags(session, library_id=library_id)
-    # 侧栏把标签按分组分堆用。和 folders/all_tags 同一个权衡（库内这几张列表
-    # 量级都小，不值得为此单开一个 features 函数）。**一个库一个分组都没有时
-    # 这是空列表**，模板那边就按老样子平铺——没分组的人看到的侧栏和改之前
-    # 一模一样。
-    tag_groups = list_tag_groups(session, library_id=library_id)
-
-    # 左侧栏：All/Trash 总数 + 每个文件夹/标签各自的计数——都是逐项 N+1
-    # 查询，和上面 folders/all_tags 同一个权衡：库内这两张列表量级都小，
-    # 不值得为"批量算计数"单开一个 features 函数。
-    all_count = count_works(session, library_id=library_id)
-    # 侧栏 ★已收藏 的计数。和分面面板里 `starred` 那一行**不是**同一个数：这里
-    # 是整库（没有任何筛选条件）的收藏数，面板里那个是"在当前筛选结果里有几篇
-    # 是收藏的"。侧栏是导航（点进去看全部收藏），面板是在当前这批里再收窄。
-    starred_count = len(list_work_ids_starred(session, library_id=library_id))
-    trash_count = count_works(session, library_id=library_id, deleted_only=True)
-    folder_counts = {
-        folder.id: count_works(
-            session,
-            library_id=library_id,
-            work_ids=list_work_ids_in_folder(session, folder.id),
-        )
-        for folder in folders
-    }
-    # 侧栏每个文件夹行上那个 `···` 要的两样东西。**纯内存计算，一条查询都不加**
-    # （`folders` 已经在手上了）：
-    #   blocked      —— 「移动到…」里不能出现的目标：自己和自己的全部子孙。
-    #                   `move_folder` 自己会抛 `FolderCycle`，但一个点了必然
-    #                   失败的选项不该摆进菜单里。
-    #   descendants  —— 子孙文件夹数，给删除那块面板写清代价用（§10.4：不可
-    #                   撤销的要拦，而且要把代价说出来）。
-    children_by_parent: dict[int | None, list[int]] = {}
-    for folder in folders:
-        children_by_parent.setdefault(folder.parent_folder_id, []).append(folder.id)
-
-    def _subtree_ids(root_id: int) -> set[int]:
-        found: set[int] = set()
-        stack = [root_id]
-        while stack:
-            current = stack.pop()
-            if current in found:
-                continue
-            found.add(current)
-            stack.extend(children_by_parent.get(current, ()))
-        return found
-
-    folder_meta = {}
-    for folder in folders:
-        subtree = _subtree_ids(folder.id)
-        folder_meta[folder.id] = {"blocked": subtree, "descendants": len(subtree) - 1}
-    tag_counts = count_works_by_tag(session, library_id=library_id)
-    # 侧栏那个组标题后面的计数 = **点它会得到几篇**（组内取并集，所以不等于
-    # 组里各标签计数之和——一篇文献被同组的两个标签标过只算一次）。
-    # 分组数量比标签还少，和 folder_counts/tag_counts 同一个 N+1 权衡。
-    tag_group_counts = {group.id: len(list_work_ids_for_group(session, group.id)) for group in tag_groups}
-    tag_colors = {tag.id: _tag_color_class(tag.name, tag.color) for tag in all_tags}
-    # 侧栏那一行 `···` 里的颜色下拉。设置页的「标签库」也有一份一模一样的列表，
-    # 两边都是**从 `app/shell/tagcolors` 现算**的——那个模块就是为了这件事才放在
-    # app/shell 的（跨 page 模块 import 是禁止的，各抄一份调色板必然漂，§29.2④）。
-    tag_palette = [(name, TAG_COLOR_LABELS.get(name, name)) for name in TAG_COLOR_PALETTE]
-    # 侧栏按分组分堆。**成员关系是多对多的**（2026-10-22 起），所以一个标签会在
-    # 它所属的每个组下各出现一次——分区那条性质没了，这是那次改动的代价，写在
-    # `domain/tags/README.md` 的「标签 vs 分组」那一节里。
-    #
-    # 按 `all_tags` 的顺序筛（= 标签自己的 `sort_order`，组内不单独排序），顺带
-    # 把停用的标签挡在外面：`list_group_member_ids` 刻意把停用的也算进去，那是给
-    # 设置页"把它取消勾选"用的，侧栏不该看见。
-    member_ids = list_group_member_ids(session, library_id=library_id)
-    tags_by_group: dict[int, list] = {}
-    for group in tag_groups:
-        members = set(member_ids.get(group.id, ()))
-        tags_by_group[group.id] = [tag for tag in all_tags if tag.id in members]
-    # 「未分组」= **不属于任何一个已知组**，不是"零条成员关系"。万一有一条指向
-    # 已经删掉的组，那个标签要照样被列出来，而不是从两边都消失。
-    grouped_ids = {tag_id for group in tag_groups for tag_id in member_ids.get(group.id, ())}
-    ungrouped_tags = [tag for tag in all_tags if tag.id not in grouped_ids]
+    side = sidebar_data(session, library_id)
+    folders, all_tags, tag_groups = side["folders"], side["all_tags"], side["tag_groups"]
     # "其他库"（多库切换）：`list_libraries_for_account` 早就存在，此前只
     # 用来算 `/library` 入口重定向目标。一次查询里把"当前库"和"其他库"
     # 都切出来——侧栏要把"其他库"挂在当前库名下面做成可折叠切换器，需要
@@ -253,6 +329,7 @@ def _build_library_context(
 
     return {
         "active_nav": "library",
+        **sidebar_view(side, tag_ids=tag_ids, folder_id=folder_id),
         "slug_and_id": slug_and_id,
         # 栈那个图标要把库 id 告诉 `/activity`（去重候选是**按库**的，§81）。
         # 从 `slug_and_id` 的尾号反解也能拿到，但那是在模板里做字符串切割——
@@ -268,25 +345,25 @@ def _build_library_context(
         "ai_tag_template_count": ai_tag_template_count,
         "fulltext_states": fulltext_states,
         "folders": folders,
-        "folder_counts": folder_counts,
-        "folder_meta": folder_meta,
+        "folder_counts": side["folder_counts"],
+        "folder_meta": side["folder_meta"],
         "all_tags": all_tags,
-        "tag_counts": tag_counts,
-        "tag_colors": tag_colors,
-        "tag_palette": tag_palette,
+        "tag_counts": side["tag_counts"],
+        "tag_colors": side["tag_colors"],
+        "tag_palette": side["tag_palette"],
         "tag_groups": tag_groups,
-        "tag_group_counts": tag_group_counts,
-        "tags_by_group": tags_by_group,
-        "ungrouped_tags": ungrouped_tags,
+        "tag_group_counts": side["tag_group_counts"],
+        "tags_by_group": side["tags_by_group"],
+        "ungrouped_tags": side["ungrouped_tags"],
         "item_types": sorted(ITEM_TYPES),
-        "all_count": all_count,
-        "starred_count": starred_count,
+        "all_count": side["all_count"],
+        "starred_count": side["starred_count"],
         # 没有链接本身（拿不回明文），只有够用来决定"撤不撤"的那几项。
         "active_shares": list_shares(session, library_id=library_id),
         # 分享面板里的邮件入口要不要给。没配 SMTP 时摆一个发不出去的输入框，
         # 比直接说"先去设置页配一下"更糟（§31.3 同一条规矩）。
         "mail_configured": _mail_is_configured(session, account.id),
-        "trash_count": trash_count,
+        "trash_count": side["trash_count"],
         "current_library": current_library,
         "other_libraries": other_libraries,
         "facets": facets,

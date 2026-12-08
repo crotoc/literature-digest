@@ -221,6 +221,8 @@
    `.dropdown-sidebar-more`，§57.4⑦），不会出现面板压面板，没必要去跟那几个 20 比大小。 */
 .library-sidebar { display: flex; flex-direction: column; gap: 1.25rem; position: sticky; top: 1rem; z-index: 10; }
 .library-sidebar-section { display: flex; flex-direction: column; gap: 0.15rem; }
+#sidebar-folders-list, #sidebar-tags-list { display: flex; flex-direction: column; gap: 0.15rem; }
+.sidebar-search { margin: 0.25rem 0 0.5rem; }
 .library-sidebar-title { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--tblr-secondary-color); margin: 0.5rem 0 0.15rem; display: flex; align-items: center; justify-content: space-between; }
 /* 标题行里的 `＋`（目前只有"标签"用）：别的 `.dropdown-sidebar-more` 默认
    hover 一行才显（§5.2，为了不让按钮一直占着视觉噪音），但这个不挂在某一
