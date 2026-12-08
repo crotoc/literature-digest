@@ -5,12 +5,16 @@
 from __future__ import annotations
 
 import json
+import time
 from typing import Any
 
 import httpx
 
 #: 同步 AI 命令（chat/chatend）要等 LLM，给得宽一些。
 TIMEOUT_SECONDS = 180
+
+#: 连不上网页服务时的等待（秒），合计约半分钟，够一次容器重启
+CONNECT_RETRY_DELAYS: tuple[float, ...] = (1, 2, 4, 8, 15)
 
 
 class ExeError(Exception):
@@ -47,7 +51,7 @@ class ExeClient:
 
     def commands(self) -> list[dict]:
         """当天的命令表（`GET /api/v1/exe`）——命令清单唯一的出口。"""
-        body = self._raise(self._client.get("/api/v1/exe", headers=self._headers))
+        body = self._raise(self._send("GET", "/api/v1/exe", headers=self._headers))
         return body["result"]["commands"]
 
     def call(self, cmd: str, params: dict[str, Any] | None = None) -> dict:
@@ -56,7 +60,17 @@ class ExeClient:
         for key, value in (params or {}).items():
             if value is not None:
                 query[key] = _param_value(value)
-        return self._raise(self._client.post("/api/v1/exe", params=query, headers=self._headers))
+        return self._raise(self._send("POST", "/api/v1/exe", params=query, headers=self._headers))
+
+    def _send(self, method: str, url: str, **kwargs) -> httpx.Response:
+        """网页服务正在重启（更新版本）时连不上：等它起来再发。只重试「连接没建立」——
+        请求根本没发出去，重发不会让写操作执行两遍。"""
+        for delay in CONNECT_RETRY_DELAYS:
+            try:
+                return self._client.request(method, url, **kwargs)
+            except httpx.ConnectError:
+                time.sleep(delay)
+        return self._client.request(method, url, **kwargs)
 
     @staticmethod
     def _raise(response: httpx.Response) -> dict:

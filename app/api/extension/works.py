@@ -115,7 +115,9 @@ def _work_summary(session: Session, work: WorkDTO, library: LibraryDTO) -> WorkS
 
 
 def _find_existing(session: Session, *, library_id: int, payload: AddWorkPayload | LibraryStateQuery) -> WorkDTO | None:
-    title_year_key = compute_title_year_key(payload.title, payload.year)
+    # 有些页面既抓不到标题也抓不到年份：那就只按标识符找
+    has_title_or_year = bool((payload.title or "").strip()) or payload.year is not None
+    title_year_key = compute_title_year_key(payload.title, payload.year) if has_title_or_year else ""
     if title_year_key:
         candidates = find_candidates_by_title_year_key(session, library_id=library_id, title_year_key=title_year_key)
         if candidates:
