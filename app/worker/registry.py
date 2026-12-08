@@ -22,7 +22,14 @@ from dataclasses import dataclass, field
 from sqlalchemy.orm import Session
 
 from app.shell.deps import blob_store
-from app.worker.backup_job import JOB_KIND_REMOTE_BACKUP, REMOTE_BACKUP_TRANSITIONS, run_remote_backup_job
+from app.worker.backup_job import (
+    JOB_KIND_LOCAL_BACKUP,
+    JOB_KIND_REMOTE_BACKUP,
+    LOCAL_BACKUP_TRANSITIONS,
+    REMOTE_BACKUP_TRANSITIONS,
+    run_local_backup_job,
+    run_remote_backup_job,
+)
 from app.worker.intent_pipeline import JOB_KIND_RUN_INTENT, RUN_INTENT_TRANSITIONS, run_intent_pipeline_job
 from domain.jobs import JobDTO
 from features.ai_enrichment import (
@@ -168,6 +175,12 @@ def _build(handlers: tuple[Handler, ...]) -> dict[str, Handler]:
 #: 加一个 kind 就在这里加一行：`Handler(kind=..., run=..., transitions=...)`，
 #: `transitions` 从那个 feature 自己的 contract 里 import，**不要手抄**。
 _TABLE: tuple[Handler, ...] = (
+    Handler(
+        kind=JOB_KIND_LOCAL_BACKUP,
+        run=run_local_backup_job,
+        transitions=LOCAL_BACKUP_TRANSITIONS,
+        timeout_seconds=3600,
+    ),
     Handler(
         kind=JOB_KIND_REMOTE_BACKUP,
         run=run_remote_backup_job,

@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+
 from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 
@@ -14,10 +16,16 @@ from app.shell.deps import current_account, db
 from app.shell.migration import AccountScopeError, MigrationError
 from app.shell.settings_tabs import menu_context
 from app.shell.templating import templates
-from app.worker.backup_job import enqueue_remote_backup
+from app.worker.backup_job import (
+    JOB_KIND_LOCAL_BACKUP,
+    JOB_KIND_REMOTE_BACKUP,
+    enqueue_local_backup,
+    enqueue_remote_backup,
+)
 from caps.sealedstream import SealedStreamError
 from domain.accounts import AccountDTO
 from domain.backups import BackupNotFound, RevealLocked, get_record, list_records, note_download
+from domain.jobs import TERMINAL_STATUSES, list_jobs
 
 router = APIRouter()
 nav = None  # 设置页里的一个 tab，不单独进导航
@@ -29,9 +37,36 @@ TIER_LABELS = {
 }
 
 
+RECENT = timedelta(minutes=10)          # 跑完的任务在备份记录里还提示多久
+
+
+def _records_context(session, account: AccountDTO) -> dict:
+    """备份记录那张卡片要的东西：记录、没跑完和刚失败的任务、刚完成的记录号。"""
+    since = datetime.now(UTC).replace(tzinfo=None) - RECENT
+    names = {t.id: t.name for t in storage_targets.list_targets(session, account.id)}
+    tasks, fresh, active = [], set(), False
+    for kind in (JOB_KIND_LOCAL_BACKUP, JOB_KIND_REMOTE_BACKUP):
+        for job in list_jobs(session, account_id=account.id, kind=kind):
+            running = job.status not in TERMINAL_STATUSES
+            if not running and (job.finished_at is None or job.finished_at.replace(tzinfo=None) < since):
+                continue
+            active = active or running
+            if job.status == "succeeded":
+                fresh.add(str(job.counts.get("record", "")).removeprefix("r"))
+                continue
+            tasks.append({
+                "created_at": job.created_at, "status": job.status, "tiers": job.payload.get("tiers"),
+                "target": names.get(job.payload.get("target_id"), "") if kind == JOB_KIND_REMOTE_BACKUP else "",
+                "stage": job.counts.get("stage", ""), "percent": job.counts.get("done", 0),
+                "error": job.counts.get("error") or ("后台进程中断了" if job.status == "failed" else "")})
+    tasks.sort(key=lambda task: task["created_at"], reverse=True)
+    return {"records": list_records(session, account_id=account.id), "tasks": tasks,
+            "fresh_records": fresh, "tasks_active": active}
+
+
 def _render(request: Request, session, account: AccountDTO, **extra) -> HTMLResponse:
     context = {
-        **menu_context("backups"), "records": list_records(session, account_id=account.id),
+        **menu_context("backups"), **_records_context(session, account),
         "tier_labels": TIER_LABELS, "uploads": service.list_uploads(account.id),
         "created": None, "revealed": None, "message": None, "error": None,
         "preview": None, "retry_token": "", "imported_parts": set(),
@@ -58,6 +93,15 @@ def backups_page(request: Request, account: AccountDTO | None = Depends(current_
     return _render(request, session, account)
 
 
+@router.get("/backups/records", response_class=HTMLResponse)
+def records_fragment(request: Request, account: AccountDTO | None = Depends(current_account), session=Depends(db)):
+    """页面轮询用：只有「备份记录」那张卡片。"""
+    if account is None:
+        return HTMLResponse("请先登录", status_code=401)
+    return templates.TemplateResponse(request, "backups/_records.html",
+                                      {**_records_context(session, account), "revealed": None})
+
+
 @router.post("/backups/create", response_class=HTMLResponse)
 def create_backup_route(
     request: Request,
@@ -76,19 +120,19 @@ def create_backup_route(
             target = storage_targets.get_target(session, account.id, destination)
             enqueue_remote_backup(session, account_id=account.id, target_id=destination, tiers=tiers,
                                   include_secrets=bool(include_secrets))
-            return {"message": f"已排队备份到「{target.name}」，过一会儿刷新本页看结果。"}
+            return {"message": f"已排队备份到「{target.name}」，进度看下面的备份记录。"}
 
         return _target_action(request, session, account, queue)
     try:
-        created = service.create_backup(
-            session, account, tiers=tiers, include_secrets=bool(include_secrets),
+        _job, generated = enqueue_local_backup(
+            session, account_id=account.id, tiers=tiers, include_secrets=bool(include_secrets),
             passphrase=own_passphrase.strip() if passphrase_mode == "own" else None)
     except Exception as exc:  # noqa: BLE001 — 只把已知的业务错误转成提示，其余原样抛
         session.rollback()
         return _render(request, session, account, error=_message_for(exc))
     session.commit()
-    return _render(request, session, account, created=created,
-                   message="备份已生成。" + ("请现在就把下面的口令另存一份。" if created.passphrase else ""))
+    message = "已开始在后台备份，进度看下面的备份记录。" + ("请现在就把口令另存一份。" if generated else "")
+    return _render(request, session, account, created={"passphrase": generated}, message=message)
 
 
 @router.get("/backups/{record_id}/download")
@@ -234,7 +278,7 @@ def run_target_route(
 
     def run():
         enqueue_remote_backup(session, account_id=account.id, target_id=target_id)
-        return {"message": "已排队，在后台备份。过一会儿刷新本页看结果。"}
+        return {"message": "已排队，进度看下面的备份记录。"}
 
     return _target_action(request, session, account, run)
 

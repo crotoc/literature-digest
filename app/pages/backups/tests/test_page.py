@@ -5,7 +5,11 @@ import re
 import pytest
 
 from app.shell import backups as service
+from app.shell.deps import db as db_dependency
+from app.worker.backup_job import LOCAL_BACKUP_TRANSITIONS, run_local_backup_job
 from caps.secrets import derive_key
+from domain.jobs import list_jobs, transition
+from infra.db import bind_account
 
 PASSWORD = "correct-horse-battery-staple"
 
@@ -27,13 +31,30 @@ def _register(client, name):
     assert response.status_code in (200, 302, 303), response.text
 
 
+def _run_local_jobs(client, account_id=1):
+    """页面只排队；这里替 worker 跑掉。"""
+    for session in client.app.dependency_overrides[db_dependency]():
+        bind_account(session, account_id)
+        for job in list_jobs(session, account_id=account_id, kind="local_backup", status="queued"):
+            transition(session, job.id, "running", allowed=LOCAL_BACKUP_TRANSITIONS)
+            run_local_backup_job(session, job)
+            transition(session, job.id, "succeeded", allowed=LOCAL_BACKUP_TRANSITIONS)
+            session.commit()
+
+
+def _create(client, data):
+    response = client.post("/backups/create", data=data)
+    _run_local_jobs(client)
+    return response
+
+
 def _passphrase_from(html: str) -> str:
     return re.search(r'id="bk-pass" readonly value="([^"]+)"', html).group(1)
 
 
 def test_create_shows_the_passphrase_once_and_lists_the_record(client):
     _register(client, "alice")
-    created = client.post("/backups/create", data={"tier_settings": "1", "tier_library": "1"})
+    created = _create(client, {"tier_settings": "1", "tier_library": "1"})
     passphrase = _passphrase_from(created.text)
     assert len(passphrase) == 29 and "另存一份" in created.text
     again = client.get("/backups")
@@ -43,12 +64,12 @@ def test_create_shows_the_passphrase_once_and_lists_the_record(client):
 def test_nothing_selected_and_files_without_library_are_explained(client):
     _register(client, "alice")
     assert "至少要选一项" in client.post("/backups/create", data={}).text
-    assert "要同时导出文献库数据" in client.post("/backups/create", data={"tier_files": "1"}).text
+    assert "要同时备份文献库数据" in client.post("/backups/create", data={"tier_files": "1"}).text
 
 
 def test_reveal_needs_the_login_password(client):
     _register(client, "alice")
-    passphrase = _passphrase_from(client.post("/backups/create", data={"tier_settings": "1"}).text)
+    passphrase = _passphrase_from(_create(client, {"tier_settings": "1"}).text)
     wrong = client.post("/backups/1/reveal", data={"password": "not-my-password"})
     assert passphrase not in wrong.text and "登录密码不对" in wrong.text
     right = client.post("/backups/1/reveal", data={"password": PASSWORD})
@@ -58,8 +79,8 @@ def test_reveal_needs_the_login_password(client):
 
 def test_user_chosen_passphrase_is_not_stored(client):
     _register(client, "alice")
-    created = client.post("/backups/create", data={"tier_settings": "1", "passphrase_mode": "own",
-                                                   "own_passphrase": "my own long passphrase"})
+    created = _create(client, {"tier_settings": "1", "passphrase_mode": "own",
+                               "own_passphrase": "my own long passphrase"})
     assert 'id="bk-pass"' not in created.text and "你自己保管" in client.get("/backups").text
     assert "至少 12" in client.post("/backups/create", data={"tier_settings": "1", "passphrase_mode": "own",
                                                            "own_passphrase": "short"}).text
@@ -67,7 +88,7 @@ def test_user_chosen_passphrase_is_not_stored(client):
 
 def test_download_returns_the_encrypted_file_and_is_private(client):
     _register(client, "alice")
-    client.post("/backups/create", data={"tier_settings": "1"})
+    _create(client, {"tier_settings": "1"})
     got = client.get("/backups/1/download")
     assert got.status_code == 200 and got.content.startswith(b"SMSEAL1\n")
     assert "scholarmind-alice-" in got.headers["content-disposition"]
@@ -77,7 +98,7 @@ def test_download_returns_the_encrypted_file_and_is_private(client):
 
 def test_delete_removes_the_record_and_the_file(client, isolated_paths):
     _register(client, "alice")
-    client.post("/backups/create", data={"tier_settings": "1"})
+    _create(client, {"tier_settings": "1"})
     assert list((isolated_paths.backups_dir / "1").glob("*.smb"))
     client.post("/backups/1/delete")
     assert not list((isolated_paths.backups_dir / "1").glob("*.smb"))
@@ -86,7 +107,7 @@ def test_delete_removes_the_record_and_the_file(client, isolated_paths):
 
 def test_preview_then_confirm_import_between_accounts(client):
     _register(client, "alice")
-    passphrase = _passphrase_from(client.post("/backups/create", data={"tier_settings": "1", "tier_library": "1"}).text)
+    passphrase = _passphrase_from(_create(client, {"tier_settings": "1", "tier_library": "1"}).text)
     data = client.get("/backups/1/download").content
     _register(client, "bob")
     preview = client.post("/backups/import/preview", files={"file": ("b.smb", data)}, data={"passphrase": passphrase})
@@ -110,9 +131,9 @@ def test_import_refuses_garbage_and_wrong_passphrase(client):
 
 def test_chunked_upload_reassembles_the_file_and_previews_it(client):
     _register(client, "chunker")
-    created = client.post("/backups/create", data={"tier_settings": "1", "tier_library": "1"})
+    created = _create(client, {"tier_settings": "1", "tier_library": "1"})
     passphrase = _passphrase_from(created.text)
-    record_id = re.search(r"/backups/(\d+)/download", created.text).group(1)
+    record_id = re.search(r"/backups/(\d+)/download", client.get("/backups").text).group(1)
     data = client.get(f"/backups/{record_id}/download").content
     middle = len(data) // 2
 
@@ -132,9 +153,9 @@ def test_chunked_upload_reassembles_the_file_and_previews_it(client):
 
 def test_wrong_passphrase_can_be_retried_without_uploading_again(client):
     _register(client, "retry")
-    created = client.post("/backups/create", data={"tier_settings": "1"})
+    created = _create(client, {"tier_settings": "1"})
     passphrase = _passphrase_from(created.text)
-    record_id = re.search(r"/backups/(\d+)/download", created.text).group(1)
+    record_id = re.search(r"/backups/(\d+)/download", client.get("/backups").text).group(1)
     data = client.get(f"/backups/{record_id}/download").content
 
     failed = client.post("/backups/import/preview", data={"passphrase": "wrong-passphrase-1"},
@@ -172,7 +193,7 @@ def test_backups_is_a_tab_of_the_settings_page_not_a_nav_item(client):
 
 def test_imports_are_kept_in_history_and_can_be_imported_again_under_a_chosen_name(client):
     _register(client, "keeper")
-    client.post("/backups/create", data={"tier_settings": "1", "tier_library": "1"})
+    _create(client, {"tier_settings": "1", "tier_library": "1"})
     record_id = re.search(r"/backups/(\d+)/download", client.get("/backups").text).group(1)
 
     preview = client.post(f"/backups/{record_id}/import/preview")          # 系统存着口令，不用输
@@ -197,12 +218,9 @@ def test_imports_are_kept_in_history_and_can_be_imported_again_under_a_chosen_na
 
 def test_add_a_drive_back_up_through_the_worker_and_download(client, monkeypatch):
     from app.shell import storage_targets
-    from app.shell.deps import db as db_dependency
     from app.worker.backup_job import run_remote_backup_job
     from caps.remotestore.testing import MemoryRemoteStore
     from domain.backups import list_records
-    from domain.jobs import list_jobs
-    from infra.db import bind_account
 
     drive = MemoryRemoteStore()
     monkeypatch.setattr(storage_targets, "open_store", lambda url, username, password: drive)
@@ -239,3 +257,25 @@ def test_add_a_drive_back_up_through_the_worker_and_download(client, monkeypatch
         assert storage_targets.get_target(session, 1, 1).tiers == ["library", "settings"]
     assert len(drive.files) == 2
     assert "网盘上已经备份的文件没有动" in client.post("/backups/targets/1/delete").text and len(drive.files) == 2
+
+
+def test_backup_runs_in_the_background_and_the_job_forgets_the_passphrase(client):
+    _register(client, "alice")
+    client.post("/backups/create", data={"tier_settings": "1", "passphrase_mode": "own",
+                                         "own_passphrase": "my own long passphrase"})
+    waiting = client.get("/backups/records").text
+    assert "排队中" in waiting and 'data-active="1"' in waiting
+    assert "正在进行" in client.post("/backups/create", data={"tier_settings": "1"}).text
+    for session in client.app.dependency_overrides[db_dependency]():
+        bind_account(session, 1)
+        [job] = list_jobs(session, account_id=1, kind="local_backup")
+        assert "my own long passphrase" not in str(job.payload)
+    _run_local_jobs(client)
+    done = client.get("/backups/records").text
+    assert "备份完成" in done and 'data-active=""' in done
+    for session in client.app.dependency_overrides[db_dependency]():
+        bind_account(session, 1)
+        [job] = list_jobs(session, account_id=1, kind="local_backup")
+        assert "sealed_passphrase" not in job.payload
+    client.cookies.clear()
+    assert client.get("/backups/records").status_code == 401

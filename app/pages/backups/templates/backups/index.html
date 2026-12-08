@@ -8,26 +8,7 @@
     <p class="text-muted mb-0">把你这个账号的数据打成一个口令加密的 <code>.smb</code> 文件，可以下载保存，也可以导入到别的 ScholarMind（别的服务器、别的账号）。导入<strong>永远不会覆盖</strong>已有内容：文献库会作为新文库加进来，设置按名字合并。</p>
   </div>
 
-  {% if message %}<div class="col-12"><div class="alert alert-success mb-0">{{ message }}</div></div>{% endif %}
-  {% if error %}<div class="col-12"><div class="alert alert-danger mb-0">{{ error }}</div></div>{% endif %}
-
-  {% if created and created.passphrase %}
-  <div class="col-12">
-    <div class="card border-warning">
-      <div class="card-body">
-        <h4 class="card-title">⚠️ 备份口令（只在这里完整显示这一次）</h4>
-        <p>没有这个口令，备份文件打不开。我们会把它加密保存在下面的「备份记录」里，输入登录密码可以再次查看；
-          但<strong>如果这台服务器坏了，记录也会丢</strong>，所以请现在就另存一份到你的密码管理器。</p>
-        <div class="input-group mb-2">
-          <input class="form-control font-monospace" id="bk-pass" readonly value="{{ created.passphrase }}">
-          <button class="btn btn-outline-primary" type="button" id="bk-copy">复制</button>
-          <button class="btn btn-outline-secondary" type="button" id="bk-save">下载口令文件</button>
-        </div>
-        <div class="small text-muted">文件：{{ created.record.filename }}</div>
-      </div>
-    </div>
-  </div>
-  {% endif %}
+  <div id="bk-flash" hidden data-message="{{ message or '' }}" data-error="{{ error or '' }}"></div>
 
   <div class="col-lg-6">
     <div class="card h-100"><div class="card-body">
@@ -47,7 +28,7 @@
         {% if targets %}
           <label class="form-label mt-3">保存到</label>
           <select class="form-select" name="destination">
-            <option value="0">本机（生成后下载）</option>
+            <option value="0">本机（完成后下载）</option>
             {% for t in targets %}<option value="{{ t.id }}">网盘：{{ t.name }}（{{ t.folder }}/）</option>{% endfor %}
           </select>
           <div class="form-text">存到网盘时在后台上传，用那个网盘的固定口令，下面的口令选项保持默认即可。</div>
@@ -59,8 +40,20 @@
           <span class="form-check-label">我自己定（至少 12 个字符；系统不会保存，丢了无法找回）</span></label>
         <input class="form-control mt-1" type="password" name="own_passphrase" autocomplete="new-password" placeholder="自己定的口令">
         <button class="btn btn-primary mt-3" type="submit">生成备份</button>
-        <div class="form-text">文献文件选项要和文献库数据一起导出。文件很多时会花几分钟，请耐心等页面返回。</div>
+        <div class="form-text">文献文件选项要和文献库数据一起导出。备份在后台跑，进度和结果看下面的「备份记录」，可以离开本页。</div>
       </form>
+      <div id="bk-passbox">
+      {% if created and created.passphrase %}
+        <div class="border border-warning rounded p-3 mt-3">
+          <h4>⚠️ 备份口令（请现在另存一份）</h4>
+          <p class="small">没有这个口令，备份文件打不开。系统加密保存了一份，输登录密码可在备份记录里查看；
+            但<strong>如果这台服务器坏了，记录也会丢</strong>。</p>
+          <input class="form-control font-monospace mb-2" id="bk-pass" readonly value="{{ created.passphrase }}">
+          <button class="btn btn-sm btn-outline-primary" type="button" id="bk-copy">复制</button>
+          <button class="btn btn-sm btn-outline-secondary" type="button" id="bk-save">下载口令文件</button>
+        </div>
+      {% endif %}
+      </div>
     </div></div>
   </div>
 
@@ -174,58 +167,7 @@
   </div>
   {% endif %}
 
-  <div class="col-12">
-    <div class="card"><div class="card-body">
-      <h4 class="card-title">备份记录</h4>
-      {% if not records %}<p class="text-muted mb-0">还没有备份。</p>{% else %}
-      <div class="table-responsive"><table class="table align-middle">
-        <thead><tr><th>时间（UTC）</th><th>内容</th><th>大小</th><th>口令</th><th class="text-end">操作</th></tr></thead>
-        <tbody>
-        {% for r in records %}
-          <tr>
-            <td>{{ r.created_at.strftime('%Y-%m-%d %H:%M') }}</td>
-            <td>{% for t in r.tiers %}{{ {'settings':'设置','library':'文献库','files':'文件'}[t] }}{% if not loop.last %} + {% endif %}{% endfor %}{% if r.include_secrets %} <span class="badge bg-warning text-dark">含密钥</span>{% endif %}
-              <div class="small text-muted">{{ r.filename }}</div>
-              {% if r.summary.get('origin') == 'import' %}<span class="badge bg-azure-lt">导入的文件</span>{% else %}<span class="badge bg-secondary-lt">导出的备份</span>{% endif %}
-              {% if r.storage == 'remote' %}<span class="badge bg-green-lt">网盘：{{ r.summary.get('target', '') }}</span>{% endif %}
-              {% if r.summary.get('upload_error') %}<span class="badge bg-red-lt">没传到网盘，只在本机</span><div class="small text-danger">{{ r.summary['upload_error'] }}</div>{% endif %}
-              {% if r.summary.get('imports') %}
-                <details class="small"><summary>导入过 {{ r.summary['imports'] | length }} 次，最近 {{ r.summary['imports'][-1]['at'] }} UTC</summary>
-                  {% for item in r.summary['imports'] | reverse %}
-                    <div class="text-muted">{{ item['at'] }}{% if item['libraries'] %} → 文库「{{ item['libraries'] | join('」「') }}」{% endif %}<br>{{ item['parts'] | join('；') }}</div>
-                  {% endfor %}
-                </details>
-              {% endif %}</td>
-            <td>{{ '%.1f' % (r.size_bytes / 1048576) }} MB</td>
-            <td>
-              {% if revealed and revealed.id == r.id %}
-                <code class="user-select-all">{{ revealed.passphrase }}</code>
-              {% elif r.has_stored_passphrase %}
-                <form method="post" action="/backups/{{ r.id }}/reveal" class="d-flex gap-1">
-                  <input class="form-control form-control-sm" type="password" name="password" placeholder="输登录密码查看" autocomplete="current-password" required>
-                  <button class="btn btn-sm btn-outline-secondary" type="submit">查看</button>
-                </form>
-                {% if r.passphrase_viewed_at %}<div class="small text-muted">上次查看 {{ r.passphrase_viewed_at.strftime('%Y-%m-%d %H:%M') }}</div>{% endif %}
-              {% else %}<span class="text-muted">你自己保管</span>{% endif %}
-            </td>
-            <td class="text-end text-nowrap">
-              <form method="post" action="/backups/{{ r.id }}/import/preview" class="d-inline-flex gap-1">
-                {% if not r.has_stored_passphrase %}<input class="form-control form-control-sm font-monospace" style="width:14rem" type="text" name="passphrase" placeholder="这个文件的口令" autocomplete="off" required>{% endif %}
-                <button class="btn btn-sm btn-outline-primary" type="submit">导入…</button>
-              </form>
-              <a class="btn btn-sm btn-primary" href="/backups/{{ r.id }}/download">下载</a>
-              <form method="post" action="/backups/{{ r.id }}/delete" class="d-inline" onsubmit="return confirm('删除这份备份？文件和记录都会删除，不可恢复。');">
-                <button class="btn btn-sm btn-outline-danger" type="submit">删除</button>
-              </form>
-            </td>
-          </tr>
-        {% endfor %}
-        </tbody>
-      </table></div>
-      <p class="small text-muted mb-0">本机上自己导出的备份最多保留最近 10 份，网盘上的按各存储目标的保留份数；导入进来的文件一直留着，不需要就删掉。下载链接需要登录后才能打开。</p>
-      {% endif %}
-    </div></div>
-  </div>
+  {% include "backups/_records.html" %}
 </div>
 <script>
 (function () {
@@ -288,13 +230,10 @@
       var data = new FormData();
       data.append('token', token);
       data.append('passphrase', form.querySelector('input[name=passphrase]').value);
-      var response = await fetch('/backups/import/preview', { method: 'POST', body: data });
-      if (!response.ok) { throw { message: '服务器返回 ' + response.status }; }
-      var fresh = new DOMParser().parseFromString(await response.text(), 'text/html').getElementById('bk-root');
-      if (!fresh) { window.location.reload(); return; }
-      document.getElementById('bk-root').replaceWith(fresh);
-      var alertBox = fresh.querySelector('.alert');
-      if (alertBox) { alertBox.scrollIntoView({ block: 'center' }); }
+      var fresh = swapRoot(await parse(await fetch('/backups/import/preview', { method: 'POST', body: data })));
+      flash(fresh);
+      var shown = fresh.querySelector('input[name=token]');
+      if (shown) { shown.closest('.card').scrollIntoView(); }
     } catch (err) {
       button.disabled = false;
       bar.classList.remove('progress-bar-animated');
@@ -302,6 +241,102 @@
       status.textContent = '失败：' + (err.message || err);
     }
   }
+
+  function toast(text, failed) {
+    var box = document.createElement('div');
+    box.className = 'alert shadow ' + (failed ? 'alert-danger' : 'alert-success');
+    box.setAttribute('role', 'status');
+    box.style.cssText = 'position:fixed;left:50%;bottom:2rem;transform:translateX(-50%);z-index:2000;'
+      + 'max-width:min(40rem,92vw);margin:0;background:var(--tblr-bg-surface,#fff)';
+    box.textContent = text;
+    document.querySelectorAll('.bk-toast').forEach(function (old) { old.remove(); });
+    box.classList.add('bk-toast');
+    document.body.appendChild(box);
+    setTimeout(function () { box.remove(); }, 5000);
+  }
+
+  function flash(root) {
+    var data = root.querySelector('#bk-flash');
+    if (!data) { return; }
+    if (data.dataset.error) { toast(data.dataset.error, true); }
+    else if (data.dataset.message) { toast(data.dataset.message, false); }
+  }
+
+  function swap(page, id) {
+    var fresh = page.getElementById(id), old = document.getElementById(id);
+    if (fresh && old) { old.replaceWith(fresh); }
+    return fresh;
+  }
+
+  // 换整块内容，但原来展开着的折叠区保持展开
+  function swapRoot(page) {
+    var key = function (details) { return (details.closest('[id]').id + '|' + details.querySelector('summary').textContent).trim(); };
+    var open = Array.from(document.querySelectorAll('#bk-root details[open]')).map(key);
+    var fresh = swap(page, 'bk-root');
+    fresh.querySelectorAll('details').forEach(function (details) {
+      if (open.indexOf(key(details)) >= 0) { details.open = true; }
+    });
+    return fresh;
+  }
+
+  async function parse(response) {
+    var page = new DOMParser().parseFromString(await response.text(), 'text/html');
+    if (!response.ok || !page.getElementById('bk-root')) { throw new Error('服务器返回 ' + response.status); }
+    return page;
+  }
+
+  async function send(form) {
+    var action = form.getAttribute('action');
+    var body = new FormData(form);
+    if (form.enctype !== 'multipart/form-data') { body = new URLSearchParams(body); }
+    var button = form.querySelector('button[type=submit]'), label = button.textContent;
+    button.disabled = true;
+    button.textContent = '处理中…';
+    try {
+      var page = await parse(await fetch(action, { method: 'POST', body: body }));
+      var failed = page.getElementById('bk-flash').dataset.error;
+      if (failed) {
+        toast(failed, true);             // 出错时页面原样不动，填过的内容还在
+      } else if (action === '/backups/create') {
+        swap(page, 'bk-passbox');        // 只换口令框和记录，勾选的选项保留
+        swap(page, 'bk-records');
+        flash(page);
+      } else if (/\/targets\/\d+\/run$/.test(action)) {
+        swap(page, 'bk-records');
+        flash(page);
+      } else {
+        var fresh = swapRoot(page);
+        flash(fresh);
+        if (/\/import\/(preview|confirm)$/.test(action)) { fresh.querySelector('h4').parentElement.scrollIntoView(); }
+      }
+      poll();
+    } catch (err) {
+      toast('操作没有完成：' + err.message, true);
+    }
+    button.disabled = false;
+    button.textContent = label;
+  }
+
+  var timer = null;
+  function poll() {
+    var card = document.getElementById('bk-records');
+    if (timer || !card || !card.dataset.active) { return; }
+    timer = setTimeout(async function () {
+      try {
+        var response = await fetch('/backups/records');
+        if (response.ok) {
+          var page = new DOMParser().parseFromString(await response.text(), 'text/html');
+          // 正在记录里输口令/密码时先不换，免得把输入的内容冲掉
+          var typing = document.activeElement && document.activeElement.closest('#bk-records input');
+          if (!typing) { swap(page, 'bk-records'); }
+        }
+      } catch (err) { /* 网络抖一下：下一轮再试 */ }
+      timer = null;
+      poll();
+    }, 2000);
+  }
+  poll();
+  flash(document);
 
   // 依赖项没勾时，下面那一项灰掉（服务器也会照样忽略）
   document.addEventListener('change', function (event) {
@@ -317,16 +352,8 @@
 
   document.addEventListener('submit', function (event) {
     var form = event.target;
-    if (form.id !== 'bk-import') {
-      // 导入确认、生成备份都要跑一阵：把按钮换成进行中，免得以为没反应、重复点
-      var action = form.getAttribute('action');
-      if (/\/import\/(preview|confirm)$/.test(action) || action === '/backups/create') {
-        var button = form.querySelector('button[type=submit]');
-        button.disabled = true;
-        button.textContent = '处理中，请不要关闭页面…';
-      }
-      return;
-    }
+    if (event.defaultPrevented || !form.closest('#bk-root')) { return; }   // 删除确认框点了取消
+    if (form.id !== 'bk-import') { event.preventDefault(); send(form); return; }
     event.preventDefault();
     var file = form.querySelector('input[type=file]').files[0];
     if (!file) { return; }
@@ -339,16 +366,17 @@
     upload(form);
   });
 })();
-(function () {
+// 口令卡片可能是后台提交后换进来的，所以事件挂在 document 上
+document.addEventListener('click', function (event) {
   var pass = document.getElementById('bk-pass');
   if (!pass) { return; }
-  document.getElementById('bk-copy').onclick = function () {
+  if (event.target.id === 'bk-copy') {
     navigator.clipboard.writeText(pass.value).then(function () { alert('已复制'); }, function () { pass.select(); });
-  };
-  document.getElementById('bk-save').onclick = function () {
+  }
+  if (event.target.id === 'bk-save') {
     var blob = new Blob(['ScholarMind 备份口令\n' + pass.value + '\n'], { type: 'text/plain' });
     var a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'scholarmind-backup-passphrase.txt'; a.click();
-  };
-})();
+  }
+});
 </script>
 {% endblock %}

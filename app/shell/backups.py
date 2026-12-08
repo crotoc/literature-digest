@@ -15,7 +15,7 @@ import re
 import shutil
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -103,6 +103,28 @@ class CreatedBackup:
     passphrase: str | None            # 仅「系统生成」时给出，**只此一次**展示给用户；自带口令时为 None
 
 
+#: `progress(阶段, 已完成字节, 总字节)`
+Progress = Callable[[str, int, int], None]
+
+
+class _CountedReader:
+    """包一层上传来源，读到哪报到哪（适配器只要 read / seek / tell）。"""
+
+    def __init__(self, source, total: int, progress: Progress) -> None:
+        self._source, self._total, self._progress = source, total, progress
+
+    def read(self, size: int = -1) -> bytes:
+        chunk = self._source.read(size)
+        self._progress("上传", self._source.tell(), self._total)
+        return chunk
+
+    def seek(self, *args) -> int:
+        return self._source.seek(*args)
+
+    def tell(self) -> int:
+        return self._source.tell()
+
+
 @dataclass(frozen=True)
 class _Exported:
     filename: str
@@ -112,7 +134,7 @@ class _Exported:
 
 
 def _export(db: Session, account: AccountDTO, *, tiers: set[str], include_secrets: bool, passphrase: str,
-            managed_by: str, paths: Paths) -> _Exported:
+            managed_by: str, paths: Paths, progress: Progress | None = None) -> _Exported:
     """把包写到本机备份目录（还没留记录）。"""
     folder = paths.backups_dir / str(account.id)
     folder.mkdir(parents=True, exist_ok=True)
@@ -131,7 +153,8 @@ def _export(db: Session, account: AccountDTO, *, tiers: set[str], include_secret
             manifest = export_account_bundle(
                 db, account_id=account.id, tiers=tiers, include_secrets=include_secrets,
                 secret_key=paths.secret_key, passphrase=passphrase, out=out, blob_root=paths.blob_root,
-                app_version=_app_version())
+                app_version=_app_version(),
+                progress=(lambda done, total: progress("打包", done, total)) if progress else None)
     except BaseException:
         path.unlink(missing_ok=True)
         raise
@@ -143,15 +166,17 @@ def _export(db: Session, account: AccountDTO, *, tiers: set[str], include_secret
 
 def create_backup(
     db: Session, account: AccountDTO, *, tiers: set[str], include_secrets: bool,
-    passphrase: str | None = None, paths: Paths | None = None,
+    passphrase: str | None = None, paths: Paths | None = None, keep_passphrase: bool = False,
+    progress: Progress | None = None,
 ) -> CreatedBackup:
-    """导出这个账号勾选的内容，落到本机备份目录，留一条记录。`passphrase=None` → 系统生成并存档。"""
+    """导出这个账号勾选的内容，落到本机备份目录，留一条记录。`passphrase=None` → 系统生成并存档；
+    `keep_passphrase` = 传进来的口令是系统事先生成的（后台备份走这条），同样存档。"""
     paths = paths or default_paths()
-    generated = passphrase is None
+    generated = passphrase is None or keep_passphrase
     secret = passphrase if passphrase is not None else storage_targets.generate_passphrase()
     check_passphrase(secret)
     made = _export(db, account, tiers=tiers, include_secrets=include_secrets, passphrase=secret,
-                   managed_by="system" if generated else "user", paths=paths)
+                   managed_by="system" if generated else "user", paths=paths, progress=progress)
     record = create_record(
         db, account_id=account.id, filename=made.filename, size_bytes=made.size_bytes,
         location=f"{account.id}/{made.filename}", tiers=sorted(tiers), include_secrets=include_secrets,
@@ -163,7 +188,7 @@ def create_backup(
 
 def create_remote_backup(
     db: Session, account: AccountDTO, target_id: int, *, tiers: set[str] | None = None,
-    include_secrets: bool | None = None, paths: Paths | None = None,
+    include_secrets: bool | None = None, paths: Paths | None = None, progress: Progress | None = None,
 ) -> BackupDTO:
     """备份到一个存储目标：本机生成 → 上传 → 核对大小 → 删本机副本 → 按保留份数删网盘上的旧备份。
 
@@ -185,7 +210,7 @@ def create_remote_backup(
     tiers = set(target.tiers) if tiers is None else tiers
     include_secrets = target.include_secrets if include_secrets is None else include_secrets
     made = _export(db, account, tiers=tiers, include_secrets=include_secrets,
-                   passphrase=passphrase, managed_by="target", paths=paths)
+                   passphrase=passphrase, managed_by="target", paths=paths, progress=progress)
     db.commit()
     remote_path = f"{target.folder}/{made.filename}"
     common = {
@@ -196,7 +221,7 @@ def create_remote_backup(
     try:
         store = storage_targets.store_for(db, account.id, target_id, secret_key=paths.secret_key)
         with made.path.open("rb") as src:
-            store.put(remote_path, src)
+            store.put(remote_path, _CountedReader(src, made.size_bytes, progress) if progress else src)
         stored = store.stat(remote_path)
         if stored is None or stored.size != made.size_bytes:
             raise BackupError("上传后网盘上的文件大小对不上")

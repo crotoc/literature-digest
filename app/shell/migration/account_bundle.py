@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 import tarfile
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -69,8 +69,10 @@ class AccountImportReport:
 def export_account_bundle(
     db: Session, *, account_id: int, tiers: Iterable[str], include_secrets: bool, secret_key: str,
     passphrase: str, out: BinaryIO, blob_root: Path, app_version: str,
+    progress: Callable[[int, int], None] | None = None,
 ) -> Manifest:
-    """导出这个账号勾选的内容。`tiers` ⊆ {settings, library, files}。"""
+    """导出这个账号勾选的内容。`tiers` ⊆ {settings, library, files}。
+    `progress(已写字节, 总字节)` 只在写文献文件时调，此时数据库行已经全部读出来了。"""
     check_passphrase(passphrase)
     chosen = set(tiers)
     if not chosen:
@@ -95,8 +97,12 @@ def export_account_bundle(
         _add_bytes(tar, "manifest.json", json.dumps(asdict(manifest), ensure_ascii=False).encode())
         for table, table_rows in rows.items():
             _add_bytes(tar, f"{_DATA_PREFIX}{table}.json", json.dumps(table_rows, ensure_ascii=False).encode())
-        for arcname, path, _size in blobs:
+        written = 0
+        for arcname, path, size in blobs:
             tar.add(str(path), arcname=arcname)
+            written += size
+            if progress:
+                progress(written, manifest.blob_bytes)
     return manifest
 
 

@@ -21,6 +21,7 @@ from domain.jobs.contract import (
     transition,
     update_counts,
     update_cursor,
+    update_payload,
 )
 
 __all__ = [
@@ -44,4 +45,5 @@ __all__ = [
     "transition",
     "update_counts",
     "update_cursor",
+    "update_payload",
 ]

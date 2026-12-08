@@ -38,7 +38,7 @@ from fastapi.responses import JSONResponse
 
 from app.pages.activity.attention import attention_sections
 from app.shell.deps import current_account, db
-from app.worker.backup_job import JOB_KIND_REMOTE_BACKUP
+from app.worker.backup_job import JOB_KIND_LOCAL_BACKUP, JOB_KIND_REMOTE_BACKUP
 from app.worker.intent_pipeline import JOB_KIND_RUN_INTENT
 from domain.accounts import AccountDTO
 from domain.jobs import JobDTO, list_active_jobs
@@ -70,6 +70,7 @@ JOB_KIND_LABELS = {
     JOB_KIND_RENAME: "按模板改名",
     JOB_KIND_PROPOSE: "AI 标签提案",
     JOB_KIND_RUN_INTENT: "去发现",
+    JOB_KIND_LOCAL_BACKUP: "生成备份",
     JOB_KIND_REMOTE_BACKUP: "备份到网盘",
 }
 

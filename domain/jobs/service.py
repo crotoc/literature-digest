@@ -304,6 +304,14 @@ def update_counts(db: Session, job_id: int, counts: dict) -> JobDTO:
     return _job_dto(row)
 
 
+def update_payload(db: Session, job_id: int, payload: dict) -> JobDTO:
+    """整体替换参数。给「参数里有只该用一次的东西」的 handler 用：读走后抹掉。"""
+    row = _get_job_row(db, job_id)
+    row.payload_json = dict(payload)
+    db.flush()
+    return _job_dto(row)
+
+
 def update_cursor(db: Session, job_id: int, cursor: str | None) -> JobDTO:
     row = _get_job_row(db, job_id)
     row.cursor = cursor
