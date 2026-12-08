@@ -148,3 +148,21 @@ def test_upload_that_cannot_be_written_leaves_nothing_behind(tmp_path):
     with pytest.raises(backups.BackupError, match="磁盘空间"):
         backups.stage_upload(1, _Full(), paths=paths)
     assert list(tmp_path.rglob("*.smb")) == []
+
+
+def test_import_only_the_chosen_parts():
+    from app.shell.migration.account_scope import choose_parts, describe_parts
+
+    rows = {
+        "connections": [{"id": 1, "kind": "ai_profile"}, {"id": 2, "kind": "telegram_destination"}],
+        "intents": [{"id": 5}], "schedules": [{"id": 9}],
+        "libraries": [{"id": 3}], "works": [{"id": 4}], "attachments": [{"id": 7}],
+        "ai_review_templates": [{"id": 11}, {"id": 12}], "ai_review_sections": [{"id": 1, "template_id": 12}],
+    }
+    assert [p["key"] for p in describe_parts(rows)] == [
+        "connections", "push", "templates", "intents", "schedules", "library", "files"]
+    kept = choose_parts(rows, {"connections", "library", "schedules"})          # schedules 缺它依赖的 intents
+    assert [r["id"] for r in kept["connections"]] == [1]                         # Telegram 没跟进来
+    assert "schedules" not in kept and "attachments" not in kept
+    assert [r["id"] for r in kept["ai_review_templates"]] == [12]                # 点评用到的模板跟着走
+

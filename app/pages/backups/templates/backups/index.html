@@ -55,30 +55,34 @@
     </div></div>
   </div>
 
-  <div class="col-lg-6">
+  <div class="{{ 'col-12' if preview else 'col-lg-6' }}">
     <div class="card h-100"><div class="card-body">
       <h4 class="card-title">导入备份</h4>
-      {% if preview %}
-        <div class="alert alert-info">
-          {% if preview.token %}<strong>文件已上传并校验通过。下面只是预览，还没有写入——点「确认导入」才会导入：</strong>{% else %}<strong>✅ 导入成功：</strong>{% endif %}
-          <ul class="mb-0">
-            {% for table, counts in preview.report.summary().items() %}
-              <li><code>{{ table }}</code>：新增 {{ counts['新增'] }}{% if counts['已存在'] %}，已存在 {{ counts['已存在'] }}（保留原样）{% endif %}{% if counts['跳过'] %}，跳过 {{ counts['跳过'] }}{% endif %}</li>
-            {% endfor %}
-            {% if preview.report.blobs_added or preview.report.blobs_already_present %}
-              <li>文献文件：{{ preview.report.blobs_added or preview.report.blobs_already_present }} 个</li>
-            {% endif %}
-          </ul>
-        </div>
-        {% if preview.token %}
+      {% if preview and preview.token %}
+        <div class="alert alert-info">文件已上传并校验通过。<strong>还没有写入任何东西</strong>——勾选要导入的内容，再点「确认导入」。已有的同名设置保留原样，文献库总是作为新文库加进来。</div>
         <form method="post" action="/backups/import/confirm">
           <input type="hidden" name="token" value="{{ preview.token }}">
+          <div class="list-group mb-3">
+            {% for part in preview.report.parts %}
+            <label class="list-group-item d-flex gap-2 align-items-start{% if part.needs %} ps-5{% endif %}">
+              <input class="form-check-input m-0 mt-1" type="checkbox" name="parts" value="{{ part.key }}" data-needs="{{ part.needs or '' }}"{% if part.key != 'push' and part.key != 'schedules' %} checked{% endif %}>
+              <span><span class="d-block">{{ part.label }}</span><span class="d-block small text-muted">{{ part.detail }}</span></span>
+            </label>
+            {% endfor %}
+          </div>
           <label class="form-label">再输一次口令确认导入</label>
           <input class="form-control font-monospace mb-2" type="text" name="passphrase" autocomplete="off" autocapitalize="off" spellcheck="false" required>
           <button class="btn btn-primary" type="submit">确认导入</button>
           <a class="btn btn-link" href="/backups">取消</a>
         </form>
-        {% endif %}
+      {% elif preview %}
+        <div class="alert alert-success">
+          <strong>✅ 导入成功：</strong>
+          <ul class="mb-0">
+            {% for part in preview.report.parts %}{% if part.key in imported_parts %}<li>{{ part.label }}：{{ part.detail }}</li>{% endif %}{% endfor %}
+          </ul>
+        </div>
+        <a class="btn btn-outline-primary" href="/backups">返回</a>
       {% elif retry_token %}
         <form method="post" action="/backups/import/preview" enctype="multipart/form-data">
           <p>文件已经在服务器上，<strong>不用重传</strong>。每份备份的口令不一样，请确认是这个文件对应的那个。</p>
@@ -254,6 +258,18 @@
       status.textContent = '失败：' + (err.message || err);
     }
   }
+
+  // 依赖项没勾时，下面那一项灰掉（服务器也会照样忽略）
+  document.addEventListener('change', function (event) {
+    if (event.target.name !== 'parts') { return; }
+    var boxes = event.target.form.querySelectorAll('input[name=parts]');
+    boxes.forEach(function (box) {
+      if (!box.dataset.needs) { return; }
+      var parent = event.target.form.querySelector('input[name=parts][value=' + box.dataset.needs + ']');
+      box.disabled = !!parent && !parent.checked;
+      if (box.disabled) { box.checked = false; }
+    });
+  });
 
   document.addEventListener('submit', function (event) {
     var form = event.target;

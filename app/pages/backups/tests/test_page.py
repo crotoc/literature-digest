@@ -92,9 +92,12 @@ def test_preview_then_confirm_import_between_accounts(client):
     preview = client.post("/backups/import/preview", files={"file": ("b.smb", data)}, data={"passphrase": passphrase})
     assert "预览" in preview.text
     token = re.search(r'name="token" value="([0-9a-f]{32})"', preview.text).group(1)
-    wrong = client.post("/backups/import/confirm", data={"token": token, "passphrase": "wrong passphrase here"})
+    chosen = {"token": token, "parts": ["library", "preferences"]}
+    wrong = client.post("/backups/import/confirm", data={**chosen, "passphrase": "wrong passphrase here"})
     assert "口令不对" in wrong.text
-    done = client.post("/backups/import/confirm", data={"token": token, "passphrase": passphrase})
+    nothing = client.post("/backups/import/confirm", data={"token": token, "passphrase": passphrase})
+    assert "至少勾选一项" in nothing.text
+    done = client.post("/backups/import/confirm", data={**chosen, "passphrase": passphrase})
     assert "导入完成" in done.text
 
 
@@ -121,7 +124,7 @@ def test_chunked_upload_reassembles_the_file_and_previews_it(client):
                        files={"chunk": data[middle:]}).json()
     assert rest["received"] == len(data)
     preview = client.post("/backups/import/preview", data={"token": first["token"], "passphrase": passphrase})
-    assert "点「确认导入」才会导入" in preview.text
+    assert "还没有写入任何东西" in preview.text
 
     client.cookies.clear()
     assert client.post("/backups/import/chunk", data={"offset": "0"}, files={"chunk": b"x"}).status_code == 401
@@ -139,7 +142,7 @@ def test_wrong_passphrase_can_be_retried_without_uploading_again(client):
     token = re.search(r'name="token" value="([0-9a-f]{32})"', failed.text).group(1)
     assert "不用重传" in failed.text
     again = client.post("/backups/import/preview", data={"token": token, "passphrase": f"  {passphrase} "})
-    assert "点「确认导入」才会导入" in again.text
+    assert "还没有写入任何东西" in again.text
 
 
 def test_uploads_waiting_for_import_are_listed_and_only_their_owner_can_delete_them(client):

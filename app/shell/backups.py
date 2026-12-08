@@ -291,14 +291,16 @@ def _staged(account_id: int, token: str, paths: Paths) -> Path:
 
 
 def import_staged(
-    db: Session, account_id: int, token: str, passphrase: str, *, dry_run: bool, paths: Paths | None = None,
+    db: Session, account_id: int, token: str, passphrase: str, *, dry_run: bool, only: set[str] | None = None,
+    paths: Paths | None = None,
 ) -> AccountImportReport:
     """预览（dry_run）或正式导入暂存的包。正式导入成功后删掉暂存文件。"""
     paths = paths or default_paths()
     path = _staged(account_id, token, paths)
     with path.open("rb") as src:
         report = import_account_bundle(db, account_id=account_id, src=src, passphrase=passphrase,
-                                       secret_key=paths.secret_key, blob_root=paths.blob_root, dry_run=dry_run)
+                                       secret_key=paths.secret_key, blob_root=paths.blob_root, dry_run=dry_run,
+                                       only=only)
     if not dry_run:
         _remove_upload(path)
     return report

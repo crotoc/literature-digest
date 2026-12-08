@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 import tarfile
 from collections.abc import Iterable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import BinaryIO
@@ -18,6 +18,8 @@ from app.shell.migration.account_scope import (
     TIERS,
     AccountScopeError,
     TableReport,
+    choose_parts,
+    describe_parts,
     export_rows,
     import_rows,
     selected_specs,
@@ -45,6 +47,8 @@ class AccountImportReport:
     tables: dict[str, TableReport]
     blobs_added: int = 0
     blobs_already_present: int = 0
+    #: 包里有哪几项可选（不受 `only` 影响）
+    parts: list = field(default_factory=list)
 
     def summary(self) -> dict:
         return {t: {"新增": r.exported_or_added, "已存在": r.already_present, "跳过": r.skipped}
@@ -87,7 +91,7 @@ def export_account_bundle(
 
 def import_account_bundle(
     db: Session, *, account_id: int, src: BinaryIO, passphrase: str, secret_key: str, blob_root: Path,
-    dry_run: bool = False,
+    dry_run: bool = False, only: set[str] | None = None,
 ) -> AccountImportReport:
     """把按账号的包加进这个账号。永不覆盖：文库作为新文库、设置按名字合并。`dry_run` 全做一遍再回滚。
     成功（非预览）时**会 commit**。"""
@@ -108,7 +112,7 @@ def import_account_bundle(
                     raise MigrationError("迁移包里的数据看不懂，可能已损坏") from exc
             elif member.name.startswith("blobs/sha256/") and member.isreg():
                 digest = member.name.rsplit("/", 1)[-1]
-                if dry_run:
+                if dry_run or (only is not None and not {"files", "library"} <= only):
                     present += 1                      # 预览不写文件，只数
                 elif _store_blob(tar.extractfile(member), blob_root, digest):
                     added += 1
@@ -127,6 +131,9 @@ def import_account_bundle(
     unknown = set(rows) - known
     if unknown:
         raise MigrationError(f"迁移包里有当前程序不认识的数据表：{sorted(unknown)}")
+    parts = describe_parts(rows)
+    if only is not None:
+        rows = choose_parts(rows, only)
     portable_key = manifest.portable_key
     try:
         reports = import_rows(
@@ -139,7 +146,7 @@ def import_account_bundle(
     except Exception:
         db.rollback()
         raise
-    return AccountImportReport(manifest, dry_run, reports, added, present)
+    return AccountImportReport(manifest, dry_run, reports, added, present, parts)
 
 
 def read_account_manifest(src: BinaryIO, passphrase: str) -> Manifest:

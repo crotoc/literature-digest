@@ -87,6 +87,67 @@ SPECS: tuple[Spec, ...] = (
     Spec("attachments", "files", _LIBRARY, fks={"library_id": "libraries", "work_id": "works"}),
 )
 
+#: 导入时可以单独勾选的几项：(代号, 名称, 依赖哪一项, 表 → 中文名)。连接表按 kind 拆成两项。
+PUSH_KINDS = ("telegram_destination", "smtp")
+PARTS: tuple[tuple[str, str, str | None, dict[str, str]], ...] = (
+    ("connections", "AI、数据源和下载代理连接", None, {"connections": "连接"}),
+    ("push", "推送去向（Telegram、邮件）——带上会和原来的实例重复推送", None,
+     {"connections": "去向", "intent_destinations": "意图推送设置"}),
+    ("templates", "模板（点评、标签、附件命名）", None,
+     {"ai_review_templates": "点评模板", "ai_tag_templates": "标签模板", "naming_templates": "命名模板"}),
+    ("preferences", "账号偏好设置", None, {"settings_account": "项"}),
+    ("intents", "研究意图", None, {"intents": "意图", "intent_versions": "版本"}),
+    ("schedules", "定时任务（导入后会按时自动运行）", "intents", {"schedules": "定时"}),
+    ("library", "文献库（文献、标签、文件夹、笔记、点评）", None,
+     {"libraries": "文库", "works": "文献", "tags": "标签", "folders": "文件夹", "work_notes": "笔记",
+      "ai_review_sections": "点评段落", "library_members": "", "tag_groups": "", "tag_group_members": "",
+      "work_identifiers": "", "work_tags": "", "work_folders": "", "work_provenance": "", "work_relations": "",
+      "duplicate_candidates": ""}),
+    ("chats", "文献聊天记录", "library", {"chat_threads": "对话", "chat_messages": "消息"}),
+    ("files", "附件（PDF 等文件）", "library", {"attachments": "附件"}),
+)
+
+
+def _in_part(part: str, table: str, row: dict) -> bool:
+    if table == "connections":
+        return (row.get("kind") in PUSH_KINDS) == (part == "push")
+    return True
+
+
+def describe_parts(rows_by_table: dict[str, list[dict]]) -> list[dict]:
+    """包里有哪几项、每项多少条（只列非空的），给页面画复选框。"""
+    out = []
+    for key, label, needs, tables in PARTS:
+        counts = {t: sum(1 for r in rows_by_table.get(t, ()) if _in_part(key, t, r)) for t in tables}
+        if any(counts.values()):
+            detail = "、".join(f"{name} {counts[t]}" for t, name in tables.items() if name and counts[t])
+            out.append({"key": key, "label": label, "needs": needs, "detail": detail})
+    return out
+
+
+def choose_parts(rows_by_table: dict[str, list[dict]], chosen: set[str]) -> dict[str, list[dict]]:
+    """只留勾选的部分。依赖项没勾的，本项也不要；点评段落要用的点评模板跟着文献库走。"""
+    needs = {key: need for key, _label, need, _tables in PARTS}
+    unknown = chosen - set(needs)
+    if unknown:
+        raise AccountScopeError(f"不认识的导入内容：{sorted(unknown)}")
+    active = {k for k in chosen if needs[k] is None or needs[k] in chosen}
+    kept: dict[str, list[dict]] = {}
+    for key, _label, _needs, tables in PARTS:
+        if key not in active:
+            continue
+        for table in tables:
+            rows = [r for r in rows_by_table.get(table, ()) if _in_part(key, table, r)]
+            if rows:
+                kept.setdefault(table, []).extend(rows)
+    if "library" in active and "templates" not in active:
+        used = {r.get("template_id") for r in kept.get("ai_review_sections", ())}
+        needed = [r for r in rows_by_table.get("ai_review_templates", ()) if r.get("id") in used]
+        if needed:
+            kept["ai_review_templates"] = needed
+    return kept
+
+
 #: 账号设置里值是「连接 id」的几项：导入时要换成新 id（对不上就丢掉这一项）
 _CONNECTION_SETTINGS = {("telegram_bot", "destination_id")}
 
@@ -304,4 +365,4 @@ def _unique_name(name: str, taken: set[str]) -> str:
 
 
 __all__ = ["SPECS", "TIERS", "AccountScopeError", "Spec", "TableReport", "export_rows", "import_rows",
-           "selected_specs"]
+           "selected_specs", "PARTS", "choose_parts", "describe_parts"]

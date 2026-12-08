@@ -29,7 +29,7 @@ def _render(request: Request, session, account: AccountDTO, **extra) -> HTMLResp
         "active_nav": "backups", "records": list_records(session, account_id=account.id),
         "tier_labels": TIER_LABELS, "uploads": service.list_uploads(account.id),
         "created": None, "revealed": None, "message": None, "error": None,
-        "preview": None, "retry_token": "",
+        "preview": None, "retry_token": "", "imported_parts": set(),
         "large_upload_bytes": service.LARGE_UPLOAD_BYTES, "free_bytes": service.free_bytes(),
     }
     context.update(extra)
@@ -164,14 +164,17 @@ def import_preview_route(
 
 @router.post("/backups/import/confirm", response_class=HTMLResponse)
 def import_confirm_route(
-    request: Request, token: str = Form(""), passphrase: str = Form(""),
+    request: Request, token: str = Form(""), passphrase: str = Form(""), parts: list[str] = Form([]),
     account: AccountDTO | None = Depends(current_account), session=Depends(db),
 ):
     if account is None:
         return RedirectResponse("/login", status_code=303)
     try:
-        report = service.import_staged(session, account.id, token, passphrase.strip(), dry_run=False)
+        if not parts:
+            raise service.BackupError("请至少勾选一项要导入的内容")
+        report = service.import_staged(session, account.id, token, passphrase.strip(), dry_run=False, only=set(parts))
     except Exception as exc:  # noqa: BLE001
         session.rollback()
         return _render(request, session, account, error=_message_for(exc), retry_token=token)
-    return _render(request, session, account, message="导入完成。", preview={"token": None, "report": report})
+    return _render(request, session, account, message="导入完成。", preview={"token": None, "report": report},
+                   imported_parts=set(parts))
