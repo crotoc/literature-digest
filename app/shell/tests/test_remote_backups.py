@@ -178,3 +178,15 @@ def test_export_loads_every_table_it_needs_in_a_bare_process():
             "print([s.table for s in SPECS if s.table not in Base.metadata.tables])")
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=os.environ, timeout=60)
     assert done.stdout.strip() == "[]", done.stdout + done.stderr
+
+
+def test_moving_a_target_to_another_server_needs_the_password_again(db, paths, drive):
+    account = _account(db)
+    target, _generated = _target(db, account)
+    keep = dict(tiers=set(target.tiers), include_secrets=target.include_secrets, keep=target.keep,
+                  frequency=target.frequency, hour=target.hour, secret_key=KEY)
+    with pytest.raises(StorageError):
+        storage_targets.update_target(db, account.id, target.id, url="https://elsewhere.example/dav", **keep)
+    moved = storage_targets.update_target(
+        db, account.id, target.id, url="https://elsewhere.example/dav", password="new", folder="other", **keep)
+    assert (moved.url, moved.folder) == ("https://elsewhere.example/dav", "other")

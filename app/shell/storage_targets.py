@@ -18,6 +18,7 @@ import json
 import secrets
 from dataclasses import dataclass
 from datetime import datetime
+from urllib.parse import urlsplit
 
 from sqlalchemy.orm import Session
 
@@ -226,18 +227,39 @@ def create_target(
 def update_target(
     db: Session, account_id: int, target_id: int, *, tiers: set[str], include_secrets: bool, keep: int,
     frequency: str, hour: int, password: str = "", passphrase: str = "", secret_key: str,
+    name: str | None = None, url: str | None = None, username: str | None = None, folder: str | None = None,
 ) -> Target:
-    """改备份内容/频率/份数；密码和口令留空表示不动。换口令只影响之后的备份。
-    地址和文件夹不能改（旧记录按原位置找文件），要换就删掉重建。"""
+    """改连接信息和备份内容/频率/份数；None、空密码、空口令表示不动。换口令只影响之后的备份。
+    记录里存的是「文件夹/文件名」，改文件夹后旧备份仍找得到；换服务器则要旧文件也搬过去。"""
     row = _own(db, account_id, target_id)
     _check_choices(tiers, keep, frequency, hour)
+    config = dict(row.config or {})
+    new_name = row.name if name is None else name.strip()
+    if not new_name:
+        raise StorageError("给这个存储目标起个名字")
+    if any(t.name == new_name and t.id != target_id for t in list_targets(db, account_id)):
+        raise StorageError(f"已经有叫「{new_name}」的存储目标了")
+    connection = {
+        "url": config.get("url", "") if url is None else url.strip(),
+        "username": config.get("username", "") if username is None else username.strip(),
+        "folder": config.get("folder", DEFAULT_FOLDER) if folder is None else _clean_folder(folder),
+    }
+    # 换了服务器还沿用存着的密码，等于把密码发给新地址
+    if urlsplit(connection["url"])[:2] != urlsplit(config.get("url", ""))[:2] and not password:
+        raise StorageError("换了服务器地址，请同时重新填网盘密码")
+    reconnect = bool(password) or any(connection[key] != config.get(key) for key in connection)
+    if reconnect:
+        current = password or credentials(db, account_id, target_id, secret_key=secret_key)[0]
+        probe(open_store(connection["url"], connection["username"], current), connection["folder"])
     if password or passphrase.strip():
         old_password, old_passphrase = credentials(db, account_id, target_id, secret_key=secret_key)
         new_passphrase = _checked_passphrase(passphrase.strip()) if passphrase.strip() else old_passphrase
         rotate_secret(db, target_id, secret_key=secret_key, secret_plain=json.dumps(
             {"password": password or old_password, "passphrase": new_passphrase}))
-    update_connection(db, target_id, config={
-        **row.config, "tiers": sorted(tiers), "include_secrets": include_secrets, "keep": keep})
+    update_connection(db, target_id, name=new_name, config={
+        **config, **connection, "tiers": sorted(tiers), "include_secrets": include_secrets, "keep": keep})
+    if reconnect:
+        record_check_result(db, target_id, ok=True, message="连接正常")
     _set_schedule(db, account_id, target_id, frequency, hour)
     return get_target(db, account_id, target_id)
 

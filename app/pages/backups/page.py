@@ -192,6 +192,8 @@ def update_target_route(
     request: Request, target_id: int, tiers: list[str] = Form([]), include_secrets: str = Form(""),
     keep: int = Form(storage_targets.DEFAULT_KEEP), frequency: str = Form(""), hour: int = Form(3),
     password: str = Form(""), passphrase: str = Form(""),
+    name: str | None = Form(None), url: str | None = Form(None), username: str | None = Form(None),
+    folder: str | None = Form(None),
     account: AccountDTO | None = Depends(current_account), session=Depends(db),
 ):
     if account is None:
@@ -200,7 +202,8 @@ def update_target_route(
     def update():
         target = storage_targets.update_target(
             session, account.id, target_id, tiers=set(tiers), include_secrets=bool(include_secrets), keep=keep,
-            frequency=frequency, hour=hour, password=password, passphrase=passphrase, secret_key=_target_key())
+            frequency=frequency, hour=hour, password=password, passphrase=passphrase, secret_key=_target_key(),
+            name=name, url=url, username=username, folder=folder)
         return {"message": f"「{target.name}」的设置已保存。"}
 
     return _target_action(request, session, account, update)

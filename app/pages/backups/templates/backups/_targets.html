@@ -48,8 +48,13 @@
           </span>
         </div>
         {% if t.last_message %}<div class="small {{ 'text-muted' if t.last_ok else 'text-danger' }}">{{ t.last_message }}{% if t.last_at %}（{{ t.last_at.strftime('%Y-%m-%d %H:%M') }} UTC）{% endif %}</div>{% endif %}
-        <details class="mt-2"><summary class="small">修改备份内容和时间</summary>
+        <details class="mt-2"><summary class="small">修改设置</summary>
           <form method="post" action="/backups/targets/{{ t.id }}/update" class="row g-2 mt-1">
+            <div class="col-sm-4"><label class="form-label">名字</label><input class="form-control" name="name" required value="{{ t.name }}"></div>
+            <div class="col-sm-8"><label class="form-label">WebDAV 地址</label><input class="form-control" name="url" type="url" required value="{{ t.url }}"></div>
+            <div class="col-sm-6"><label class="form-label">用户名</label><input class="form-control" name="username" autocomplete="off" value="{{ t.username }}"></div>
+            <div class="col-sm-6"><label class="form-label">文件夹</label><input class="form-control" name="folder" value="{{ t.folder }}"></div>
+            <div class="col-12 form-text">换服务器要重新填密码；旧服务器上的备份不会搬过去，对应的记录会下载不了。</div>
             {{ options(tier_labels, frequencies, t.tiers, t.include_secrets, t.keep, t.frequency, t.hour) }}
             <div class="col-sm-6"><label class="form-label">新的网盘密码（不改就留空）</label>
               <input class="form-control" type="password" name="password" autocomplete="new-password"></div>
