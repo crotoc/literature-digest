@@ -42,9 +42,17 @@ from dataclasses import dataclass
 from sqlalchemy.orm import Session
 
 from app.worker.intent_pipeline import enqueue_due_intents
-from app.worker.registry import Handler, handled_kinds, handler_for
+from app.worker.registry import INLINE_JOB_KINDS, Handler, handled_kinds, handler_for
 from app.worker.units import supervise
-from domain.jobs import TERMINAL_STATUSES, JobDTO, claim_next_job, expire_overdue_jobs, get_job, transition
+from domain.jobs import (
+    TERMINAL_STATUSES,
+    JobDTO,
+    claim_next_job,
+    expire_overdue_jobs,
+    fail_abandoned_jobs,
+    get_job,
+    transition,
+)
 from infra.config import settings
 from infra.db import SessionFactory, bind_library
 
@@ -73,6 +81,9 @@ IDLE_SLEEP_SECONDS = 2.0
 #: 一次 tick 最多连着跑几条，然后一定回到循环顶上。不设上限的话队列很长时永远
 #: 走不到"扫租约"和"放定时"那两步——而扫租约正是用来发现自己上一轮死掉的。
 MAX_JOBS_PER_TICK = 20
+
+#: 同步 kind（`INLINE_JOB_KINDS`）建出来这么久还没到终态，就认为它没人管了。
+INLINE_ABANDONED_SECONDS = 600
 
 
 def worker_id() -> str:
@@ -177,7 +188,10 @@ def _finish(db: Session, job: JobDTO, status: str, *, reason: str | None, handle
 
 
 def sweep_lost_jobs(db: Session) -> int:
-    """把租约过期的 `running` job 标成失败，返回标了几条。"""
+    """把租约过期的、以及没人管了的同步 job 标成失败，返回标了几条。"""
+    abandoned = fail_abandoned_jobs(db, kinds=INLINE_JOB_KINDS, older_than_seconds=INLINE_ABANDONED_SECONDS)
+    if abandoned:
+        log.warning("收掉 %d 条停在 running 的同步 job：%s", len(abandoned), [(r.id, r.kind) for r in abandoned])
     lost = expire_overdue_jobs(db)
     if lost:
         log.warning(
@@ -186,7 +200,7 @@ def sweep_lost_jobs(db: Session) -> int:
             [(row.id, row.kind, row.worker_id) for row in lost],
         )
     db.commit()
-    return len(lost)
+    return len(lost) + len(abandoned)
 
 
 def fire_due_schedules(db: Session) -> int:

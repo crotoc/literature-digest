@@ -1,9 +1,10 @@
-{% extends "base.html" %}
-{% block title %}备份与迁移 · ScholarMind{% endblock %}
-{% block content %}
+{% extends "settings_layout.html" %}
+{#- 设置页的「备份与迁移」tab。路由和数据在 `app/pages/backups`，外框和左菜单在 shell。 -#}
+{% block title %}备份与迁移 · 设置 · ScholarMind{% endblock %}
+{% block pane %}
 <div class="row g-3" id="bk-root">
   <div class="col-12">
-    <h2 class="mb-1">备份与迁移</h2>
+    <h3 class="mb-1">备份与迁移</h3>
     <p class="text-muted mb-0">把你这个账号的数据打成一个口令加密的 <code>.smb</code> 文件，可以下载保存，也可以导入到别的 ScholarMind（别的服务器、别的账号）。导入<strong>永远不会覆盖</strong>已有内容：文献库会作为新文库加进来，设置按名字合并。</p>
   </div>
 

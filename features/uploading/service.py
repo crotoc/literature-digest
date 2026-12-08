@@ -45,7 +45,7 @@ from domain.libraries import list_libraries_for_account
 from domain.naming import active_naming_template, create_naming_template, list_naming_templates
 from domain.naming import update_naming_template as _update_naming_template
 from domain.works import WorkDTO, WorkNotFound, get_work
-from infra.errors import Conflict, ValidationFailed
+from infra.errors import AppError, Conflict, ValidationFailed
 from infra.worker_wake import wake_worker
 
 ON_CONFLICT_POLICIES = frozenset({"ask", "overwrite", "rename"})
@@ -549,6 +549,7 @@ def run_rename_job(db, job: JobDTO) -> JobDTO:
             targets = _rename_targets_for_work(
                 group, work=work, naming_template=naming_template
             )
+            renamed_before = renamed
             for attachment in group:
                 target = targets[attachment.id]
                 if target == attachment.filename:
@@ -556,10 +557,14 @@ def run_rename_job(db, job: JobDTO) -> JobDTO:
                     continue
                 try:
                     rename_attachment(db, attachment.id, filename=target)
-                except ValueError:
+                except (ValueError, AppError):  # AppError：跑到一半附件被删了
                     failed += 1
                 else:
                     renamed += 1
+            if renamed != renamed_before:
+                #: §12.2：一篇一放锁。整个账号攒成一个事务的话，附件多时 web 那边
+                #: 全程写不进去。名字每次都从原始文件名重算，中途断了重跑即可。
+                db.commit()
 
         update_counts(
             db, job.id,

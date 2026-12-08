@@ -1,0 +1,301 @@
+  {#- 研究意图。**§39 的第 2 张照抄件**（第 1 张是浏览器扩展令牌）。
+
+      改之前这是整页最乱的一张：一行上摊了 5 段正文（名字 / 问题 / 上限·回溯 /
+      最新检索式 / 已停用徽标），底下再挂一个 `<details>` 里塞两个表单 + 一个
+      删除调度表单，外加行上一个选 AI 连接的 `<select>`。
+
+      这一行要表达的东西比别的卡片多（问题 / 检索式 / 调度 三样各自独立），所以
+      它是第一张用**三个图标**的：点一个展开一块，一行里只占一块地方（§39.D1）。 -#}
+  <div class="card mb-3" id="intents" data-tab="intents">
+    <div class="card-header d-flex align-items-center">
+      <strong>研究意图</strong>
+      {%- if intents %}
+      <span class="text-secondary small ms-2">现在有 {{ intents | length }} 个、启用 {{ intents | selectattr("enabled") | list | length }} 个</span>
+      {%- endif %}
+      <details class="help-pop ms-auto">
+        <summary title="这张卡片是干什么的" aria-label="这张卡片是干什么的">?</summary>
+        <div class="help-pop-panel card p-3">
+          <p>
+            描述一个长期关注的研究问题，AI 把它编译成检索式，定时去 Crossref / PubMed
+            发现新文献（候选在<strong>首页</strong>查看，不进文献库）。
+          </p>
+          <p>
+            一行的三个图标各是一块：<strong>📝 问题</strong>（你用人话写的那句，加上候选上限和回溯天数）、
+            <strong>🔍 检索式</strong>（AI 编译出来的那条，或者你自己手写覆盖的那条）、
+            <strong>⏰ 定时</strong>（cron）。都是点一下展开，再点收起。
+          </p>
+          <p>
+            「编译检索式」用的是<strong>账号默认那个 AI 连接</strong>（在「AI 模型连接」那一块设），
+            和 AI 点评、AI 标签提案同一条解析路径——所以这里不用每行再选一次。
+          </p>
+          <p class="mb-0">
+            <strong>手写检索式</strong>填了就<strong>盖掉</strong> AI 编译的那条（想回到 AI 那条就把它清空）。
+            编译失败不会丢掉上一条能用的——失败也会落一条版本，图标上会出现一个 <strong>!</strong>。
+          </p>
+        </div>
+      </details>
+    </div>
+    <div class="list-group list-group-flush">
+      {% for intent in intents %}
+        {% set latest_version = intent_latest_versions.get(intent.id) %}
+        {% set schedule = intent_schedules.get(intent.id) %}
+        {# 「最近一次运行」2026-11-02 从首页搬过来（`app/pages/home/` 整个删了）。
+           它是那张页面上唯一一样这里没有的信息——不搬过来删页就是净损失。 #}
+        {% set latest_run = intent_latest_runs.get(intent.id) %}
+        {% set compiled_ok = latest_version and latest_version.status == "ready" %}
+        {% set compile_failed = latest_version and latest_version.status != "ready" %}
+        {% set has_query = intent.query_override or latest_version %}
+      <div class="list-group-item">
+        <div class="d-flex justify-content-between align-items-start gap-2 settings-row-head">
+          <div class="settings-row-main">
+            <div class="settings-row-title">
+              <span class="fw-bold">{{ intent.name }}</span>
+            </div>
+            <div class="settings-panels">
+              <div class="settings-panel" data-panel="ask" hidden>{{ intent.question_text }}
+
+候选上限 {{ intent.candidate_limit }} 篇 · 回溯 {{ intent.lookback_days }} 天 · 搜索类型：{{ intent_search_kind_options | selectattr('0', 'in', intent.search_kinds) | map(attribute=1) | join('、') }}</div>
+              <div class="settings-panel" data-panel="query" hidden>{% if intent.query_override %}手写（在用）：{{ intent.query_override }}{% if latest_version %}
+{% endif %}{% endif %}{% if compiled_ok %}AI 编译（{{ latest_version.source }}）{% if intent.query_override %}——被上面那条盖掉了{% endif %}：{{ latest_version.query_json.get("query", "") }}{% elif compile_failed %}上次编译失败：{{ latest_version.error }}{% elif not intent.query_override %}还没编译出检索式。点右边「编译检索式」。{% endif %}</div>
+              <div class="settings-panel" data-panel="cron" hidden>{% if schedule %}cron：{{ schedule.cron }}（{{ "启用中" if schedule.enabled else "配了，但停着——不会自己跑" }}）
+上次运行：{{ schedule.last_run_at or "从未运行" }}{% else %}还没配定时。点右边「定时」。{% endif %}</div>
+              {#- 「最近一次运行」：和上面那个 cron 面板**不是同一件事**。
+                  cron 面板说的是"定时配成什么样、它上次什么时候醒的"；这里说的是
+                  "最近那次发现跑出了什么"（新增几篇／为什么失败）。定时醒了但
+                  发现失败是常见情形，两者合成一句话就说不清是哪一头出了问题。 -#}
+              <div class="settings-panel" data-panel="run" hidden>{% if latest_run %}{{ latest_run.started_at }}{% if latest_run.status == "succeeded" %}
+成功：新增候选 {{ latest_run.new_candidate_count }} 篇（共看 {{ latest_run.candidate_count }} 篇）{% if latest_run.error %}
+但有一种搜索类型这次没跑成：{{ latest_run.error }}{% endif %}{% else %}
+失败：{{ latest_run.error }}{% endif %}{% else %}还没运行过。点右边「立即运行」，或者配个定时。{% endif %}</div>
+            </div>
+          </div>
+          <div class="d-flex gap-2 align-items-center settings-row-actions">
+            <span class="settings-marks">
+              {#- 📝 **没有圆点**，这是刻意的：问题是必填的，永远有内容，一个
+                  永远亮着的点不传递任何信息（和扩展令牌那张卡片上"圆点表示用过
+                  没有"是同一条考虑）。对齐不受影响——`.settings-mark-icon` 有
+                  固定的 `min-width`，少一个圆点元素，这一格还是那么宽。 -#}
+              <button type="button" class="settings-mark-icon" data-panel="ask"
+                      onclick="__toggleSettingsPanel(this)"
+                      title="研究问题、候选上限、回溯天数——点开看"
+                      aria-label="研究问题">📝</button>
+              <button type="button" class="settings-mark-icon" data-panel="query"
+                      onclick="__toggleSettingsPanel(this)"
+                      title="{% if intent.query_override %}检索式：你手写的那条在用——点开看{% elif compile_failed %}上次编译检索式失败了——点开看原因{% elif compiled_ok %}检索式（AI 编译的）——点开看{% else %}还没有检索式{% endif %}"
+                      aria-label="{% if intent.query_override %}手写的检索式{% elif compile_failed %}编译失败{% elif compiled_ok %}AI 编译的检索式{% else %}还没有检索式{% endif %}"
+              >🔍<span class="settings-mark-dot" {% if not has_query %}style="visibility:hidden"{% endif %}></span><sup class="settings-mark-warn" aria-hidden="true" {% if not compile_failed %}style="visibility:hidden"{% endif %}>!</sup></button>
+              <button type="button" class="settings-mark-icon" data-panel="cron"
+                      onclick="__toggleSettingsPanel(this)"
+                      title="{% if not schedule %}还没配定时{% elif schedule.enabled %}定时：{{ schedule.cron }}——点开看{% else %}定时配了，但停着（不会自己跑）——点开看{% endif %}"
+                      aria-label="{% if not schedule %}还没配定时{% elif schedule.enabled %}定时启用中{% else %}定时停着{% endif %}"
+              >⏰<span class="settings-mark-dot" {% if not schedule %}style="visibility:hidden"{% endif %}></span><sup class="settings-mark-warn" aria-hidden="true" {% if not (schedule and not schedule.enabled) %}style="visibility:hidden"{% endif %}>!</sup></button>
+              {#- 📡 最近一次发现跑成什么样。圆点 = 跑过；`!` = 最近那次失败了。
+                  （2026-11-02 从首页搬过来的那一样信息，照这一行既有的三个图标
+                  的形状做，不另起一种样式。） -#}
+              {% set run_failed = latest_run and latest_run.status != "succeeded" %}
+              {#- 一个意图挂了多种搜索类型时，部分类型失败不会让整次运行
+                  判成 failed（见 features/discovery 的"按搜索类型独立成败"）
+                  ——但这里仍然要亮出 `!`，不能因为整体 status 是 succeeded
+                  就把"有一种没跑成"这件事藏起来。 -#}
+              {% set run_partial_error = latest_run and latest_run.status == "succeeded" and latest_run.error %}
+              <button type="button" class="settings-mark-icon" data-panel="run"
+                      onclick="__toggleSettingsPanel(this)"
+                      title="{% if not latest_run %}还没运行过{% elif run_failed %}最近一次发现失败了——点开看原因{% elif run_partial_error %}最近一次发现：新增 {{ latest_run.new_candidate_count }} 篇，但有一种类型没跑成——点开看{% else %}最近一次发现：新增 {{ latest_run.new_candidate_count }} 篇——点开看{% endif %}"
+                      aria-label="{% if not latest_run %}还没运行过{% elif run_failed %}最近一次发现失败{% elif run_partial_error %}最近一次发现部分成功{% else %}最近一次发现成功{% endif %}"
+              >📡<span class="settings-mark-dot" {% if not latest_run %}style="visibility:hidden"{% endif %}></span><sup class="settings-mark-warn" aria-hidden="true" {% if not (run_failed or run_partial_error) %}style="visibility:hidden"{% endif %}>!</sup></button>
+              <span class="settings-state-dot {{ 'is-on' if intent.enabled else 'is-off' }}"
+                    title="{{ '启用中：定时发现会用这个意图' if intent.enabled else '已停用：不会去发现新文献' }}"
+                    aria-label="{{ '启用中' if intent.enabled else '已停用' }}"></span>
+            </span>
+
+            {#- 两个编辑面板（意图本身 / 定时）各自一个链接：它们是**两条不同的
+                路由**，而 `<form>` 不能嵌套，所以不能并进一块。公共的
+                `__toggleSettingsEdit` 本来就一次只开一块，两个互相顶掉。 -#}
+            <a class="btn btn-sm btn-outline-secondary"
+               href="/settings?tab=intents&edit=intent-edit-{{ intent.id }}#intents"
+               data-edit-panel="intent-edit-{{ intent.id }}"
+               onclick="return __toggleSettingsEdit(this)"
+               title="改名字 / 问题 / 候选上限 / 回溯天数 / 手写检索式">编辑</a>
+            <a class="btn btn-sm btn-outline-secondary"
+               href="/settings?tab=intents&edit=intent-cron-{{ intent.id }}#intents"
+               data-edit-panel="intent-cron-{{ intent.id }}"
+               onclick="return __toggleSettingsEdit(this)"
+               title="设定时（cron），到点自己去发现新文献">定时</a>
+            {#- 行上原来有个选 AI 连接的 `<select>`，去掉了：用账号默认那个连接
+                （没配的话这条路由回一句人话，不是 500）。 -#}
+            <form method="post" action="/settings/intents/{{ intent.id }}/compile">
+              <button type="submit" class="btn btn-sm btn-outline-secondary"
+                      title="让默认那个 AI 连接把上面那句问题编译成检索式。要几秒">编译检索式</button>
+            </form>
+            {#- 「立即运行」：不等定时，现在就去发现一次（同步，几秒）。
+                停用的意图按钮 disabled——但表单可以被重放，所以路由那边也挡。 -#}
+            <form method="post" action="/settings/intents/{{ intent.id }}/run-now">
+              <button type="submit" class="btn btn-sm btn-outline-secondary"
+                      {% if not intent.enabled %}disabled{% endif %}
+                      title="{% if intent.enabled %}不等定时，现在就按这个意图去发现一次新文献。要几秒{% else %}先启用才能运行{% endif %}">立即运行</button>
+            </form>
+            <form method="post" action="/settings/intents/{{ intent.id }}/toggle">
+              <input type="hidden" name="enabled" value="{{ '0' if intent.enabled else '1' }}">
+              <button type="submit" class="btn btn-sm btn-outline-secondary"
+                      title="定时发现的时候用不用这个意图">{{ "停用" if intent.enabled else "启用" }}</button>
+            </form>
+            <form method="post" action="/settings/intents/{{ intent.id }}/delete">
+              <button type="submit" class="btn btn-sm btn-outline-secondary"
+                      title="删掉这个意图，连它的定时一起删。已经发现的候选留着"
+                      aria-label="删除意图「{{ intent.name }}」">删除</button>
+            </form>
+            {#- 没有 ↑↓：几个意图之间互不影响（各自独立去发现、各自有自己的
+                定时），排序不改变任何行为。§39.B2 那一排按钮是个模板，不是
+                硬规定——只有适用的操作才渲染。 -#}
+          </div>
+        </div>
+
+        {% set open_edit = edit_panel == "intent-edit-" ~ intent.id %}
+        <form method="post" action="/settings/intents/{{ intent.id }}/update"
+              class="settings-edit" id="intent-edit-{{ intent.id }}"
+              {% if not open_edit %}hidden{% endif %}>
+          <label class="settings-field-label muted" for="intent-name-{{ intent.id }}">名字</label>
+          <input type="text" class="form-control form-control-sm" name="name"
+                 id="intent-name-{{ intent.id }}" value="{{ intent.name }}"
+                 aria-label="意图名字" required>
+          <label class="settings-field-label muted" for="intent-ask-{{ intent.id }}">研究问题（用你自己的话）</label>
+          <textarea class="form-control form-control-sm" name="question_text" rows="2"
+                    id="intent-ask-{{ intent.id }}"
+                    aria-label="{{ intent.name }} 的研究问题" required>{{ intent.question_text }}</textarea>
+          <div class="d-flex gap-2 flex-wrap">
+            <div>
+              <label class="settings-field-label muted" for="intent-limit-{{ intent.id }}">候选上限（篇）</label>
+              <input type="number" class="form-control form-control-sm" name="candidate_limit"
+                     id="intent-limit-{{ intent.id }}" value="{{ intent.candidate_limit }}" min="1"
+                     style="width: 7rem" aria-label="候选上限">
+            </div>
+            <div>
+              <label class="settings-field-label muted" for="intent-lookback-{{ intent.id }}">回溯（天）</label>
+              <input type="number" class="form-control form-control-sm" name="lookback_days"
+                     id="intent-lookback-{{ intent.id }}" value="{{ intent.lookback_days }}" min="1"
+                     style="width: 7rem" aria-label="回溯天数">
+            </div>
+          </div>
+          <label class="settings-field-label muted" for="intent-override-{{ intent.id }}">手写检索式（填了就盖掉 AI 那条）</label>
+          <input type="text" class="form-control form-control-sm" name="query_override"
+                 id="intent-override-{{ intent.id }}" value="{{ intent.query_override or '' }}"
+                 placeholder="留空 = 用 AI 编译的那条" aria-label="手写检索式">
+          <span class="settings-field-label muted">搜索类型（至少选一个）</span>
+          <div class="d-flex gap-3 flex-wrap">
+            {% for kind, label in intent_search_kind_options %}
+              <div class="form-check">
+                <input type="checkbox" class="form-check-input" name="search_kinds" value="{{ kind }}"
+                       id="intent-kind-{{ intent.id }}-{{ kind }}"
+                       {% if kind in intent.search_kinds %}checked{% endif %}>
+                <label class="form-check-label" for="intent-kind-{{ intent.id }}-{{ kind }}">{{ label }}</label>
+              </div>
+            {% endfor %}
+          </div>
+          <span class="settings-field-label muted">推送到哪里（都不勾 = 跟随默认目的地）</span>
+          <input type="hidden" name="route_form" value="1">
+          <div class="d-flex gap-3 flex-wrap">
+            {% for dest_id, dest_name in push_targets %}
+              <div class="form-check">
+                <input type="checkbox" class="form-check-input" name="destination_ids" value="{{ dest_id }}"
+                       id="intent-dest-{{ intent.id }}-{{ dest_id }}"
+                       {% if dest_id in intent_routes.get(intent.id, ()) %}checked{% endif %}>
+                <label class="form-check-label" for="intent-dest-{{ intent.id }}-{{ dest_id }}">{{ dest_name }}</label>
+              </div>
+            {% else %}
+              <span class="muted small">还没有可用的推送目的地——到「Telegram」分区加一个</span>
+            {% endfor %}
+          </div>
+          <div class="settings-edit-actions">
+            <button type="button" class="btn btn-sm btn-ghost-secondary ms-auto"
+                    onclick="__cancelSettingsEdit(this)"
+                    title="收起来，这次改的不保存">取消</button>
+            <button type="submit" class="btn btn-sm btn-primary">保存</button>
+          </div>
+        </form>
+
+        {% set open_cron = edit_panel == "intent-cron-" ~ intent.id %}
+        <form method="post" action="/settings/intents/{{ intent.id }}/schedule"
+              class="settings-edit" id="intent-cron-{{ intent.id }}"
+              {% if not open_cron %}hidden{% endif %}>
+          <label class="settings-field-label muted" for="intent-cron-input-{{ intent.id }}">cron（分 时 日 月 周）</label>
+          <input type="text" class="form-control form-control-sm" name="cron"
+                 id="intent-cron-input-{{ intent.id }}"
+                 value="{{ schedule.cron if schedule else '' }}"
+                 placeholder="0 9 * * * = 每天早上 9 点" aria-label="cron 表达式" required>
+          <label class="form-check">
+            <input type="checkbox" name="enabled" class="form-check-input"
+                   {% if not schedule or schedule.enabled %}checked{% endif %}>
+            <span class="form-check-label">启用这个定时</span>
+          </label>
+          <div class="settings-edit-actions">
+            {% if schedule %}
+            <span class="muted settings-edit-note">上次运行：{{ schedule.last_run_at or "从未运行" }}</span>
+            {#- 「删掉定时」是**另一条路由**，但不能在这儿再嵌一个 `<form>`。用
+                提交按钮自己的 `formaction` 改这一次的提交目标——那条路由不读任何
+                字段，多发来的几个它不看。 -#}
+            <button type="submit" class="btn btn-sm btn-ghost-secondary"
+                    formaction="/settings/intents/{{ intent.id }}/schedule/delete"
+                    formnovalidate
+                    title="把定时整个删掉（意图本身留着，只是不再自己跑）">删掉定时</button>
+            {% endif %}
+            <button type="button" class="btn btn-sm btn-ghost-secondary {% if not schedule %}ms-auto{% endif %}"
+                    onclick="__cancelSettingsEdit(this)"
+                    title="收起来，这次改的不保存">取消</button>
+            <button type="submit" class="btn btn-sm btn-primary">保存定时</button>
+          </div>
+        </form>
+      </div>
+      {% else %}
+      <div class="list-group-item text-secondary">
+        还没有研究意图。点下面那个 <strong>＋</strong> 写一个——名字 + 一句你关心的问题就行；点标题栏那个 <strong>?</strong> 看它是怎么工作的。
+      </div>
+      {% endfor %}
+    </div>
+    <div class="card-body">
+      <a class="btn btn-sm btn-primary"
+         href="/settings?tab=intents&edit=intent-new#intents"
+         data-edit-panel="intent-new" onclick="return __toggleSettingsEdit(this)"
+         title="加一个研究意图：起个名字，再用一句话说你关心什么问题">＋ 加一个意图</a>
+      {% set open_new = edit_panel == "intent-new" %}
+      <form method="post" action="/settings/intents/create"
+            class="settings-edit" id="intent-new"
+            {% if not open_new %}hidden{% endif %}>
+        <label class="settings-field-label muted" for="intent-name-new">名字</label>
+        <input type="text" class="form-control form-control-sm" name="name" id="intent-name-new"
+               placeholder="比如「碱基编辑的体内递送」" aria-label="新意图的名字" required>
+        <label class="settings-field-label muted" for="intent-ask-new">研究问题（用你自己的话）</label>
+        <textarea class="form-control form-control-sm" name="question_text" rows="2"
+                  id="intent-ask-new" required
+                  aria-label="新意图的研究问题"
+                  placeholder="比如：CRISPR base editing 体内递送的最新进展"></textarea>
+        <div class="d-flex gap-2 flex-wrap">
+          <div>
+            <label class="settings-field-label muted" for="intent-limit-new">候选上限（篇）</label>
+            <input type="number" class="form-control form-control-sm" name="candidate_limit"
+                   id="intent-limit-new" value="40" min="1" style="width: 7rem" aria-label="候选上限">
+          </div>
+          <div>
+            <label class="settings-field-label muted" for="intent-lookback-new">回溯（天）</label>
+            <input type="number" class="form-control form-control-sm" name="lookback_days"
+                   id="intent-lookback-new" value="7" min="1" style="width: 7rem" aria-label="回溯天数">
+          </div>
+        </div>
+        <span class="settings-field-label muted">搜索类型（至少选一个）</span>
+        <div class="d-flex gap-3 flex-wrap">
+          {% for kind, label in intent_search_kind_options %}
+            <div class="form-check">
+              <input type="checkbox" class="form-check-input" name="search_kinds" value="{{ kind }}"
+                     id="intent-kind-new-{{ kind }}" {% if kind == "literature" %}checked{% endif %}>
+              <label class="form-check-label" for="intent-kind-new-{{ kind }}">{{ label }}</label>
+            </div>
+          {% endfor %}
+        </div>
+        <div class="settings-edit-actions">
+          <button type="button" class="btn btn-sm btn-ghost-secondary ms-auto"
+                  onclick="__cancelSettingsEdit(this)"
+                  title="收起来，这次填的不保存">取消</button>
+          <button type="submit" class="btn btn-sm btn-primary">保存</button>
+        </div>
+      </form>
+    </div>
+  </div>

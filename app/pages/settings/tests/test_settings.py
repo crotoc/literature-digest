@@ -19,6 +19,14 @@ from infra.db import bind_test_tenant
 
 PASSWORD = "correct-horse-battery-staple"
 
+#: 右边那一栏到这里为止（后面是外框自己的脚本）
+PANE_END = "// 别处的链接和老书签"
+
+
+def _tab(client, tab, query=""):
+    """设置页一次只渲染一个 tab。"""
+    return client.get(f"/settings?tab={tab}{query}").text
+
 
 def _import_url(client) -> str:
     """`POST {这个库}/import` 的地址。
@@ -59,7 +67,7 @@ PATTERN_B = "[YEAR]-[journal]"
 
 def _make_naming(client, name, pattern):
     client.post("/settings/naming-templates", data={"name": name, "pattern": pattern})
-    return _naming_id_from_settings(client.get("/settings").text, name)
+    return _naming_id_from_settings(_tab(client, "naming"), name)
 
 
 def _naming_id_from_settings(html, name):
@@ -93,12 +101,12 @@ def test_the_first_naming_template_becomes_the_active_one(client):
     而他压根不知道还有这一步（页面上那条模板看着就是配好了的）。"""
     _register(client, username="nm3", email="nm3@example.org")
     tid = _make_naming(client, "按作者年份", PATTERN_A)
-    row = _naming_row_of(_naming_card(client.get("/settings").text), tid)
+    row = _naming_row_of(_naming_card(_tab(client, "naming")), tid)
     assert not _star_is_hidden(row)
 
     # 第二条**不**抢生效
     second = _make_naming(client, "按期刊", PATTERN_B)
-    card = _naming_card(client.get("/settings").text)
+    card = _naming_card(_tab(client, "naming"))
     assert "生效的是「按作者年份」" in card
     assert _star_is_hidden(_naming_row_of(card, second))
 
@@ -126,7 +134,7 @@ def test_a_naming_pattern_with_an_unknown_placeholder_is_rejected_and_keeps_the_
     assert "不认识的占位" in unquote(location)
     assert "edit=naming-new" in location
     assert location.endswith("#naming")
-    assert "坏的" not in _naming_card(client.get("/settings").text)
+    assert "坏的" not in _naming_card(_tab(client, "naming"))
 
 
 # ── 数据源凭据 ───────────────────────────────────────────────────────────
@@ -171,7 +179,7 @@ def test_toggle_then_set_default_then_delete(client):
     client.post(
         "/settings/connections/create", data={"source": "crossref", "name": "toggle-me", "plain_value": ""}
     )
-    index = client.get("/settings")
+    index = client.get("/settings?tab=sources")
     connection_id = _connection_id_from_settings(index.text, "toggle-me")
 
     toggled = client.post(f"/settings/connections/{connection_id}/toggle", data={"enabled": "0"})
@@ -194,7 +202,7 @@ def test_toggle_then_set_default_then_delete(client):
 
 
 def _sources_card(html):
-    return html[html.index('id="sources" data-tab="sources"') : html.index('id="ai" data-tab="ai"')]
+    return html[html.index('id="sources" data-tab="sources"') : html.index(PANE_END)]
 
 
 def _row_of(card, connection_id):
@@ -209,7 +217,7 @@ def _row_of(card, connection_id):
 
 def _make_source(client, source, name, **extra):
     client.post("/settings/connections/create", data={"source": source, "name": name, **extra})
-    return _connection_id_from_settings(client.get("/settings").text, name)
+    return _connection_id_from_settings(_tab(client, "sources"), name)
 
 
 def test_a_blank_plain_value_clears_it_but_a_blank_secret_leaves_it_alone(client):
@@ -225,13 +233,13 @@ def test_a_blank_plain_value_clears_it_but_a_blank_secret_leaves_it_alone(client
 
     # crossref：清空 = 去掉它
     client.post(f"/settings/connections/{cross}/update", data={"name": "甲", "plain_value": ""})
-    row = _row_of(_sources_card(client.get("/settings").text), cross)
+    row = _row_of(_sources_card(_tab(client, "sources")), cross)
     assert "a@example.org" not in row
     assert "没填" in row
 
     # pubmed：改名、凭据留空 → 凭据还在（"配好了"是 has_secret 渲染出来的）
     client.post(f"/settings/connections/{pub}/update", data={"name": "乙改名", "secret_value": ""})
-    row = _row_of(_sources_card(client.get("/settings").text), pub)
+    row = _row_of(_sources_card(_tab(client, "sources")), pub)
     assert "乙改名" in row
     assert "配好了" in row, "凭据留空把它弄丢了"
 
@@ -295,7 +303,7 @@ def test_merging_one_tag_into_another_with_a_blank_name_uses_the_targets_name(cl
     """
     _register(client, username="tag39h", email="tag39h@example.org")
     (tag_a, tag_b) = _seed_tags(client, "甲", "乙")
-    library_id = _tag_library_id_from_settings(client.get("/settings").text)
+    library_id = _tag_library_id_from_settings(_tab(client, "tags"))
 
     response = client.post(
         f"/settings/tags/{tag_a}/merge-into",
@@ -313,7 +321,7 @@ def test_merging_a_tag_into_itself_is_rejected_and_keeps_the_panel_open(client):
     """合并到自己什么都不会发生，所以照实拒掉，而且把那一块留在开着的状态。"""
     _register(client, username="tag39j", email="tag39j@example.org")
     (tag_id, _) = _seed_tags(client, "甲", "乙")
-    library_id = _tag_library_id_from_settings(client.get("/settings").text)
+    library_id = _tag_library_id_from_settings(_tab(client, "tags"))
 
     response = client.post(
         f"/settings/tags/{tag_id}/merge-into",
@@ -326,7 +334,7 @@ def test_merging_a_tag_into_itself_is_rejected_and_keeps_the_panel_open(client):
     assert "error=" in location
     assert f"edit=tag-merge-{tag_id}" in location
     assert location.endswith("#tags")
-    assert 'fw-bold">甲</span>' in client.get("/settings").text
+    assert 'fw-bold">甲</span>' in client.get("/settings?tab=tags").text
 
 
 def test_deleting_a_tag_needs_the_confirm_box(client):
@@ -339,7 +347,7 @@ def test_deleting_a_tag_needs_the_confirm_box(client):
     """
     _register(client, username="tag39m", email="tag39m@example.org")
     (tag_id,) = _seed_tags(client, "甲")
-    library_id = _tag_library_id_from_settings(client.get("/settings").text)
+    library_id = _tag_library_id_from_settings(_tab(client, "tags"))
 
     refused = client.post(
         f"/settings/tags/{tag_id}/delete",
@@ -349,7 +357,7 @@ def test_deleting_a_tag_needs_the_confirm_box(client):
     assert refused.status_code == 303
     assert "error=" in refused.headers["location"]
     assert f"edit=tag-del-{tag_id}" in refused.headers["location"]
-    assert 'fw-bold">甲</span>' in client.get("/settings").text, "没勾确认却真删了"
+    assert 'fw-bold">甲</span>' in client.get("/settings?tab=tags").text, "没勾确认却真删了"
 
     done = client.post(
         f"/settings/tags/{tag_id}/delete",
@@ -362,7 +370,7 @@ def test_deleting_a_tag_needs_the_confirm_box(client):
 def test_bulk_disabling_turns_off_only_the_checked_tags(client):
     _register(client, username="tag39s", email="tag39s@example.org")
     (tag_a, tag_b) = _seed_tags(client, "甲", "乙")
-    library_id = _tag_library_id_from_settings(client.get("/settings").text)
+    library_id = _tag_library_id_from_settings(_tab(client, "tags"))
 
     response = client.post(
         "/settings/tags/bulk",
@@ -379,7 +387,7 @@ def test_bulk_disabling_turns_off_only_the_checked_tags(client):
 def test_bulk_deleting_needs_the_confirm_box(client):
     _register(client, username="tag39t", email="tag39t@example.org")
     (tag_a, tag_b) = _seed_tags(client, "甲", "乙")
-    library_id = _tag_library_id_from_settings(client.get("/settings").text)
+    library_id = _tag_library_id_from_settings(_tab(client, "tags"))
 
     refused = client.post(
         "/settings/tags/bulk",
@@ -387,7 +395,7 @@ def test_bulk_deleting_needs_the_confirm_box(client):
     )
     assert refused.status_code == 200
     assert "没法撤销" in refused.text
-    assert 'fw-bold">甲</span>' in client.get("/settings").text, "没勾确认却真删了"
+    assert 'fw-bold">甲</span>' in client.get("/settings?tab=tags").text, "没勾确认却真删了"
 
     done = client.post(
         "/settings/tags/bulk",
@@ -411,7 +419,7 @@ def test_bulk_action_silently_drops_tag_ids_from_another_library(client):
 
     _register(client, username="tag39w", email="tag39w@example.org")
     (mine,) = _seed_tags(client, "我的")
-    library_id = _tag_library_id_from_settings(client.get("/settings").text)
+    library_id = _tag_library_id_from_settings(_tab(client, "tags"))
 
     response = client.post(
         "/settings/tags/bulk",
@@ -456,7 +464,7 @@ def test_the_settings_page_itself_does_not_render_any_log_entries(client, tmp_pa
         [{"ts": "2026-01-01T00:00:00", "level": "INFO", "logger": "app", "msg": "hello-info-line"}],
     )
 
-    response = client.get("/settings")
+    response = client.get("/settings?tab=logs")
 
     assert response.status_code == 200
     assert 'id="log-entries-body"' in response.text
@@ -544,7 +552,7 @@ def test_toggle_then_set_default_then_delete_ai_profile(client):
         "/settings/ai-profiles/create",
         data={"provider": "openai_compat", "name": "toggle-me", "model": "gpt-4o-mini", "api_key": "sk-test"},
     )
-    index = client.get("/settings")
+    index = client.get("/settings?tab=ai")
     connection_id = _ai_profile_id_from_settings(index.text, "toggle-me")
 
     toggled = client.post(f"/settings/ai-profiles/{connection_id}/toggle", data={"enabled": "0"})
@@ -560,7 +568,7 @@ def test_toggle_then_set_default_then_delete_ai_profile(client):
 def test_ai_profile_mutations_reject_connection_of_source_credential_kind(client):
     _register(client, username="noa8", email="noa8@example.org")
     client.post("/settings/connections/create", data={"source": "crossref", "name": "not-an-ai-profile"})
-    index = client.get("/settings")
+    index = client.get("/settings?tab=sources")
     connection_id = _connection_id_from_settings(index.text, "not-an-ai-profile")
 
     response = client.post(
@@ -580,7 +588,7 @@ def test_ai_profile_mutations_reject_connection_of_source_credential_kind(client
 
 def _ai_card(html):
     # `id="ai"` 这个前缀也会命中 `id="ai-review"`，所以连 data-tab 一起当锚点。
-    return html[html.index('id="ai" data-tab="ai"') : html.index('id="intents"')]
+    return html[html.index('id="ai" data-tab="ai"') : html.index(PANE_END)]
 
 
 def _capturing_transport():
@@ -616,11 +624,11 @@ def test_a_failed_check_puts_a_dot_and_a_bang_on_the_check_icon(client):
             "api_key": "sk-1",
         },
     )
-    index = client.get("/settings")
+    index = client.get("/settings?tab=ai")
     connection_id = _ai_profile_id_from_settings(index.text, "连不上的")
 
     client.post(f"/settings/ai-profiles/{connection_id}/check")
-    card = _ai_card(client.get("/settings").text)
+    card = _ai_card(_tab(client, "ai"))
     icon = _mark_icon(card, "check")
 
     assert not _slot_is_hidden(icon, "settings-mark-dot")
@@ -640,9 +648,9 @@ def test_saving_an_edit_with_a_blank_api_key_leaves_the_key_alone(client):
         data={"provider": "openai_compat", "name": "甲", "model": "gpt-x", "api_key": "sk-first"},
     )
     client.post("/settings/intents/create", data={"name": "i", "question_text": "q"})
-    index = client.get("/settings")
+    index = client.get("/settings?tab=ai")
     connection_id = _ai_profile_id_from_settings(index.text, "甲")
-    intent_id = _intent_id_from_settings(index.text, "i")
+    intent_id = _intent_id_from_settings(_tab(client, "intents"), "i")
 
     seen, transport = _capturing_transport()
     client.app.dependency_overrides[ai_llm_transport_dependency] = lambda: transport
@@ -706,7 +714,7 @@ def test_create_intent_then_it_shows_in_the_list(client):
 def test_update_intent_changes_candidate_limit_and_lookback(client):
     _register(client, username="hank10", email="hank10@example.org")
     client.post("/settings/intents/create", data={"name": "update-me", "question_text": "q"})
-    index = client.get("/settings")
+    index = client.get("/settings?tab=intents")
     intent_id = _intent_id_from_settings(index.text, "update-me")
 
     response = client.post(
@@ -730,7 +738,7 @@ def test_update_intent_without_any_search_kind_is_rejected_and_changes_nothing(c
     字段没通过，所有字段都不改"。"""
     _register(client, username="hank11", email="hank11@example.org")
     client.post("/settings/intents/create", data={"name": "no-kind", "question_text": "q"})
-    index = client.get("/settings")
+    index = client.get("/settings?tab=intents")
     intent_id = _intent_id_from_settings(index.text, "no-kind")
 
     response = client.post(
@@ -740,7 +748,7 @@ def test_update_intent_without_any_search_kind_is_rejected_and_changes_nothing(c
     assert response.status_code == 200
     assert "不能是空的" in response.text
 
-    after = client.get("/settings")
+    after = client.get("/settings?tab=intents")
     assert "候选上限 10" not in after.text
     assert "回溯 3 天" not in after.text
     assert "q2" not in after.text
@@ -749,7 +757,7 @@ def test_update_intent_without_any_search_kind_is_rejected_and_changes_nothing(c
 def test_toggle_then_delete_intent(client):
     _register(client, username="ivy10", email="ivy10@example.org")
     client.post("/settings/intents/create", data={"name": "toggle-me", "question_text": "q"})
-    index = client.get("/settings")
+    index = client.get("/settings?tab=intents")
     intent_id = _intent_id_from_settings(index.text, "toggle-me")
 
     toggled = client.post(f"/settings/intents/{intent_id}/toggle", data={"enabled": "0"})
@@ -802,9 +810,9 @@ def _intent_with_ready_query(client, *, name, query="radar query"):
             "model": "gpt-4o-mini", "api_key": "sk-test",
         },
     )
-    index = client.get("/settings")
+    index = client.get("/settings?tab=intents")
     intent_id = _intent_id_from_settings(index.text, name)
-    connection_id = _ai_profile_id_from_settings(index.text, f"{name}-ai")
+    connection_id = _ai_profile_id_from_settings(_tab(client, "ai"), f"{name}-ai")
 
     client.app.dependency_overrides[ai_llm_transport_dependency] = lambda: _openai_transport(
         {"query": query, "rationale": "r"}
@@ -852,9 +860,9 @@ def test_compile_intent_query_route_succeeds_and_shows_query(client):
         "/settings/ai-profiles/create",
         data={"provider": "openai_compat", "name": "my-ai", "model": "gpt-4o-mini", "api_key": "sk-test"},
     )
-    index = client.get("/settings")
+    index = client.get("/settings?tab=intents")
     intent_id = _intent_id_from_settings(index.text, "compile-me")
-    connection_id = _ai_profile_id_from_settings(index.text, "my-ai")
+    connection_id = _ai_profile_id_from_settings(_tab(client, "ai"), "my-ai")
 
     client.app.dependency_overrides[ai_llm_transport_dependency] = lambda: _openai_transport(
         {"query": "crispr[tiab] AND base editing[tiab]", "rationale": "聚焦标题/摘要关键词"}
@@ -874,7 +882,7 @@ def test_upsert_then_delete_intent_schedule(client):
     # 靠精确匹配 `value="..."` 属性而不是裸子串来确认保存/删除生效。
     _register(client, username="pike10", email="pike10@example.org")
     client.post("/settings/intents/create", data={"name": "schedule-me", "question_text": "q"})
-    index = client.get("/settings")
+    index = client.get("/settings?tab=intents")
     intent_id = _intent_id_from_settings(index.text, "schedule-me")
 
     response = client.post(
@@ -923,7 +931,7 @@ def _add_tag(client, library_url, work_id, name) -> int:
     这里要验的就是设置页，顺手确认标签出现在设置页的勾选列表里。
     """
     client.post(f"{library_url}works/{work_id}/tags/add", data={"name": name})
-    return _tag_id_from_settings(client.get("/settings").text, name)
+    return _tag_id_from_settings(_tab(client, "tags"), name)
 
 
 def _tag_id_from_settings(html, name) -> int:
@@ -970,7 +978,7 @@ def test_propose_groups_shows_proposed_cluster(client):
     _pad_tag_pool(client, library_url, work_id, "prop")
     tag_a = _add_tag(client, library_url, work_id, "prop-a")
     tag_b = _add_tag(client, library_url, work_id, "prop-b")
-    library_id = _tag_library_id_from_settings(client.get("/settings").text)
+    library_id = _tag_library_id_from_settings(_tab(client, "tags"))
     _create_ai_profile(client)
 
     transport = _openai_transport({"clusters": [{"name": "grouped-tag", "tag_ids": [tag_a, tag_b]}]})
@@ -999,7 +1007,7 @@ def test_propose_simplify_shows_merge_and_disable_proposals(client):
     specific_a = _add_tag(client, library_url, work_id, "iranian-patients")
     specific_b = _add_tag(client, library_url, work_id, "patient-population")
     vague = _add_tag(client, library_url, work_id, "screening")
-    library_id = _tag_library_id_from_settings(client.get("/settings").text)
+    library_id = _tag_library_id_from_settings(_tab(client, "tags"))
     _create_ai_profile(client)
 
     transport = _openai_transport(
@@ -1039,7 +1047,7 @@ def test_confirming_a_merge_as_a_fragment_only_returns_the_tag_pool(client):
     library_url = _library_url(client)
     tag_a = _add_tag(client, library_url, work_id, "frag-a")
     tag_b = _add_tag(client, library_url, work_id, "frag-b")
-    library_id = _tag_library_id_from_settings(client.get("/settings").text)
+    library_id = _tag_library_id_from_settings(_tab(client, "tags"))
 
     response = client.post(
         "/settings/tags/merge",
@@ -1072,7 +1080,7 @@ def _template_ids(text: str) -> list[int]:
 def test_the_review_template_card_starts_empty_and_takes_a_new_section(client):
     _register(client, username="tpl1", email="tpl1@example.org")
 
-    page = client.get("/settings").text
+    page = client.get("/settings?tab=ai-review").text
     assert 'id="ai-review"' in page
     assert "还没有模板" in page
 
@@ -1100,7 +1108,7 @@ def test_compiling_a_description_fills_the_box_without_saving_it(client):
         "/settings/ai-review-templates",
         data={"name": "待编译", "description": "我想要一段速读"},
     )
-    template_id = _template_ids(client.get("/settings").text)[0]
+    template_id = _template_ids(_tab(client, "ai-review"))[0]
     client.app.dependency_overrides[ai_llm_transport_dependency] = lambda: _openai_transport(
         {"instruction": "用 3-5 句写一段速读，摘要里没有的不要编"}
     )
@@ -1117,7 +1125,7 @@ def test_compiling_a_description_fills_the_box_without_saving_it(client):
 
     assert response.status_code == 200
     assert response.json()["instruction"] == "用 3-5 句写一段速读，摘要里没有的不要编"
-    assert "用 3-5 句写一段速读" not in client.get("/settings").text
+    assert "用 3-5 句写一段速读" not in client.get("/settings?tab=ai-review").text
 
 
 def test_saving_an_edit_does_not_silently_disable_or_reorder(client):
@@ -1129,7 +1137,7 @@ def test_saving_an_edit_does_not_silently_disable_or_reorder(client):
     _register(client, username="tpl4b", email="tpl4b@example.org")
     for name in ("甲", "乙"):
         client.post("/settings/ai-review-templates", data={"name": name, "description": "人话"})
-    ids = _template_ids(client.get("/settings").text)
+    ids = _template_ids(_tab(client, "ai-review"))
 
     response = client.post(
         f"/settings/ai-review-templates/{ids[1]}",
@@ -1148,7 +1156,7 @@ def test_moving_a_template_changes_the_order_on_the_page(client):
     _register(client, username="tpl4c", email="tpl4c@example.org")
     for name in ("甲", "乙"):
         client.post("/settings/ai-review-templates", data={"name": name, "description": "人话"})
-    ids = _template_ids(client.get("/settings").text)
+    ids = _template_ids(_tab(client, "ai-review"))
 
     response = client.post(
         f"/settings/ai-review-templates/{ids[1]}/move",
@@ -1163,7 +1171,7 @@ def test_deleting_a_template_says_the_existing_sections_stay(client):
     """那些字可能是用户自己改过的——删模板不该把它们一起扔掉，而且得说清楚。"""
     _register(client, username="tpl5", email="tpl5@example.org")
     client.post("/settings/ai-review-templates", data={"name": "待删", "instruction": "x"})
-    template_id = _template_ids(client.get("/settings").text)[0]
+    template_id = _template_ids(_tab(client, "ai-review"))[0]
 
     response = client.post(
         f"/settings/ai-review-templates/{template_id}/delete", follow_redirects=True
@@ -1299,7 +1307,7 @@ def _make_token(client, name):
 
 
 def _extension_card(html):
-    return html[html.index('id="extension"') : html.index('data-tab="logs"')]
+    return html[html.index('id="extension"') : html.index(PANE_END)]
 
 
 def _mark_icon(card, panel):
@@ -1359,7 +1367,7 @@ def test_revoking_comes_back_to_the_extension_card(client):
 
 def _make_intent(client, name, question="一句问题"):
     client.post("/settings/intents/create", data={"name": name, "question_text": question})
-    return _intent_id_from_settings(client.get("/settings").text, name)
+    return _intent_id_from_settings(_tab(client, "intents"), name)
 
 
 def test_compiling_uses_the_default_ai_connection_when_none_is_given(client):
@@ -1395,10 +1403,10 @@ def test_compiling_uses_the_default_ai_connection_when_none_is_given(client):
 
 
 def _tag_groups_card(html):
-    """切到紧跟它的那张卡片（现在是浏览器扩展）。插新卡片时要跟着改。"""
+    """「标签分组」是标签库 tab 的最后一张卡片。"""
     return html[
         html.index('id="tag-groups"')
-        : html.index('id="extension" data-tab="extension"')
+        : html.index(PANE_END)
     ]
 
 
@@ -1421,18 +1429,18 @@ def _group_id_from_settings(html, name) -> int:
 
 def _make_group(client, library_id, name) -> int:
     client.post("/settings/tag-groups", data={"library_id": library_id, "name": name})
-    return _group_id_from_settings(client.get("/settings").text, name)
+    return _group_id_from_settings(_tab(client, "tags"), name)
 
 
 def _group_names(client):
-    card = _tag_groups_card(client.get("/settings").text)
+    card = _tag_groups_card(_tab(client, "tags"))
     return re.findall(r'fw-bold">([^<]+)</span>', card)
 
 
 def test_renaming_a_group(client):
     _register(client, username="grp07", email="grp07@example.org")
     _seed_tags(client, "甲")
-    library_id = _tag_library_id_from_settings(client.get("/settings").text)
+    library_id = _tag_library_id_from_settings(_tab(client, "tags"))
     group_id = _make_group(client, library_id, "物种")
 
     client.post(
@@ -1448,7 +1456,7 @@ def test_deleting_a_group_needs_the_confirm_box(client):
     个标签的组删掉之后要一个个点回去，没有哪个动作能把它变回来。"""
     _register(client, username="grp13", email="grp13@example.org")
     _seed_tags(client, "甲")
-    library_id = _tag_library_id_from_settings(client.get("/settings").text)
+    library_id = _tag_library_id_from_settings(_tab(client, "tags"))
     group_id = _make_group(client, library_id, "物种")
 
     response = client.post(
@@ -1468,7 +1476,7 @@ def test_deleting_a_group_keeps_the_tags_and_says_how_many_came_loose(client):
     那是用户判断自己删对没删对的唯一依据。"""
     _register(client, username="grp14", email="grp14@example.org")
     (tag_id,) = _seed_tags(client, "甲")
-    library_id = _tag_library_id_from_settings(client.get("/settings").text)
+    library_id = _tag_library_id_from_settings(_tab(client, "tags"))
     group_id = _make_group(client, library_id, "物种")
     client.post(
         f"/settings/tags/{tag_id}/groups",
@@ -1483,7 +1491,7 @@ def test_deleting_a_group_keeps_the_tags_and_says_how_many_came_loose(client):
 
     assert response.status_code == 303
     assert "notice=" in response.headers["location"]
-    page = client.get("/settings").text
+    page = client.get("/settings?tab=tags").text
     assert _tag_groups_card(page).count('fw-bold">') == 0
     # 标签本身还在，而且回到了未分组
     assert 'fw-bold">甲</span>' in _tags_card(page)
@@ -1508,7 +1516,7 @@ def test_the_two_kinds_of_proposal_post_to_different_routes(client):
     _pad_tag_pool(client, library_url, work_id, "kind")
     tag_a = _add_tag(client, library_url, work_id, "kind-a")
     tag_b = _add_tag(client, library_url, work_id, "kind-b")
-    library_id = _tag_library_id_from_settings(client.get("/settings").text)
+    library_id = _tag_library_id_from_settings(_tab(client, "tags"))
     _create_ai_profile(client)
 
     transport = _openai_transport({"clusters": [{"name": "一组", "tag_ids": [tag_a, tag_b]}]})
@@ -1542,7 +1550,7 @@ def test_applying_a_group_proposal_creates_the_group_and_returns_the_tag_pool(cl
     library_url = _library_url(client)
     tag_a = _add_tag(client, library_url, work_id, "apply-a")
     tag_b = _add_tag(client, library_url, work_id, "apply-b")
-    library_id = _tag_library_id_from_settings(client.get("/settings").text)
+    library_id = _tag_library_id_from_settings(_tab(client, "tags"))
 
     response = client.post(
         "/settings/tag-groups/apply",
@@ -1555,7 +1563,7 @@ def test_applying_a_group_proposal_creates_the_group_and_returns_the_tag_pool(cl
     )
 
     assert response.status_code == 200
-    assert '<div id="tag-pool">' in response.text
+    assert '<div id="tag-pool"' in response.text
     assert "<html" not in response.text
     # 两个标签都进了那个新组
     assert response.text.count("· 物种") == 2
@@ -1585,11 +1593,11 @@ def test_disabling_a_tag_keeps_it_on_this_card_so_you_can_enable_it_back(client)
     """
     _register(client, username="tgl02", email="tgl02@example.org")
     (tag_id,) = _seed_tags(client, "甲")
-    library_id = _tag_library_id_from_settings(client.get("/settings").text)
+    library_id = _tag_library_id_from_settings(_tab(client, "tags"))
 
     _disable_tag(client, library_id, tag_id)
 
-    card = _tags_card(client.get("/settings").text)
+    card = _tags_card(_tab(client, "tags"))
     assert 'fw-bold">甲</span>' in card          # 还在
     row = _tag_row(card, tag_id)
     assert "settings-state-dot is-off" in row    # 红点
@@ -1598,7 +1606,7 @@ def test_disabling_a_tag_keeps_it_on_this_card_so_you_can_enable_it_back(client)
     client.post(
         f"/settings/tags/{tag_id}/toggle", data={"library_id": library_id, "enabled": "1"}
     )
-    assert "settings-state-dot is-on" in _tag_row(_tags_card(client.get("/settings").text), tag_id)
+    assert "settings-state-dot is-on" in _tag_row(_tags_card(_tab(client, "tags")), tag_id)
 
 
 def test_disabling_a_group_disables_the_tags_in_it_and_says_how_many(client):
@@ -1610,7 +1618,7 @@ def test_disabling_a_group_disables_the_tags_in_it_and_says_how_many(client):
     """
     _register(client, username="tgl06", email="tgl06@example.org")
     (tag_id,) = _seed_tags(client, "甲")
-    library_id = _tag_library_id_from_settings(client.get("/settings").text)
+    library_id = _tag_library_id_from_settings(_tab(client, "tags"))
     group_id = _make_group(client, library_id, "物种")
     _put_in_group_via_settings(client, library_id, tag_id, group_id)
 
@@ -1632,7 +1640,7 @@ def test_a_tag_outside_the_group_is_not_touched_by_the_group_toggle(client):
     """★★ 单向：组上的动作只碰**它自己的**成员，组外的标签一个都别动。"""
     _register(client, username="tgl06c", email="tgl06c@example.org")
     inside, outside = _seed_tags(client, "组里的", "组外的")
-    library_id = _tag_library_id_from_settings(client.get("/settings").text)
+    library_id = _tag_library_id_from_settings(_tab(client, "tags"))
     group_id = _make_group(client, library_id, "物种")
     _put_in_group_via_settings(client, library_id, inside, group_id)
 
@@ -1668,7 +1676,7 @@ def test_unchecking_everything_really_empties_the_group(client):
     """
     _register(client, username="mem03", email="mem03@example.org")
     (tag_id,) = _seed_tags(client, "甲")
-    library_id = _tag_library_id_from_settings(client.get("/settings").text)
+    library_id = _tag_library_id_from_settings(_tab(client, "tags"))
     group_id = _make_group(client, library_id, "物种")
     client.post(
         f"/settings/tags/{tag_id}/groups",
@@ -1680,7 +1688,7 @@ def test_unchecking_everything_really_empties_the_group(client):
         data={"library_id": library_id, "name": "物种", "members_submitted": "1"},
     )
 
-    assert "（0 个标签）" in _group_row(_tag_groups_card(client.get("/settings").text), group_id)
+    assert "（0 个标签）" in _group_row(_tag_groups_card(_tab(client, "tags")), group_id)
 
 
 def test_renaming_without_the_members_marker_leaves_the_members_alone(client):
@@ -1692,7 +1700,7 @@ def test_renaming_without_the_members_marker_leaves_the_members_alone(client):
     """
     _register(client, username="mem04", email="mem04@example.org")
     (tag_id,) = _seed_tags(client, "甲")
-    library_id = _tag_library_id_from_settings(client.get("/settings").text)
+    library_id = _tag_library_id_from_settings(_tab(client, "tags"))
     group_id = _make_group(client, library_id, "物种")
     client.post(
         f"/settings/tags/{tag_id}/groups",
@@ -1703,7 +1711,7 @@ def test_renaming_without_the_members_marker_leaves_the_members_alone(client):
         f"/settings/tag-groups/{group_id}", data={"library_id": library_id, "name": "改个名"}
     )
 
-    page = client.get("/settings").text
+    page = client.get("/settings?tab=tags").text
     row = _group_row(_tag_groups_card(page), group_id)
     assert "改个名" in row
     assert "（1 个标签）" in row          # 成员一个没动
@@ -1717,7 +1725,7 @@ def test_editing_one_group_does_not_empty_another(client):
     """
     _register(client, username="mem05", email="mem05@example.org")
     in_a, in_b = _seed_tags(client, "甲", "乙")
-    library_id = _tag_library_id_from_settings(client.get("/settings").text)
+    library_id = _tag_library_id_from_settings(_tab(client, "tags"))
     group_a = _make_group(client, library_id, "A 组")
     group_b = _make_group(client, library_id, "B 组")
     client.post(
@@ -1738,7 +1746,7 @@ def test_editing_one_group_does_not_empty_another(client):
         },
     )
 
-    card = _tag_groups_card(client.get("/settings").text)
+    card = _tag_groups_card(_tab(client, "tags"))
     assert "（1 个标签）" in _group_row(card, group_a)
     assert "（1 个标签）" in _group_row(card, group_b)    # B 组没被洗掉
 
@@ -1763,12 +1771,12 @@ def test_replaying_a_stale_toggle_request_twice_lands_on_the_same_state(client):
         "/settings/ai-profiles/create",
         data={"provider": "openai_compat", "name": "stale-me", "model": "m", "api_key": "sk-test"},
     )
-    profile_id = _ai_profile_id_from_settings(client.get("/settings").text, "stale-me")
+    profile_id = _ai_profile_id_from_settings(_tab(client, "ai"), "stale-me")
 
     def row_now():
         # `_row_of` 是写死 `/settings/connections/` 的（那是凭据卡片的），
         # 这里按 AI 连接自己那一行的 id 切。
-        card = _ai_card(client.get("/settings").text)
+        card = _ai_card(_tab(client, "ai"))
         i = card.index(f"/settings/ai-profiles/{profile_id}/")
         start = card.rfind('<div class="list-group-item">', 0, i)
         nxt = card.find('<div class="list-group-item">', i)
@@ -1794,15 +1802,15 @@ def _card_between(html, start_id, end_marker):
 
 
 def _naming_card(html):
-    return _card_between(html, "naming", 'id="mail"')
+    return _card_between(html, "naming", PANE_END)
 
 
 def _mail_card(html):
-    return _card_between(html, "mail", 'id="proxy"')
+    return _card_between(html, "mail", PANE_END)
 
 
 def _proxy_card(html):
-    return _card_between(html, "proxy", 'id="sources"')
+    return _card_between(html, "proxy", PANE_END)
 
 
 # ── §39.I 第 10 张：邮件发送改成「列表 + 单选生效」（2026-10-23）──────────────
@@ -1830,7 +1838,7 @@ def _make_mail(client, name, host, **extra):
     }
     data.update(extra)
     client.post("/settings/mail-profiles", data=data)
-    return _mail_id_from_settings(client.get("/settings").text, name)
+    return _mail_id_from_settings(_tab(client, "mail"), name)
 
 
 def _mail_id_from_settings(html, name):
@@ -1860,12 +1868,12 @@ def test_the_first_mail_profile_becomes_the_active_one(client):
     """★ 只配一个邮箱的人加完就该能发信，不该再点一次「设为生效」。"""
     _register(client, username="ml3", email="ml3@example.org")
     first = _make_mail(client, "甲", "smtp.a.example")
-    card = _mail_card(client.get("/settings").text)
+    card = _mail_card(_tab(client, "mail"))
     assert "生效的是「甲」" in card
     assert _star_is_hidden(_mail_row_of(card, first)) is False
 
     second = _make_mail(client, "乙", "smtp.b.example")
-    card = _mail_card(client.get("/settings").text)
+    card = _mail_card(_tab(client, "mail"))
     assert "生效的是「甲」" in card, "第二条不该抢生效"
     assert _star_is_hidden(_mail_row_of(card, second)) is True
 
@@ -1880,7 +1888,7 @@ def test_saving_an_edit_with_a_blank_password_keeps_the_stored_one(client):
     """
     _register(client, username="ml11", email="ml11@example.org")
     profile_id = _make_mail(client, "甲", "smtp.a.example", password="first-secret")
-    assert "已存，留空就是不改" in _mail_row_of(_mail_card(client.get("/settings").text), profile_id)
+    assert "已存，留空就是不改" in _mail_row_of(_mail_card(_tab(client, "mail")), profile_id)
 
     client.post(
         f"/settings/mail-profiles/{profile_id}/update",
@@ -1890,7 +1898,7 @@ def test_saving_an_edit_with_a_blank_password_keeps_the_stored_one(client):
             "security": "starttls", "password": "",
         },
     )
-    row = _mail_row_of(_mail_card(client.get("/settings").text), profile_id)
+    row = _mail_row_of(_mail_card(_tab(client, "mail")), profile_id)
     assert "已存，留空就是不改" in row, "改个端口把密码弄丢了"
     assert "2525" in row
 
@@ -1905,13 +1913,13 @@ def test_clearing_the_password_is_its_own_button_not_an_empty_box(client):
     """
     _register(client, username="ml12", email="ml12@example.org")
     profile_id = _make_mail(client, "甲", "smtp.a.example", password="to-be-cleared")
-    row = _mail_row_of(_mail_card(client.get("/settings").text), profile_id)
+    row = _mail_row_of(_mail_card(_tab(client, "mail")), profile_id)
     assert f'formaction="/settings/mail-profiles/{profile_id}/clear-password"' in row
     i = row.index(f"/settings/mail-profiles/{profile_id}/clear-password")
     assert "formnovalidate" in row[row.rfind("<button", 0, i) : i]
 
     client.post(f"/settings/mail-profiles/{profile_id}/clear-password")
-    row = _mail_row_of(_mail_card(client.get("/settings").text), profile_id)
+    row = _mail_row_of(_mail_card(_tab(client, "mail")), profile_id)
     assert "已存，留空就是不改" not in row
     # 清掉之后那个按钮也跟着消失（没有密码可清了）
     assert "clear-password" not in row
@@ -1922,7 +1930,7 @@ def test_the_password_is_never_rendered_into_the_page(client):
     拿到它。所以整页里不该出现那个字符串，而且那个框的 value 是空的。"""
     _register(client, username="ml13", email="ml13@example.org")
     profile_id = _make_mail(client, "甲", "smtp.a.example", password="super-secret-pw")
-    page = client.get("/settings").text
+    page = client.get("/settings?tab=mail").text
     assert "super-secret-pw" not in page
     row = _mail_row_of(_mail_card(page), profile_id)
     i = row.index('name="password"')
@@ -1940,7 +1948,7 @@ def test_a_failed_test_comes_back_with_the_reason_not_a_500(client):
     response = client.post(f"/settings/mail-profiles/{profile_id}/test", follow_redirects=False)
     assert response.status_code == 303
     assert "error=" in response.headers["location"]
-    row = _mail_row_of(_mail_card(client.get("/settings").text), profile_id)
+    row = _mail_row_of(_mail_card(_tab(client, "mail")), profile_id)
     # ✓ 那个标记上：圆点亮着（测过了）+ `!`（没通）
     assert _slot_is_hidden(_mark_icon(row, "check"), "settings-mark-dot") is False
     assert _slot_is_hidden(_mark_icon(row, "check"), "settings-mark-warn") is False
@@ -1961,7 +1969,7 @@ PROXY_A = "http://proxy.library.aaa.edu/login?url=$@"
 
 def _make_proxy(client, name, template):
     client.post("/settings/proxies", data={"name": name, "template": template})
-    return _proxy_id_from_settings(client.get("/settings").text, name)
+    return _proxy_id_from_settings(_tab(client, "proxy"), name)
 
 
 def _proxy_id_from_settings(html, name):
@@ -1990,7 +1998,7 @@ def test_the_first_proxy_becomes_the_active_one(client):
     而他压根不知道还有这一步（页面上那条代理看着就是配好了的）。"""
     _register(client, username="prx40", email="prx40@example.org")
     pid = _make_proxy(client, "甲校", PROXY_A)
-    row = _proxy_row_of(_proxy_card(client.get("/settings").text), pid)
+    row = _proxy_row_of(_proxy_card(_tab(client, "proxy")), pid)
     assert "settings-mark-flag" in row
     assert not _star_is_hidden(row)
 
@@ -2010,7 +2018,7 @@ def test_a_proxy_address_without_the_placeholder_is_rejected_and_keeps_the_panel
     assert "error=" in location
     assert "edit=proxy-new" in location
     assert location.endswith("#proxy")
-    assert "甲校" not in _proxy_card(client.get("/settings").text)
+    assert "甲校" not in _proxy_card(_tab(client, "proxy"))
 
 
 def test_the_institution_list_is_fetched_on_demand_not_rendered_into_the_page(client):
@@ -2019,7 +2027,7 @@ def test_the_institution_list_is_fetched_on_demand_not_rendered_into_the_page(cl
     走 `GET /settings/proxies/search`。
     """
     _register(client, username="prx48", email="prx48@example.org")
-    html = client.get("/settings").text
+    html = client.get("/settings?tab=proxy").text
     assert "Vanderbilt University" not in html
     assert 'class="proxy-pick"' not in html
     assert "1002" in _proxy_card(html)               # 气泡里那句"清单有 N 所"
@@ -2139,23 +2147,23 @@ def test_another_accounts_records_are_not_found(client):
     naming = _make_naming(client, "甲", PATTERN_A)
     source = _make_source(client, "crossref", "别人的凭据")
     _create_ai_profile(client, name="别人的AI")
-    ai = _ai_profile_id_from_settings(client.get("/settings").text, "别人的AI")
+    ai = _ai_profile_id_from_settings(_tab(client, "ai"), "别人的AI")
     intent = _make_intent(client, "别人的意图")
     client.post("/settings/ai-review-templates", data={"name": "我的点评", "instruction": "x"})
-    review = _template_ids(client.get("/settings").text)[0]
+    review = _template_ids(_tab(client, "ai-review"))[0]
     client.post("/settings/ai-tag-templates", data={"name": "我的标签模板", "instruction": "x"})
     tag_template = _tag_template_ids(client, "owner9")[0]
     mail = _make_mail(client, "甲邮", "smtp.example.org")
     proxy = _make_proxy(client, "甲校", "https://ezproxy.example.edu/login?url=$@")
     _seed_tags(client, "secret-tag")
-    html = client.get("/settings").text
+    html = _tab(client, "tags")
     library_id = _tag_library_id_from_settings(html)
     tag = _tag_id_from_settings(html, "secret-tag")
     group = _make_group(client, library_id, "别人的组")
     client.post("/logout")
 
     _register(client, username="intruder9", email="intruder9@example.org")
-    mine = _tag_library_id_from_settings(client.get("/settings").text)
+    mine = _tag_library_id_from_settings(_tab(client, "tags"))
 
     off = {"enabled": "0"}
     attempts = [
@@ -2209,7 +2217,7 @@ def test_another_accounts_records_are_not_found(client):
     assert client.get(f"/settings?tag_library_id={foreign}").status_code == 404
     response = client.post("/settings/tag-groups", data={"library_id": foreign, "name": "x"})
     assert response.status_code == 404
-    assert "secret-tag" not in client.get("/settings").text
+    assert "secret-tag" not in client.get("/settings?tab=tags").text
 
 
 def test_merge_tags_rejects_tag_id_from_another_library(client):
@@ -2226,7 +2234,7 @@ def test_merge_tags_rejects_tag_id_from_another_library(client):
 
     _register(client, username="smerge4", email="smerge4@example.org")
     _import_one(client)
-    library_id = _tag_library_id_from_settings(client.get("/settings").text)
+    library_id = _tag_library_id_from_settings(_tab(client, "tags"))
 
     response = client.post(
         "/settings/tags/merge",
@@ -2246,7 +2254,7 @@ def test_get_settings_rejects_a_tag_library_of_another_account(client):
     _register(client, username="peeklib1", email="peeklib1@example.org")
     work_id = _import_one(client)
     _add_tag(client, _library_url(client), work_id, "secret-tag")
-    other_library_id = _tag_library_id_from_settings(client.get("/settings").text)
+    other_library_id = _tag_library_id_from_settings(_tab(client, "tags"))
     client.post("/logout")
 
     _register(client, username="peeklib2", email="peeklib2@example.org")
@@ -2266,3 +2274,50 @@ def test_one_account_does_not_see_another_accounts_rename(client):
     _register(client, username="rn10", email="rn10@example.org")
 
     assert client.get(RENAME_PROGRESS_URL).json() == {"running": False, "text": ""}
+
+
+# ── 一次一个 tab ──────────────────────────────────────────────────────────
+
+
+def test_only_the_active_tab_is_rendered_and_a_post_lands_back_on_it(client):
+    _register(client, username="tabs1", email="tabs1@example.org")
+
+    first = client.get("/settings").text
+    assert 'id="ai" data-tab="ai"' in first
+    assert first.count('data-tab="') == 1 and 'href="#all"' not in first
+
+    saved = client.post("/settings/citation-style", data={"style": "apa"}, follow_redirects=False)
+    assert saved.headers["location"] == "/settings?tab=citation#citation"
+    failed = client.post("/settings/naming-templates/rename-existing")
+    assert 'id="naming" data-tab="naming"' in failed.text and "要先勾上确认" in failed.text
+    assert failed.text.count('data-tab="') == 1
+
+
+def test_tag_library_shows_50_at_a_time_and_keeps_the_view_after_a_post(client):
+    _register(client, username="tabs2", email="tabs2@example.org")
+    work_id = _import_one(client)
+    library_url = _library_url(client)
+    names = [f"bulk-{n:03d}" for n in range(55)]
+    for name in names:
+        client.post(f"{library_url}works/{work_id}/tags/add", data={"name": name})
+    ids = [_tag_id_from_settings(_tab(client, "tags", f"&tag_q={name}"), name) for name in names]
+    library_id = _tag_library_id_from_settings(_tab(client, "tags"))
+
+    page = _tab(client, "tags")
+    assert page.count('id="tag-row-') == 50 and "再显示 50 个" in page and "还有 5 个没显示" in page
+    assert _tab(client, "tags", "&tags_shown=100").count('id="tag-row-') == 55
+    found = _tab(client, "tags", "&tag_q=BULK-054")
+    assert found.count('id="tag-row-') == 1 and f'id="tag-row-{ids[54]}"' in found
+
+    # 合并目标要能选到没显示出来的标签
+    merging = _tab(client, "tags", f"&edit=tag-merge-{ids[0]}")
+    assert f'<option value="{ids[54]}">' in merging
+
+    response = client.post(
+        f"/settings/tags/{ids[54]}/toggle",
+        data={"library_id": library_id, "enabled": "0", "tag_q": "bulk-05", "tags_shown": "100"},
+    )
+    assert "tab=tags" in str(response.url) and "tag_q=bulk-05" in str(response.url)
+    assert "tags_shown=100" in str(response.url)
+    assert response.text.count('id="tag-row-') == 5 and "已停用" in response.text
+

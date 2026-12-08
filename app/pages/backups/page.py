@@ -1,4 +1,7 @@
-"""`/backups`：创建备份、备份记录（下载 / 查看口令 / 删除）、导入。"""
+"""设置页的「备份与迁移」tab（`/backups`）：创建备份、备份记录（下载 / 查看口令 / 删除）、导入。
+
+不进顶部导航；外框和左菜单用 `app/shell/settings_tabs` + `settings_layout.html`。
+"""
 
 from __future__ import annotations
 
@@ -8,14 +11,14 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from app.shell import backups as service
 from app.shell.deps import current_account, db
 from app.shell.migration import AccountScopeError, MigrationError
-from app.shell.registry import NavItem
+from app.shell.settings_tabs import menu_context
 from app.shell.templating import templates
 from caps.sealedstream import SealedStreamError
 from domain.accounts import AccountDTO
 from domain.backups import BackupNotFound, RevealLocked, get_record, list_records, note_download
 
 router = APIRouter()
-nav = NavItem(key="backups", label="备份与迁移", path="/backups", icon="download", order=40)
+nav = None  # 设置页里的一个 tab，不单独进导航
 
 TIER_LABELS = {
     "settings": "设置（AI 连接、推送、模板、研究意图、定时任务）",
@@ -26,7 +29,7 @@ TIER_LABELS = {
 
 def _render(request: Request, session, account: AccountDTO, **extra) -> HTMLResponse:
     context = {
-        "active_nav": "backups", "records": list_records(session, account_id=account.id),
+        **menu_context("backups"), "records": list_records(session, account_id=account.id),
         "tier_labels": TIER_LABELS, "uploads": service.list_uploads(account.id),
         "created": None, "revealed": None, "message": None, "error": None,
         "preview": None, "retry_token": "", "imported_parts": set(),

@@ -60,8 +60,10 @@ _require_attachment_in_library 同一类问题，必须在页面层补
 
 from __future__ import annotations
 
+import re
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
@@ -84,6 +86,13 @@ from app.shell.deps import (
 )
 from app.shell.deps import log_file as log_file_dependency
 from app.shell.registry import NavItem
+from app.shell.settings_tabs import (
+    ANCHOR_TABS,
+    DEFAULT_SETTINGS_TAB,
+    SETTINGS_TAB_IDS,
+    menu_context,
+    tab_url,
+)
 from app.shell.tagcolors import TAG_COLOR_LABELS, TAG_COLOR_PALETTE, tag_color_class
 from app.shell.templating import local_time, templates
 from app.shell.tenant import each_library
@@ -299,7 +308,6 @@ from features.tag_grouping import (
     JOB_KIND_PROPOSE,
     MIN_POOL_FOR_GROUPING,
     TagGroupingError,
-    TagSimplifyProposal,
     apply_tag_groups,
     enqueue_propose,
     merge_tags,
@@ -342,68 +350,32 @@ INTENT_SEARCH_KIND_LABELS = {
 #: 时就把漏写的那一个拦住，不用等到有人手动点开设置页才发现。
 assert set(INTENT_SEARCH_KIND_LABELS) == SEARCH_KINDS, "INTENT_SEARCH_KIND_LABELS 和 SEARCH_KINDS 不同步"
 
-#: 左边那份菜单，**也是"这一页一共有哪几块"的唯一依据**。
-#:
-#: 每一项的 id 同时是三样东西，这不是巧合：
-#:   ① 卡片的 `id=`（没有 JS 时 `#<id>` 就是滚过去的锚点）
-#:   ② 卡片的 `data-tab=`（有 JS 时按它决定显示哪一块）
-#:   ③ 各处重定向带的 `anchor=`（`_back_to_settings(anchor="mail")`）
-#: tab 切换就是靠 URL 的 `#片段` 做的，所以"操作完回到那张卡片"和"操作完回到
-#: 那个 tab"本来就是一件事——没有另造一套状态，也没有第二份"我在哪一块"。
-#:
-#: 分组只是为了让菜单扫得过来（11 项平铺太长）。**分组和卡片在 DOM 里的先后
-#: 无关**：菜单是独立一份列表，想怎么排就怎么排，不用搬卡片。
-SETTINGS_TAB_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
-    (
-        "AI",
-        (
-            ("ai", "AI 模型连接"),
-            # 2026-11-10 改名"AI 模板"：这一项下面现在挂两张卡片——
-            # `id="ai-review"`（点评模板，tab id 没跟着改，一大批 anchor/
-            # 测试/路由都认它，改 tab id 的代价远大于只改菜单显示文字）和
-            # `id="ai-tag-templates"`（标签模板，新）。和下面"标签库"同一个
-            # "一个 tab 挂多张卡片"的做法。
-            ("ai-review", "AI 模板"),
-            # 「标签分组」那张卡片也挂在这一项下面（它的 data-tab 也是
-            # "tags"）——两张卡片是同一件事的两半，而且共用同一个"操作哪个
-            # 库"的作用域。一个 tab 可以有不止一张卡片：显隐是按 data-tab
-            # 的值来的，不是一项一张。
-            ("tags", "标签库"),
-            ("intents", "研究意图"),
-        ),
-    ),
-    (
-        "取全文",
-        (
-            ("extension", "浏览器扩展"),
-            ("proxy", "机构代理"),
-            ("sources", "数据源凭据"),
-        ),
-    ),
-    (
-        "文献",
-        (
-            ("citation", "引用样式"),
-            ("naming", "附件命名"),
-        ),
-    ),
-    (
-        "其他",
-        (
-            ("mail", "邮件发送"),
-            ("telegram", "推送与 Telegram"),
-            ("logs", "日志"),
-        ),
-    ),
-)
+#: 标签库一次画多少行；「再显示 50 个」每次加这么多。
+TAGS_STEP = 50
 
-#: 扁平的 id 清单。模板和测试都用它核对"菜单项和卡片一一对得上"。
-SETTINGS_TAB_IDS: tuple[str, ...] = tuple(
-    tab_id for _, tabs in SETTINGS_TAB_GROUPS for tab_id, _ in tabs
-)
 
-#: 没指定的时候进哪一块。= 菜单第一项（排在最前面的就是最常改的那几个）。
-DEFAULT_SETTINGS_TAB = SETTINGS_TAB_IDS[0]
+@dataclass(frozen=True)
+class TagView:
+    """标签库现在看的是哪一段（搜索词 + 画几行）。表单带着它走，操作完回到同一个样子。"""
+
+    q: str = ""
+    shown: int = TAGS_STEP
+
+    def params(self) -> dict[str, str]:
+        out = {}
+        if self.q:
+            out["tag_q"] = self.q
+        if self.shown > TAGS_STEP:
+            out["tags_shown"] = str(self.shown)
+        return out
+
+
+def _tag_view(q: str, shown: int) -> TagView:
+    return TagView(q=q.strip(), shown=max(shown, TAGS_STEP))
+
+
+def tag_view_form(tag_q: str = Form(""), tags_shown: int = Form(TAGS_STEP)) -> TagView:
+    return _tag_view(tag_q, tags_shown)
 
 
 def _require_source_credential_owned(session, account_id: int, connection_id: int) -> ConnectionDTO:
@@ -501,42 +473,35 @@ def _require_intent_owned(session, account_id: int, intent_id: int) -> IntentDTO
 def _back_to_settings(
     error: str | None = None,
     *,
+    anchor: str,
     notice: str | None = None,
     tag_library_id: int | None = None,
     edit_panel: str | None = None,
-    anchor: str | None = None,
+    view: TagView | None = None,
 ) -> RedirectResponse:
     """回设置页。
 
-    `anchor` = 回到哪一块（= `SETTINGS_TAB_IDS` 里的一个 id）。**每条路由都要
-    带**：设置页是左菜单 + tab，不带的话用户每存一次都被扔回默认那一块。值从
-    路由自己的路径前缀来（`/settings/ai-profiles/...` → `ai`），有一条测试钉住
-    "这个文件里出现的每个 anchor 都是菜单上真有的那几个"。
+    `anchor` = 回到哪张卡片（`ANCHOR_TABS` 里的一个）。它同时决定回到哪个 tab
+    （`?tab=`）——设置页一次只渲染一个 tab。
 
-    `tag_library_id` 是给「标签」那一块用的：它是设置页上唯一一块**库级**的内容
-    （标签池本身就是库内范围，见下面 `_require_own_library`），操作完要回到同一
-    个库，而不是弹回默认库。
+    `tag_library_id` / `view` 是给「标签库」那个 tab 用的：操作完要回到同一个库、
+    同一个搜索词和显示行数。
     """
-    url = "/settings"
-    params = {}
+    params = {"tab": ANCHOR_TABS[anchor]}
     if error:
         params["error"] = error
     if notice:
         params["notice"] = notice
     if tag_library_id is not None:
         params["tag_library_id"] = str(tag_library_id)
-    # 存失败了要让那一块**继续展开着**，不然用户填的东西连错在哪都看不见
-    # （错误提示在页面顶部，而那张卡片在中间）。
-    #
-    # 值是那一块的 DOM id（`tpl-edit-3` / `tok-new`），**不是某张卡片自己的
-    # 记录 id**——所以 9 张卡片共用这一个参数，加一张卡片不用在这里加一行。
+    if view is not None:
+        params.update(view.params())
+    # 存失败了要让那一块**继续展开着**，不然用户填的东西连错在哪都看不见。
+    # 值是那一块的 DOM id（`tpl-edit-3` / `tok-new`），不是某张卡片自己的记录 id。
     if edit_panel:
         params["edit"] = edit_panel
-    if params:
-        url += "?" + "&".join(f"{key}={quote(value)}" for key, value in params.items())
-    if anchor:
-        url += f"#{anchor}"
-    return RedirectResponse(url, status_code=303)
+    query = "&".join(f"{key}={quote(value)}" for key, value in params.items())
+    return RedirectResponse(f"/settings?{query}#{anchor}", status_code=303)
 
 
 def _require_own_library(session, account_id: int, library_id: int) -> int:
@@ -623,223 +588,253 @@ def _tag_palette() -> list[tuple[str, str]]:
     return [(name, TAG_COLOR_LABELS.get(name, name)) for name in TAG_COLOR_PALETTE]
 
 
-def _settings_context(
-    *,
-    session,
-    account: AccountDTO,
-    error: str | None,
-    notice: str | None,
-    log_min_level: str | None,
-    log_search: str | None,
-    new_api_token: str | None = None,
-    tag_library_id: int | None = None,
-    tag_proposals: tuple = (),
-    tag_proposal_kind: str | None = None,
-    tag_proposal_error: str | None = None,
-    tag_simplify_proposal: TagSimplifyProposal | None = None,
-    tag_simplify_error: str | None = None,
-    review_proposal: dict | None = None,
-    tag_template_proposal: dict | None = None,
-    edit_panel: str | None = None,
-) -> dict:
-    """设置页的整份上下文。
+def _visible_tags(tags: list, view: TagView, edit_panel: str | None) -> tuple[list, int]:
+    """这一次画哪几行标签，以及还有几个没画。正在展开面板的那个标签永远画出来。"""
+    needle = view.q.casefold()
+    matched = [t for t in tags if needle in t.name.casefold()] if needle else tags
+    shown = matched[: view.shown]
+    hidden = len(matched) - len(shown)
+    target = re.fullmatch(r"tag-(?:color|group|merge|del)-(\d+)", edit_panel or "")
+    if target:
+        wanted = int(target.group(1))
+        if all(t.id != wanted for t in shown):
+            shown = [*shown, *(t for t in tags if t.id == wanted)]
+    return shown, hidden
 
-    抽出来是因为"生成扩展令牌"那条路由**不能重定向**：明文令牌只在创建那一次
-    存在（库里只有哈希），走 `?notice=<明文>` 会把它写进浏览器历史和服务端访问
-    日志。所以那条路由直接渲染这一页并把明文塞进 `new_api_token`，代价是刷新会
-    重发表单（会多发一个令牌，但那是用户自己点的，且可以单独吊销）。
-    """
-    libraries, tag_library_id = _pick_tag_library(session, account.id, tag_library_id)
+
+def _tag_pool_context(session, library_id: int | None, view: TagView, edit_panel: str | None) -> dict:
+    """标签池（+ 分组卡片）要的东西。整页和「确认合并」回的那个片段共用。"""
     tags = (
-        list_tags(session, library_id=tag_library_id, include_disabled=True)
-        if tag_library_id is not None
+        list_tags(session, library_id=library_id, include_disabled=True)
+        if library_id is not None
         else []
     )
-    # 一条查询数全部标签，不是逐个标签查——标签多的库（几百条）逐个查会让这整页
-    # 变成几百次往返，是真实撞到的卡顿（不是预防性优化），见 count_works_by_tag。
-    tag_counts = count_works_by_tag(session, library_id=tag_library_id) if tag_library_id is not None else {}
-    # 每个标签现在显示成什么颜色（自定义优先，否则按名字 hash）+ 可选的调色板。
-    # 和文献库页侧栏用的是 `app/shell/tagcolors` 同一份规则——不然这边选的色
-    # 那边显示不出来。
-    tag_color_classes = {tag.id: tag_color_class(tag.name, tag.color) for tag in tags}
+    visible, hidden = _visible_tags(tags, view, edit_panel)
+    # 一条查询数全部标签，不是逐个标签查，见 count_works_by_tag。
+    counts = count_works_by_tag(session, library_id=library_id) if library_id is not None else {}
+    view_query = urlencode(view.params())
+    return {
+        "tag_library_id": library_id,
+        "tags": tags,
+        "visible_tags": visible,
+        "hidden_tag_count": hidden,
+        "tags_step": TAGS_STEP,
+        "tag_q": view.q,
+        "tags_shown": view.shown,
+        "tag_view_query": f"&{view_query}" if view_query else "",
+        "tag_counts": counts,
+        # 和文献库页侧栏用同一份配色规则（`app/shell/tagcolors`）。
+        "tag_color_classes": {tag.id: tag_color_class(tag.name, tag.color) for tag in tags},
+        "tag_palette": _tag_palette(),
+        "edit_panel": edit_panel,
+        **_tag_group_context(session, library_id, tags),
+    }
 
-    # 整页渲染时重新接上"最近一次 AI 提案"——理由见 `_recent_propose_job_ids`
-    # 的 docstring（排队之后那个 job id 只活在浏览器内存里，刷新页面就丢了，
-    # 表现成"提交了却看不到结果"）。
-    recent_propose_job_ids = (
-        _recent_propose_job_ids(session, account_id=account.id, library_id=tag_library_id)
-        if tag_library_id is not None
-        else {}
-    )
 
-    # AI 标签语言是**账号级**的（和下面那个库级的标签池不一样）：它约束的是
-    # "以后 AI 产出的标签用什么语言"，跨库共用一个答案。
-    current_tag_language = tag_language(session, account.id)
+# 每个 tab 一个取数函数：**只查自己这一块要的东西**。
+
+
+def _ai_tab(session, account: AccountDTO, opts: dict) -> dict:
+    return {
+        "ai_profiles": list_ai_profiles(session, account_id=account.id),
+        "ai_providers": sorted(PROVIDERS),
+    }
+
+
+def _ai_review_tab(session, account: AccountDTO, opts: dict) -> dict:
     review_templates = list_review_templates(session, account_id=account.id)
     tag_templates = list_tag_templates(session, account_id=account.id)
-
-    current_style = resolve_citation_style(session, account_id=account.id)
-    naming_templates = list_naming_templates(session, account_id=account.id)
-    proxies = list_proxies(session, account.id)
-    active = active_proxy(session, account.id)
-    connections = list_source_credentials(session, account_id=account.id)
-    ai_profiles = list_ai_profiles(session, account_id=account.id)
-    intents = list_intents(session, account_id=account.id)
-    intent_latest_versions = {}
-    for intent in intents:
-        versions = list_intent_versions(session, intent.id)
-        intent_latest_versions[intent.id] = versions[0] if versions else None
-    intent_schedules = {
-        schedule.target_id: schedule
-        for schedule in list_schedules(session, account_id=account.id)
-        if schedule.target_kind == INTENT_SCHEDULE_TARGET_KIND
-    }
-    #: 每条意图最近一次「去发现」跑成什么样。2026-11-02 从首页搬过来的
-    #: （`app/pages/home/` 整个删了，用户：「去掉首页」）——这是那张页面上
-    #: **唯一一样设置页没有的信息**，不搬过来删页就是净损失（③.4 同一条教训：
-    #: 删页之前先把页上独有的信息搬走）。
-    #: 逐条查而不是一条 IN：意图数量级和 AI 连接一样小（个位数），和上面
-    #: `intent_latest_versions` 同一个权衡。
-    intent_latest_runs = {}
-    for intent in intents:
-        runs = list_discovery_runs(session, intent_id=intent.id, limit=1)
-        intent_latest_runs[intent.id] = runs[0] if runs else None
-    # ★ 整页上下文**不读日志文件**。原来每次渲染设置页都要把整份 app.log
-    # 解析一遍（`list_entries` 是读完全文再倒序切片的），哪怕根本没人看这张
-    # 卡片——用户的原话是"直接显示日志非常的啥……会显著拖慢 loading"。
-    # 现在日志条目走 `GET /settings/logs/fragment`，只在用户展开那张卡片时拉。
-    log_min_level = log_min_level or None
-    log_search = log_search or None
     return {
-            "active_nav": "settings",
-            # 左边那份菜单 + 默认进哪一块。模板只读它，不自己列卡片名字——
-            # 列两份的话加一张卡片只会改到一处，于是那张卡片在菜单上不存在。
-            "settings_tab_groups": SETTINGS_TAB_GROUPS,
-            "default_settings_tab": DEFAULT_SETTINGS_TAB,
-            "styles": sorted(list_styles()),
-            "current_style": current_style,
-            "naming_templates": naming_templates,
-            # 生效的那一条（= 上传时真正会用的）。0 = 一条都没有 / 都没生效，
-            # 那就是"保留原始文件名"。模板拿它和 row.id 比来决定 ★ 画在哪行。
-            "active_naming_id": next((row.id for row in naming_templates if row.is_active), 0),
-            # 每条模板在一条**固定的假记录**上渲染出来是什么样（`preview_naming`）。
-            # 用假数据是因为用户填模板时手上没有文献，而且一条固定示例让几条
-            # 模板的效果可以横着比。
-            "naming_previews": {row.id: preview_naming(row.pattern) for row in naming_templates},
-            # 占位名 → 一句人话。**清单只有一处定义**（`caps/bibformats`），
-            # 页面不自己抄一份——抄了就会和上传时真能填出来的那些漂。
-            "naming_key_hints": NAMING_KEY_HINTS,
-            # 「重整已有附件」那一行。轮询接口读的是同一个函数，见它的 docstring。
-            "naming_rename": _naming_rename_status(session, account.id),
-            "proxies": proxies,
-            # 生效的那条（= 取件真正会用的）。0 = 一条都没有，模板拿它和
-            # `proxy.id` 比来决定 ★ 画在哪一行。
-            "active_proxy_id": active.id if active else 0,
-            # 地址模板埋在 config 这个自由 dict 里，统一经 `proxy_template_of`
-            # 取出来，模板那边不碰 config 的结构。
-            "proxy_templates": {row.id: proxy_template_of(row) for row in proxies},
-            "proxy_status": proxy_test_status(session, account.id),
-            "institution_total": institution_count(),
-            **_mail_context(session, account.id),
-            **_telegram_bot_context(session, account.id),
-            "connections": connections,
-            # ★ 模板按这份表渲染下拉框 + 每条连接该显示哪个字段标签——
-            # `SourceSpec` 是"这个来源长什么样"唯一的住处，模板不自己判断
-            # "这个 source 该填哪个框"（原来是硬编码 `if source == 'crossref'`
-            # 的二选一，加 NIH RePORTER 就撑不住了）。
-            "source_specs": list_source_specs(),
-            "source_spec_by_key": {spec.key: spec for spec in list_source_specs()},
-            "ai_profiles": ai_profiles,
-            "ai_providers": sorted(PROVIDERS),
-            "intents": intents,
-            "intent_latest_versions": intent_latest_versions,
-            "intent_schedules": intent_schedules,
-            "intent_latest_runs": intent_latest_runs,
-            #: 复选框渲染顺序固定（不是 `sorted(SEARCH_KINDS)` 的集合随机
-            #: 顺序）——"文献"排第一，是绝大多数意图都会勾的那个。
-            "intent_search_kind_options": [
-                (kind, INTENT_SEARCH_KIND_LABELS[kind]) for kind in ("literature", "grant")
-            ],
-            "error": error,
-            "notice": notice,
-            "log_levels": LOG_LEVELS,
-            "log_min_level": log_min_level or "",
-            "log_search": log_search or "",
-            "api_tokens": list_api_tokens(session, account_id=account.id),
-            "new_api_token": new_api_token,
-            "libraries": libraries,
-            "tag_library_id": tag_library_id,
-            "tags": tags,
-            "tag_counts": tag_counts,
-            **_tag_group_context(session, tag_library_id, tags),
-        "tag_color_classes": tag_color_classes,
-        "tag_language": current_tag_language,
-        # AI 刚编译出来的那份要求（**没落库**）。模板行按 template_id 认领它，
-        # 填进输入框等用户确认——`template_id=0` 是"新建"那一行。只有没 JS 的
-        # 那条路会用到它（有 JS 的话 fetch 回来直接填框，不重渲染整页）。
-        "review_proposal": review_proposal,
+        # AI 刚编译出来的那份要求（**没落库**）。只有没 JS 的那条路会用到它。
+        "review_proposal": opts.get("review_proposal"),
         "review_templates": review_templates,
-        # 「这段要求是 AI 写的吗 / 描述后来改过吗」——判定在 domain 一处定义，
-        # 模板只读结果（见 domain/ai_reviews.instruction_is_stale 的 docstring）。
+        # 「这段要求是 AI 写的吗 / 描述后来改过吗」——判定在 domain 一处定义。
         "review_ai_written": {t.id: instruction_is_ai_written(t) for t in review_templates},
         "review_stale": {t.id: instruction_is_stale(t) for t in review_templates},
-        # 哪一块内嵌编辑面板一开始就是展开的（值 = 那一块的 DOM id）。有 JS
-        # 时「编辑」/「＋」自己开关，这个值只为**没有 JS**那条路和"存失败了
-        # 重新渲染"服务。整页**一次只开一块**，所以它是一个值而不是一个集合。
-        "edit_panel": edit_panel,
         "review_template_max": MAX_REVIEW_TEMPLATES,
         "review_selected_count": sum(1 for t in review_templates if t.enabled),
-        # AI 标签模板——理由同上面那组 review_*，供 `ai-tag-templates` 卡片用。
-        "tag_template_proposal": tag_template_proposal,
+        "tag_template_proposal": opts.get("tag_template_proposal"),
         "tag_templates": tag_templates,
         "tag_template_ai_written": {t.id: tag_instruction_is_ai_written(t) for t in tag_templates},
         "tag_template_stale": {t.id: tag_instruction_is_stale(t) for t in tag_templates},
         "tag_template_max": MAX_TAG_TEMPLATES,
         "tag_template_selected_count": sum(1 for t in tag_templates if t.enabled),
-        "tag_language_labels": TAG_LANGUAGE_LABELS,
-        "tag_palette": _tag_palette(),
-            "tags_by_id": {tag.id: tag for tag in tags},
-            "tag_proposals": tag_proposals,
-            "tag_proposal_kind": tag_proposal_kind,
-            # 提案失败的话写在那一块自己身上，不写页面顶部的全局横幅——
-            # 标签卡片在页面中间，滚回去看一条横幅没道理。
-            "tag_proposal_error": tag_proposal_error,
-            # 「AI 精简」是单独一种提案形状（合并簇 + 停用列表混在一起），
-            # 不复用上面那三个 tag_proposal* 键——理由见
-            # `propose_tag_simplify_route` 的 docstring。
-            "tag_simplify_proposal": tag_simplify_proposal,
-            "tag_simplify_error": tag_simplify_error,
-            "recent_propose_job_ids": recent_propose_job_ids,
     }
+
+
+def _tags_tab(session, account: AccountDTO, opts: dict) -> dict:
+    libraries, library_id = _pick_tag_library(session, account.id, opts.get("tag_library_id"))
+    return {
+        "libraries": libraries,
+        **_tag_pool_context(session, library_id, opts["view"], opts.get("edit_panel")),
+        # AI 标签语言是**账号级**的：跨库共用一个答案。
+        "tag_language": tag_language(session, account.id),
+        "tag_language_labels": TAG_LANGUAGE_LABELS,
+        # 整页渲染时重新接上"最近一次 AI 提案"，见 `_recent_propose_job_ids`。
+        "recent_propose_job_ids": (
+            _recent_propose_job_ids(session, account_id=account.id, library_id=library_id)
+            if library_id is not None
+            else {}
+        ),
+    }
+
+
+def _intents_tab(session, account: AccountDTO, opts: dict) -> dict:
+    intents = list_intents(session, account_id=account.id)
+    # 逐条查：意图数量级是个位数。
+    latest_versions, latest_runs = {}, {}
+    for intent in intents:
+        versions = list_intent_versions(session, intent.id)
+        latest_versions[intent.id] = versions[0] if versions else None
+        runs = list_discovery_runs(session, intent_id=intent.id, limit=1)
+        latest_runs[intent.id] = runs[0] if runs else None
+    return {
+        "intents": intents,
+        "intent_latest_versions": latest_versions,
+        "intent_latest_runs": latest_runs,
+        "intent_schedules": {
+            schedule.target_id: schedule
+            for schedule in list_schedules(session, account_id=account.id)
+            if schedule.target_kind == INTENT_SCHEDULE_TARGET_KIND
+        },
+        # 复选框顺序固定——"文献"排第一。
+        "intent_search_kind_options": [
+            (kind, INTENT_SEARCH_KIND_LABELS[kind]) for kind in ("literature", "grant")
+        ],
+        "push_targets": [(row.id, row.name) for row in list_push_targets(session, account.id)],
+        "intent_routes": {
+            intent.id: set(list_intent_destination_ids(session, intent.id)) for intent in intents
+        },
+    }
+
+
+def _extension_tab(session, account: AccountDTO, opts: dict) -> dict:
+    return {
+        "api_tokens": list_api_tokens(session, account_id=account.id),
+        "new_api_token": opts.get("new_api_token"),
+    }
+
+
+def _proxy_tab(session, account: AccountDTO, opts: dict) -> dict:
+    proxies = list_proxies(session, account.id)
+    active = active_proxy(session, account.id)
+    return {
+        "proxies": proxies,
+        # 生效的那条（= 取件真正会用的）。0 = 一条都没有。
+        "active_proxy_id": active.id if active else 0,
+        "proxy_templates": {row.id: proxy_template_of(row) for row in proxies},
+        "proxy_status": proxy_test_status(session, account.id),
+        "institution_total": institution_count(),
+    }
+
+
+def _sources_tab(session, account: AccountDTO, opts: dict) -> dict:
+    return {
+        "connections": list_source_credentials(session, account_id=account.id),
+        # `SourceSpec` 是"这个来源长什么样"唯一的住处。
+        "source_specs": list_source_specs(),
+        "source_spec_by_key": {spec.key: spec for spec in list_source_specs()},
+    }
+
+
+def _citation_tab(session, account: AccountDTO, opts: dict) -> dict:
+    return {
+        "styles": sorted(list_styles()),
+        "current_style": resolve_citation_style(session, account_id=account.id),
+    }
+
+
+def _naming_tab(session, account: AccountDTO, opts: dict) -> dict:
+    rows = list_naming_templates(session, account_id=account.id)
+    return {
+        "naming_templates": rows,
+        # 生效的那一条。0 = 保留原始文件名。
+        "active_naming_id": next((row.id for row in rows if row.is_active), 0),
+        "naming_previews": {row.id: preview_naming(row.pattern) for row in rows},
+        # 占位清单只有一处定义（`caps/bibformats`）。
+        "naming_key_hints": NAMING_KEY_HINTS,
+        "naming_rename": _naming_rename_status(session, account.id),
+    }
+
+
+def _logs_tab(session, account: AccountDTO, opts: dict) -> dict:
+    # ★ **不读日志文件**：条目走 `GET /settings/logs/fragment`，展开才拉。
+    return {"log_levels": LOG_LEVELS}
+
+
+_TAB_CONTEXTS = {
+    "ai": _ai_tab,
+    "ai-review": _ai_review_tab,
+    "tags": _tags_tab,
+    "intents": _intents_tab,
+    "extension": _extension_tab,
+    "proxy": _proxy_tab,
+    "sources": _sources_tab,
+    "citation": _citation_tab,
+    "naming": _naming_tab,
+    "mail": lambda session, account, opts: _mail_context(session, account.id),
+    "telegram": lambda session, account, opts: _telegram_bot_context(session, account.id),
+    "logs": _logs_tab,
+}
+assert set(_TAB_CONTEXTS) | {"backups"} == set(SETTINGS_TAB_IDS), "tab 清单和取数函数不同步"
+
+
+def _render_settings(
+    request: Request,
+    session,
+    account: AccountDTO,
+    tab: str,
+    *,
+    error: str | None = None,
+    notice: str | None = None,
+    edit_panel: str | None = None,
+    **opts,
+) -> HTMLResponse:
+    """渲染设置页的**一个** tab。
+
+    有几条路由不能重定向（扩展令牌的明文、AI 编译出来的提案都只存在这一次），
+    它们直接调这里，指明自己是哪个 tab。
+    """
+    opts.setdefault("view", TagView())
+    return templates.TemplateResponse(
+        request,
+        "settings/index.html",
+        {
+            **menu_context(tab),
+            "error": error,
+            "notice": notice,
+            # 哪一块内嵌编辑面板一开始就是展开的（值 = 那一块的 DOM id）。
+            "edit_panel": edit_panel,
+            **_TAB_CONTEXTS[tab](session, account, {**opts, "edit_panel": edit_panel}),
+        },
+    )
 
 
 @router.get("/settings", response_class=HTMLResponse)
 def settings_view(
     request: Request,
+    tab: str | None = None,
     error: str | None = None,
     notice: str | None = None,
-    log_min_level: str | None = None,
-    log_search: str | None = None,
     tag_library_id: int | None = None,
+    tag_q: str = "",
+    tags_shown: int = TAGS_STEP,
     edit: str | None = None,
     account: AccountDTO | None = Depends(current_account),
     session=Depends(db),
 ):
     if account is None:
         return RedirectResponse("/login", status_code=303)
-    return templates.TemplateResponse(
-        request,
-        "settings/index.html",
-        _settings_context(
-            session=session,
-            account=account,
-            error=error,
-            notice=notice,
-            log_min_level=log_min_level,
-            log_search=log_search,
-            tag_library_id=tag_library_id,
-            edit_panel=edit,
-        ),
+    if tab is None and tag_library_id is not None:
+        tab = "tags"
+    if tab not in SETTINGS_TAB_IDS:
+        tab = DEFAULT_SETTINGS_TAB
+    if tab not in _TAB_CONTEXTS:          # 别的页面模块渲染的 tab（备份与迁移）
+        return RedirectResponse(tab_url(tab), status_code=303)
+    return _render_settings(
+        request, session, account, tab,
+        error=error, notice=notice, edit_panel=edit,
+        tag_library_id=tag_library_id, view=_tag_view(tag_q, tags_shown),
     )
 
 
@@ -859,18 +854,10 @@ def create_extension_token_route(
         return RedirectResponse("/login", status_code=303)
     _, plaintext = create_api_token(session, account.id, name=name.strip() or "浏览器扩展")
     session.commit()
-    return templates.TemplateResponse(
-        request,
-        "settings/index.html",
-        _settings_context(
-            session=session,
-            account=account,
-            error=None,
-            notice="令牌已生成。**现在就复制**——离开这一页之后就看不到了。",
-            log_min_level=None,
-            log_search=None,
-            new_api_token=plaintext,
-        ),
+    return _render_settings(
+        request, session, account, "extension",
+        notice="令牌已生成。**现在就复制**——离开这一页之后就看不到了。",
+        new_api_token=plaintext,
     )
 
 
@@ -1131,11 +1118,6 @@ def _telegram_bot_context(session, account_id: int) -> dict:
         ],
         "tgbot": bot,
         "tg_rows": [(row, row.id == bot.destination_id) for row in destinations],
-        "push_targets": [(row.id, row.name) for row in list_push_targets(session, account_id)],
-        "intent_routes": {
-            intent.id: set(list_intent_destination_ids(session, intent.id))
-            for intent in list_intents(session, account_id=account_id)
-        },
         "tgbot_destinations": [
             (row.id, row.name, str(row.config.get("chat_id") or "")) for row in destinations
         ],
@@ -2480,21 +2462,14 @@ def compile_review_template_route(
                 {"instruction": instruction, "error": error},
                 status_code=200 if instruction else 400,
             )
-        return templates.TemplateResponse(
-            request,
-            "settings/index.html",
-            _settings_context(
-                session=session,
-                account=account,
-                error=error,
-                notice=None if error else "AI 写好了要求——看一眼，改也行，然后点保存",
-                log_min_level=None,
-                log_search=None,
-                review_proposal=(
-                    None
-                    if error
-                    else {"template_id": template_id, "name": name, "instruction": instruction}
-                ),
+        return _render_settings(
+            request, session, account, "ai-review",
+            error=error,
+            notice=None if error else "AI 写好了要求——看一眼，改也行，然后点保存",
+            review_proposal=(
+                None
+                if error
+                else {"template_id": template_id, "name": name, "instruction": instruction}
             ),
         )
 
@@ -2694,21 +2669,14 @@ def compile_tag_template_route(
                 {"instruction": instruction, "error": error},
                 status_code=200 if instruction else 400,
             )
-        return templates.TemplateResponse(
-            request,
-            "settings/index.html",
-            _settings_context(
-                session=session,
-                account=account,
-                error=error,
-                notice=None if error else "AI 写好了要求——看一眼，改也行，然后点保存",
-                log_min_level=None,
-                log_search=None,
-                tag_template_proposal=(
-                    None
-                    if error
-                    else {"template_id": template_id, "name": name, "instruction": instruction}
-                ),
+        return _render_settings(
+            request, session, account, "ai-review",
+            error=error,
+            notice=None if error else "AI 写好了要求——看一眼，改也行，然后点保存",
+            tag_template_proposal=(
+                None
+                if error
+                else {"template_id": template_id, "name": name, "instruction": instruction}
             ),
         )
 
@@ -2823,6 +2791,7 @@ def delete_tag_template_route(
 def set_tag_language_route(
     language: str = Form(""),
     tag_library_id: int | None = Form(None),
+    view: TagView = Depends(tag_view_form),
     account: AccountDTO | None = Depends(current_account),
     session=Depends(db),
 ):
@@ -2837,12 +2806,12 @@ def set_tag_language_route(
     try:
         value = set_tag_language(session, account_id=account.id, language=language)
     except ValueError as exc:
-        return _back_to_settings(str(exc), tag_library_id=tag_library_id, anchor="tags")
+        return _back_to_settings(str(exc), tag_library_id=tag_library_id, anchor="tags", view=view)
     session.commit()
     return _back_to_settings(
         notice=f"AI 标签语言已设为「{TAG_LANGUAGE_LABELS[value]}」",
         tag_library_id=tag_library_id,
-        anchor="tags",
+        anchor="tags", view=view,
     )
 
 
@@ -2858,28 +2827,15 @@ def set_tag_language_route(
 _SKIP_RENDER_ACK = HTMLResponse("", status_code=200)
 
 
-def _tag_pool_fragment(request: Request, session, library_id: int) -> HTMLResponse:
+def _tag_pool_fragment(request: Request, session, library_id: int, view: TagView) -> HTMLResponse:
     """合并完之后的标签池那一块（名字/篇数/颜色都变了）。
 
     **只回这一块**：AI 提案不落库，整页重渲染会把用户手里那份提案弄丢；而剩下
     的几条建议不需要重算（提案之间互斥，合掉一组不会让别的组失效）。
+    搜索词和显示行数跟页面上现在的一样。
     """
-    tags = list_tags(session, library_id=library_id, include_disabled=True)
     return templates.TemplateResponse(
-        request,
-        "settings/_tag_pool.html",
-        {
-            "tag_library_id": library_id,
-            "tags": tags,
-            "tag_counts": count_works_by_tag(session, library_id=library_id),
-            "tag_color_classes": {tag.id: tag_color_class(tag.name, tag.color) for tag in tags},
-            "tag_palette": _tag_palette(),
-            **_tag_group_context(session, library_id, tags),
-            # 合并完所有面板都该是收着的，显式传 None 而不是靠 Jinja 的
-            # Undefined 去和字符串比（那个也是 False，但不写出来下一个人看不出
-            # 这是想好的还是漏的）。
-            "edit_panel": None,
-        },
+        request, "settings/_tag_pool.html", _tag_pool_context(session, library_id, view, None)
     )
 
 
@@ -2891,6 +2847,7 @@ def merge_tags_route(
     target_name: str = Form(""),
     fragment: bool = Form(False),
     skip_render: bool = Form(False),
+    view: TagView = Depends(tag_view_form),
     account: AccountDTO | None = Depends(current_account),
     session=Depends(db),
 ):
@@ -2915,7 +2872,7 @@ def merge_tags_route(
     def failed(message: str):
         if fragment:
             return HTMLResponse(message, status_code=400)
-        return _back_to_settings(message, tag_library_id=library_id, anchor="tags")
+        return _back_to_settings(message, tag_library_id=library_id, anchor="tags", view=view)
 
     if len(set(tag_ids)) < 2 or not target_name.strip():
         return failed("合并标签至少需要选 2 个不同的标签，并填写合并后的标签名")
@@ -2933,9 +2890,9 @@ def merge_tags_route(
     if fragment:
         if skip_render:
             return _SKIP_RENDER_ACK
-        return _tag_pool_fragment(request, session, library_id)
+        return _tag_pool_fragment(request, session, library_id, view)
     return _back_to_settings(
-        notice=f"已合并成标签「{target_name.strip()}」", tag_library_id=library_id, anchor="tags"
+        notice=f"已合并成标签「{target_name.strip()}」", tag_library_id=library_id, anchor="tags", view=view
     )
 
 
@@ -3105,11 +3062,9 @@ def _enqueue_tag_proposal(
     # 没有 JS 的话排队之后没法轮询——没法做得比"告诉用户去哪儿看"更好，
     # 老实说清楚就是了，不假装整页刷新能等到结果。
     notice = None if error else f"{kind_label}已经提交到后台，跑完之后刷新这个页面就能看到结果"
-    context = _settings_context(
-        session=session, account=account, error=error, notice=notice,
-        log_min_level=None, log_search=None, tag_library_id=library_id,
+    return _render_settings(
+        request, session, account, "tags", error=error, notice=notice, tag_library_id=library_id,
     )
-    return templates.TemplateResponse(request, "settings/index.html", context)
 
 
 @router.post("/settings/tags/propose-groups", response_class=HTMLResponse)
@@ -3270,6 +3225,7 @@ def _require_own_group(session, account_id: int, library_id: int, group_id: int)
 def create_tag_group_route(
     library_id: int = Form(...),
     name: str = Form(""),
+    view: TagView = Depends(tag_view_form),
     account: AccountDTO | None = Depends(current_account),
     session=Depends(db),
 ):
@@ -3280,11 +3236,11 @@ def create_tag_group_route(
         group = create_tag_group(session, library_id=library_id, name=name)
     except ValueError as exc:
         return _back_to_settings(
-            str(exc), tag_library_id=library_id, edit_panel="grp-edit-0", anchor="tag-groups"
+            str(exc), tag_library_id=library_id, edit_panel="grp-edit-0", anchor="tag-groups", view=view
         )
     session.commit()
     return _back_to_settings(
-        notice=f"加了分组「{group.name}」", tag_library_id=library_id, anchor="tag-groups"
+        notice=f"加了分组「{group.name}」", tag_library_id=library_id, anchor="tag-groups", view=view
     )
 
 
@@ -3298,6 +3254,7 @@ def apply_tag_group_route(
     tag_ids: list[int] = Form([]),
     target_name: str = Form(""),
     fragment: bool = Form(False),
+    view: TagView = Depends(tag_view_form),
     account: AccountDTO | None = Depends(current_account),
     session=Depends(db),
 ):
@@ -3314,7 +3271,7 @@ def apply_tag_group_route(
     def failed(message: str):
         if fragment:
             return HTMLResponse(message, status_code=400)
-        return _back_to_settings(message, tag_library_id=library_id, anchor="tags")
+        return _back_to_settings(message, tag_library_id=library_id, anchor="tags", view=view)
 
     try:
         group = apply_tag_groups(
@@ -3324,11 +3281,11 @@ def apply_tag_group_route(
         return failed(str(error_detail))
     session.commit()
     if fragment:
-        return _tag_pool_fragment(request, session, library_id)
+        return _tag_pool_fragment(request, session, library_id, view)
     return _back_to_settings(
         notice=f"这 {len(set(tag_ids))} 个标签放进了分组「{group.name}」",
         tag_library_id=library_id,
-        anchor="tag-groups",
+        anchor="tag-groups", view=view,
     )
 
 
@@ -3339,6 +3296,7 @@ def update_tag_group_route(
     name: str = Form(""),
     tag_ids: list[int] = Form([]),
     members_submitted: bool = Form(False),
+    view: TagView = Depends(tag_view_form),
     account: AccountDTO | None = Depends(current_account),
     session=Depends(db),
 ):
@@ -3365,7 +3323,7 @@ def update_tag_group_route(
             str(exc),
             tag_library_id=library_id,
             edit_panel=f"grp-edit-{group_id}",
-            anchor="tag-groups",
+            anchor="tag-groups", view=view,
         )
 
     moved = added = removed = 0
@@ -3377,7 +3335,7 @@ def update_tag_group_route(
                 str(exc),
                 tag_library_id=library_id,
                 edit_panel=f"grp-edit-{group_id}",
-                anchor="tag-groups",
+                anchor="tag-groups", view=view,
             )
         moved = added + removed
 
@@ -3386,7 +3344,7 @@ def update_tag_group_route(
     return _back_to_settings(
         notice=f"存好了：分组「{group.name}」{tail}",
         tag_library_id=library_id,
-        anchor="tag-groups",
+        anchor="tag-groups", view=view,
     )
 
 
@@ -3395,6 +3353,7 @@ def toggle_tag_group_route(
     group_id: int,
     library_id: int = Form(...),
     enabled: bool = Form(...),
+    view: TagView = Depends(tag_view_form),
     account: AccountDTO | None = Depends(current_account),
     session=Depends(db),
 ):
@@ -3420,7 +3379,7 @@ def toggle_tag_group_route(
     return _back_to_settings(
         notice=f"分组「{group.name}」已{word}{tail}",
         tag_library_id=library_id,
-        anchor="tag-groups",
+        anchor="tag-groups", view=view,
     )
 
 
@@ -3429,6 +3388,7 @@ def move_tag_group_route(
     group_id: int,
     library_id: int = Form(...),
     direction: str = Form(""),
+    view: TagView = Depends(tag_view_form),
     account: AccountDTO | None = Depends(current_account),
     session=Depends(db),
 ):
@@ -3439,9 +3399,9 @@ def move_tag_group_route(
     try:
         move_tag_group(session, group_id, direction=direction)
     except ValueError as exc:
-        return _back_to_settings(str(exc), tag_library_id=library_id, anchor="tag-groups")
+        return _back_to_settings(str(exc), tag_library_id=library_id, anchor="tag-groups", view=view)
     session.commit()
-    return _back_to_settings(tag_library_id=library_id, anchor="tag-groups")
+    return _back_to_settings(tag_library_id=library_id, anchor="tag-groups", view=view)
 
 
 @router.post("/settings/tag-groups/{group_id}/delete")
@@ -3449,6 +3409,7 @@ def delete_tag_group_route(
     group_id: int,
     library_id: int = Form(...),
     confirm: bool = Form(False),
+    view: TagView = Depends(tag_view_form),
     account: AccountDTO | None = Depends(current_account),
     session=Depends(db),
 ):
@@ -3466,14 +3427,14 @@ def delete_tag_group_route(
             "删分组得勾上那个确认框——组里标签的归属没法一键恢复",
             tag_library_id=library_id,
             edit_panel=f"grp-del-{group_id}",
-            anchor="tag-groups",
+            anchor="tag-groups", view=view,
         )
     orphaned = delete_tag_group(session, group_id)
     session.commit()
     return _back_to_settings(
         notice=f"删了分组「{group.name}」，{orphaned} 个标签回到未分组（标签本身没动）",
         tag_library_id=library_id,
-        anchor="tag-groups",
+        anchor="tag-groups", view=view,
     )
 
 
@@ -3482,6 +3443,7 @@ def set_tag_groups_route(
     tag_id: int,
     library_id: int = Form(...),
     group_ids: list[int] = Form([]),
+    view: TagView = Depends(tag_view_form),
     account: AccountDTO | None = Depends(current_account),
     session=Depends(db),
 ):
@@ -3511,7 +3473,7 @@ def set_tag_groups_route(
     try:
         set_tag_groups(session, tag_id, group_ids=[g.id for g in groups])
     except (TagGroupNotFound, TagNotFound, ValueError) as exc:
-        return _back_to_settings(str(exc), tag_library_id=library_id, anchor="tags")
+        return _back_to_settings(str(exc), tag_library_id=library_id, anchor="tags", view=view)
     session.commit()
     # 拼提示用的是上面**已经查过**的那几行，不再查一遍。
     where = (
@@ -3520,7 +3482,7 @@ def set_tag_groups_route(
         else "，现在在 " + "、".join(f"「{g.name}」" for g in groups)
     )
     return _back_to_settings(
-        notice=f"「{tag.name}」的分组改好了{where}", tag_library_id=library_id, anchor="tags"
+        notice=f"「{tag.name}」的分组改好了{where}", tag_library_id=library_id, anchor="tags", view=view
     )
 
 
@@ -3530,6 +3492,7 @@ def merge_tag_into_route(
     library_id: int = Form(...),
     into_tag_id: int = Form(...),
     target_name: str = Form(""),
+    view: TagView = Depends(tag_view_form),
     account: AccountDTO | None = Depends(current_account),
     session=Depends(db),
 ):
@@ -3563,7 +3526,7 @@ def merge_tag_into_route(
     if tag_id == into_tag_id:
         return _back_to_settings(
             "合并到自己没有意义——选一个别的标签",
-            tag_library_id=library_id, edit_panel=panel, anchor="tags",
+            tag_library_id=library_id, edit_panel=panel, anchor="tags", view=view,
         )
 
     name = target_name.strip() or tags[into_tag_id].name
@@ -3577,13 +3540,13 @@ def merge_tag_into_route(
         )
     except (TagNotFound, TagGroupingError, ValueError) as error_detail:
         return _back_to_settings(
-            str(error_detail), tag_library_id=library_id, edit_panel=panel, anchor="tags"
+            str(error_detail), tag_library_id=library_id, edit_panel=panel, anchor="tags", view=view
         )
     session.commit()
     return _back_to_settings(
         notice=f"已把「{tags[tag_id].name}」并进「{name}」",
         tag_library_id=library_id,
-        anchor="tags",
+        anchor="tags", view=view,
     )
 
 
@@ -3592,6 +3555,7 @@ def delete_tag_route(
     tag_id: int,
     library_id: int = Form(...),
     confirm: bool = Form(False),
+    view: TagView = Depends(tag_view_form),
     account: AccountDTO | None = Depends(current_account),
     session=Depends(db),
 ):
@@ -3620,7 +3584,7 @@ def delete_tag_route(
     if not confirm:
         return _back_to_settings(
             "删标签没法撤销——要勾上那个确认框才会真删",
-            tag_library_id=library_id, edit_panel=panel, anchor="tags",
+            tag_library_id=library_id, edit_panel=panel, anchor="tags", view=view,
         )
 
     name = tags[tag_id].name
@@ -3630,7 +3594,7 @@ def delete_tag_route(
     return _back_to_settings(
         notice=f"标签「{name}」删掉了（从 {used} 篇文献上摘掉了它）",
         tag_library_id=library_id,
-        anchor="tags",
+        anchor="tags", view=view,
     )
 
 
@@ -3642,6 +3606,7 @@ def toggle_tag_route(
     enabled: bool = Form(...),
     fragment: bool = Form(False),
     skip_render: bool = Form(False),
+    view: TagView = Depends(tag_view_form),
     account: AccountDTO | None = Depends(current_account),
     session=Depends(db),
 ):
@@ -3687,12 +3652,12 @@ def toggle_tag_route(
     if fragment:
         if skip_render:
             return _SKIP_RENDER_ACK
-        return _tag_pool_fragment(request, session, library_id)
+        return _tag_pool_fragment(request, session, library_id, view)
     word = "启用" if enabled else "停用"
     return _back_to_settings(
         notice=f"标签「{tag.name}」已{word}",
         tag_library_id=library_id,
-        anchor="tags",
+        anchor="tags", view=view,
     )
 
 
@@ -3702,6 +3667,7 @@ def bulk_tag_action_route(
     tag_ids: list[int] = Form([]),
     action: str = Form(...),
     confirm: bool = Form(False),
+    view: TagView = Depends(tag_view_form),
     account: AccountDTO | None = Depends(current_account),
     session=Depends(db),
 ):
@@ -3724,7 +3690,7 @@ def bulk_tag_action_route(
     picked = [tag_id for tag_id in tag_ids if tag_id in tags]
     if not picked:
         return _back_to_settings(
-            "先勾选至少一个标签", tag_library_id=library_id, anchor="tags",
+            "先勾选至少一个标签", tag_library_id=library_id, anchor="tags", view=view,
         )
 
     if action == "disable":
@@ -3734,14 +3700,14 @@ def bulk_tag_action_route(
         return _back_to_settings(
             notice=f"已停用 {len(picked)} 个标签",
             tag_library_id=library_id,
-            anchor="tags",
+            anchor="tags", view=view,
         )
 
     if action == "delete":
         if not confirm:
             return _back_to_settings(
                 "删标签没法撤销——要勾上那个确认框才会真删",
-                tag_library_id=library_id, anchor="tags",
+                tag_library_id=library_id, anchor="tags", view=view,
             )
         used_total = 0
         for tag_id in picked:
@@ -3751,7 +3717,7 @@ def bulk_tag_action_route(
         return _back_to_settings(
             notice=f"删掉了 {len(picked)} 个标签（从总共 {used_total} 篇文献上摘掉了关联）",
             tag_library_id=library_id,
-            anchor="tags",
+            anchor="tags", view=view,
         )
 
     raise HTTPException(status_code=400, detail=f"不认识的批量操作：{action!r}")
@@ -3762,6 +3728,7 @@ def set_tag_color_route(
     tag_id: int,
     library_id: int = Form(...),
     color: str = Form(""),
+    view: TagView = Depends(tag_view_form),
     account: AccountDTO | None = Depends(current_account),
     session=Depends(db),
 ):
@@ -3788,5 +3755,5 @@ def set_tag_color_route(
     return _back_to_settings(
         notice=f"标签「{tags[tag_id].name}」的颜色改好了",
         tag_library_id=library_id,
-        anchor="tags",
+        anchor="tags", view=view,
     )

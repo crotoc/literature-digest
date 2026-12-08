@@ -1,0 +1,52 @@
+{% extends "base.html" %}
+{% block title %}设置 · ScholarMind{% endblock %}
+{#- 设置页的外框：标题 + 左菜单 + 右边**一个** tab 的内容。
+    数据来自 `app/shell/settings_tabs.menu_context()`。菜单项是普通链接，换 tab = 一次新请求，
+    服务端只渲染那一个 tab。`app/pages/settings` 和 `app/pages/backups` 都套这个外框。 -#}
+{% block content %}
+  <h2 class="mb-3">设置</h2>
+
+  {% block banner %}{% endblock %}
+
+  <div class="settings-layout">
+    <nav class="settings-menu" aria-label="设置分区">
+      {% for group_name, tabs in settings_tab_groups %}
+      <div class="settings-menu-group">
+        <div class="settings-menu-group-title">{{ group_name }}</div>
+        {% for tab_id, label in tabs %}
+        <a class="settings-menu-item{% if tab_id == active_tab %} active{% endif %}"
+           href="{{ settings_tab_url(tab_id) }}" data-menu-tab="{{ tab_id }}"
+           {% if tab_id == active_tab %}aria-current="page"{% endif %}>{{ label }}</a>
+        {% endfor %}
+      </div>
+      {% endfor %}
+    </nav>
+    <div class="settings-panes">
+      {% block pane %}{% endblock %}
+    </div>
+  </div>
+
+  <script>
+    // 别处的链接和老书签只写 `/settings#mail`：片段不发给服务端，服务端给的是默认 tab。
+    // 这里发现片段指的东西不在当前页、而且属于别的 tab，就换过去（保留查询参数和片段）。
+    (function () {
+      var tabs = {{ settings_anchor_tabs | tojson }};
+      var urls = {{ settings_anchor_urls | tojson }};
+      var active = {{ active_tab | tojson }};
+      function follow() {
+        var anchor = (location.hash || '').slice(1);
+        if (!Object.prototype.hasOwnProperty.call(tabs, anchor) || tabs[anchor] === active) { return; }
+        var target = new URL(urls[anchor], location.origin);
+        if (target.pathname === '/settings' && location.pathname === '/settings') {
+          new URLSearchParams(location.search).forEach(function (value, key) {
+            if (key !== 'tab') { target.searchParams.set(key, value); }
+          });
+        }
+        target.hash = anchor;
+        location.replace(target.href);
+      }
+      follow();
+      window.addEventListener('hashchange', follow);
+    })();
+  </script>
+{% endblock %}

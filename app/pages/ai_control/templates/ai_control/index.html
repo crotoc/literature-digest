@@ -100,7 +100,7 @@
     <div class="aic-typing" id="aic-typing" hidden>AI 正在处理…</div>
     <form class="aic-form" id="aic-form">
       <textarea class="form-control" id="aic-text" rows="2" autocomplete="off"
-                placeholder="直接说要做什么，例如：把 PMID 34069890 加进文献库；聊聊某某这篇  （Enter 发送，Shift+Enter 换行）"></textarea>
+                placeholder="直接说要做什么，例如：把 PMID 34069890 加进文献库；聊聊某某这篇  （Enter 换行，Ctrl+Enter 发送）"></textarea>
       <button class="btn btn-primary" type="submit">发送</button>
     </form>
     <p class="aic-hint" id="aic-foot">和 Telegram 机器人是同一个脑子。要让它回话，后台的 <code>literature-digest-bot</code> 服务必须在运行。</p>
@@ -488,7 +488,7 @@
     send(st, '聊完了', function () { st.ending = false; });
   };
   text.addEventListener('keydown', function (ev) {
-    if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); form.requestSubmit(); }
+    if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey) && !ev.isComposing) { ev.preventDefault(); form.requestSubmit(); }
   });
 
   function schedule() {

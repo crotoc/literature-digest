@@ -98,8 +98,13 @@ def index_attachment(db, work_id: int, *, blob_store) -> IndexResult:
         clear_index(db, work_id)
         return IndexResult(work_id=work_id, indexed=False, chunk_count=0)
 
+    db.commit()  # §12.2：解析 PDF 是几秒级的 CPU 活，期间不持有写事务
     with blob_store.open(attachment.digest) as stream:
         pdf_text = extract_chunks(stream)
+    current = find_main_pdf_for_index(db, work_id)
+    if current is None or current.digest != attachment.digest:
+        # 解析期间主 PDF 被换掉/删掉了（现在没锁库，这事做得到）——按新状态重来
+        return index_attachment(db, work_id, blob_store=blob_store)
 
     chunks = [
         ChunkInput(
@@ -180,18 +185,14 @@ def run_bulk_index_job(db, job: JobDTO, *, blob_store) -> BulkIndexResult:
     outcomes: list[BulkIndexOutcome] = []
     done = skipped = failed = 0
     for work_id in work_ids:
-        child = create_job(
-            db, account_id=account_id, kind=JOB_KIND_INDEX_ITEM, library_id=library_id, parent_job_id=job.id
-        )
-        child = transition(db, child.id, "running", allowed=_CHILD_TRANSITIONS)
+        error = None
         try:
             result = index_attachment(db, work_id, blob_store=blob_store)
         except PdfTextError as exc:
+            error = str(exc)
             failed += 1
-            transition(db, child.id, "failed", reason=str(exc), allowed=_CHILD_TRANSITIONS)
-            outcomes.append(BulkIndexOutcome(work_id=work_id, status="failed", reason=str(exc)))
+            outcomes.append(BulkIndexOutcome(work_id=work_id, status="failed", reason=error))
         else:
-            transition(db, child.id, "succeeded", allowed=_CHILD_TRANSITIONS)
             if result.indexed:
                 done += 1
                 outcomes.append(
@@ -200,6 +201,15 @@ def run_bulk_index_job(db, job: JobDTO, *, blob_store) -> BulkIndexResult:
             else:
                 skipped += 1
                 outcomes.append(BulkIndexOutcome(work_id=work_id, status="skipped"))
+        # ★ 子 job 在解析**之后**才建（理由同 `features/ai_enrichment.run_bulk_tag_job`）
+        child = create_job(
+            db, account_id=account_id, kind=JOB_KIND_INDEX_ITEM, library_id=library_id, parent_job_id=job.id
+        )
+        transition(db, child.id, "running", allowed=_CHILD_TRANSITIONS)
+        transition(
+            db, child.id, "succeeded" if error is None else "failed",
+            reason=error, allowed=_CHILD_TRANSITIONS,
+        )
         update_counts(db, job.id, {"total": total, "done": done, "skipped": skipped, "failed": failed})
         # ★ 每项一 commit：放锁（§12.2）+ 让进度边跑边可见
         db.commit()

@@ -1,0 +1,3 @@
+{#- 标签库现在的搜索词和显示行数。标签 tab 的每个 POST 表单都带上，操作完回到同一个样子。 -#}
+{% if tag_q %}<input type="hidden" name="tag_q" value="{{ tag_q }}">{% endif %}
+{% if tags_shown > tags_step %}<input type="hidden" name="tags_shown" value="{{ tags_shown }}">{% endif %}

@@ -49,6 +49,7 @@ from features.pdf_index import (
     run_bulk_index_job,
 )
 from features.tag_grouping import (
+    JOB_KIND_MERGE,
     JOB_KIND_PROPOSE,
     PROPOSE_TRANSITIONS,
     run_propose_job,
@@ -263,6 +264,10 @@ _TABLE: tuple[Handler, ...] = (
 )
 
 HANDLERS: dict[str, Handler] = _build(_TABLE)
+
+#: worker **不跑**、但要替它们收尸的 kind：在请求里一个事务就走完的 job。停在
+#: `running` 上的只可能是死掉的那种，而它们没有租约，扫租约那一步看不见。
+INLINE_JOB_KINDS: tuple[str, ...] = (JOB_KIND_MERGE,)
 
 
 def handled_kinds() -> tuple[str, ...]:

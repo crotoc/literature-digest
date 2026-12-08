@@ -161,3 +161,11 @@ def test_uploads_waiting_for_import_are_listed_and_only_their_owner_can_delete_t
     client.post("/backups/import/discard", data={"token": first["token"]})
     assert "big-one.smb" not in client.get("/backups").text
 
+
+def test_backups_is_a_tab_of_the_settings_page_not_a_nav_item(client):
+    _register(client, "tabber")
+    page = client.get("/backups").text
+    assert 'class="settings-menu-item active"\n           href="/backups"' in page and 'id="bk-root"' in page
+    assert 'class="nav-link" href="/backups"' not in page and 'class="nav-link active" href="/settings"' in page
+    assert client.get("/settings?tab=backups", follow_redirects=False).headers["location"] == "/backups"
+

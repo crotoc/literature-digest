@@ -252,10 +252,9 @@ def run_discovery(
     if not query:
         raise NoReadyQuery(f"研究意图 #{intent_id} 最新版本的检索式是空的")
 
-    job = create_job(db, account_id=account_id, kind=JOB_KIND)
-    job = transition(db, job.id, "running", allowed=_JOB_TRANSITIONS)
-    run = create_discovery_run(db, intent_id=intent_id, intent_version_id=version.id, job_id=job.id)
-
+    # §12.2：检索全部打完才开始写库。job/run 行要是建在前面，它们的写事务会一路
+    # 攥过几次 HTTP 请求。
+    db.commit()
     today = today or datetime.now(UTC).date()
     results: list[tuple[str, str, Record]] = []
     kind_errors: dict[str, str] = {}
@@ -270,6 +269,10 @@ def run_discovery(
                 results.extend((source, source_id, record) for source_id, record in hits)
         except (CrossrefError, PubMedError, NihReporterError) as exc:
             kind_errors[kind] = str(exc)
+
+    job = create_job(db, account_id=account_id, kind=JOB_KIND)
+    job = transition(db, job.id, "running", allowed=_JOB_TRANSITIONS)
+    run = create_discovery_run(db, intent_id=intent_id, intent_version_id=version.id, job_id=job.id)
 
     if len(kind_errors) == len(intent.search_kinds):
         error = "；".join(f"{kind}：{msg}" for kind, msg in kind_errors.items())

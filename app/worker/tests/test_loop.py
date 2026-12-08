@@ -573,3 +573,17 @@ def test_wake_worker_with_garbage_pidfile_content_is_a_silent_no_op(pidfile):
     必须被吞掉，不能把"唤醒"这件锦上添花的事变成一次会炸请求的异常。"""
     pidfile.write_text("not-a-pid\n")
     worker_wake.wake_worker()
+
+
+def test_the_sweep_closes_merge_jobs_stuck_in_running(db, monkeypatch):
+    """合并标签是请求里同步跑的、没有租约，扫租约看不见它——单独收。"""
+    monkeypatch.setattr(loop, "INLINE_ABANDONED_SECONDS", -1)
+    stuck = create_job(db, account_id=1, kind="tag_grouping_merge")
+    transition(db, stuck.id, "running", allowed={"queued": {"running"}})
+    other = create_job(db, account_id=1, kind="import")  # 别的同步 kind 照旧不碰
+    transition(db, other.id, "running", allowed={"queued": {"running"}})
+    db.commit()
+
+    assert loop.sweep_lost_jobs(db) == 1
+    assert (get_job(db, stuck.id).status, get_job(db, stuck.id).reason) == ("failed", "abandoned")
+    assert get_job(db, other.id).status == "running"

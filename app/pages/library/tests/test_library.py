@@ -1485,7 +1485,7 @@ def _tag_section(html):
 
 def _make_group(client, library_id, name) -> int:
     client.post("/settings/tag-groups", data={"library_id": library_id, "name": name})
-    page = client.get("/settings").text
+    page = client.get("/settings", params={"tab": "tags", "library_id": library_id}).text
     card = page[page.index('id="tag-groups"') :]
     idx = card.index(f'fw-bold">{name}</span>')
     return int(re.search(r"/settings/tag-groups/(\d+)", card[idx:]).group(1))

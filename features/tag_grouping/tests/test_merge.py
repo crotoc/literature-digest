@@ -1,5 +1,6 @@
 import pytest
 
+from domain.jobs import list_jobs
 from domain.tags import (
     TagNotFound,
     add_tag_to_work,
@@ -110,3 +111,27 @@ def test_merging_tags_keeps_the_ai_ones_ai(db, library_id):
     assert {link.origin for link in list_work_tags(db, by_ai)} == {"ai"}
     assert {link.origin for link in list_work_tags(db, by_hand)} == {"manual"}
     assert list_work_ids_with_ai_tags(db, library_id=library_id) == {by_ai}
+
+
+def test_a_merge_that_blows_up_halfway_leaves_nothing_behind(db, library_id, monkeypatch):
+    """设置页路由接住异常后照常返回，请求收尾会 commit——那时不能有半截合并和
+    永远 `running` 的 job（2026-12-01 实测攒了 10 条）。"""
+    import features.tag_grouping.service as service
+
+    work_id = create_work(db, library_id=library_id, title="A").id
+    a = create_tag(db, library_id=library_id, name="a")
+    b = create_tag(db, library_id=library_id, name="b")
+    add_tag_to_work(db, library_id=library_id, work_id=work_id, tag_id=a.id)
+    db.commit()
+
+    def boom(*args, **kwargs):
+        raise TagNotFound("中途没了")
+
+    monkeypatch.setattr(service, "_remove_tag_from_work", boom)
+    with pytest.raises(TagNotFound):
+        merge_tags(db, account_id=ACCOUNT, library_id=library_id, tag_ids=[a.id, b.id], target_name="c")
+    db.commit()  # 请求依赖 `app.shell.deps.db` 收尾那一下
+
+    assert {t.name for t in list_tags(db, library_id=library_id)} == {"a", "b"}
+    assert {t.name for t in list_tags_for_work(db, work_id)} == {"a"}
+    assert list_jobs(db, account_id=ACCOUNT) == []

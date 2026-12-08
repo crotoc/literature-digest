@@ -1039,10 +1039,12 @@ def _review_with_profile(
     if resolve is not None:
         kwargs["resolve"] = resolve
 
+    db.commit()  # §12.2：等模型期间不持有事务
     try:
         result = _PROVIDER_FNS[provider](**kwargs)
     except _PROVIDER_ERRORS as exc:
         raise AiEnrichmentError(f"调用 LLM 失败：{exc}") from exc
+    get_work(db, work_id)  # 等模型时没锁库，文献可能已经被彻底删掉——别给它写孤儿行
 
     # 模型的输出一律当"建议"过一遍筛（和 features/tag_grouping 那边同一个
     # 道理）：认不出的 key 丢掉、空的丢掉、太长的截断。
@@ -1206,10 +1208,12 @@ def _tag_with_profile(
     if resolve is not None:
         kwargs["resolve"] = resolve
 
+    db.commit()  # §12.2：等模型期间不持有事务
     try:
         result = _PROVIDER_FNS[provider](**kwargs)
     except _PROVIDER_ERRORS as exc:
         raise AiEnrichmentError(f"调用 LLM 失败：{exc}") from exc
+    get_work(db, work_id)  # 同 `_review_with_profile`：文献可能在等模型时被删了
 
     tags = _align_tags(db, library_id=library_id, names=result.tags, language=language)
     for name in tags:
@@ -1322,10 +1326,6 @@ def run_bulk_review_job(db: Session, job: JobDTO, *, transport=None, resolve=Non
     done = 0
     failed = 0
     for work_id in work_ids:
-        child = create_job(
-            db, account_id=account_id, kind=JOB_KIND_ASSESS_ITEM, library_id=library_id, parent_job_id=job.id
-        )
-        child = transition(db, child.id, "running", allowed=_CHILD_TRANSITIONS)
         try:
             _review_with_profile(
                 db, account_id=account_id, library_id=library_id, work_id=work_id,
@@ -1335,12 +1335,21 @@ def run_bulk_review_job(db: Session, job: JobDTO, *, transport=None, resolve=Non
             )
         except (AppError, ValueError) as exc:
             failed += 1
-            transition(db, child.id, "failed", reason=str(exc), allowed=_CHILD_TRANSITIONS)
-            outcomes.append(BatchAssessOutcome(work_id=work_id, status="failed", reason=str(exc)))
+            outcome = BatchAssessOutcome(work_id=work_id, status="failed", reason=str(exc))
         else:
             done += 1
-            transition(db, child.id, "succeeded", allowed=_CHILD_TRANSITIONS)
-            outcomes.append(BatchAssessOutcome(work_id=work_id, status="done"))
+            outcome = BatchAssessOutcome(work_id=work_id, status="done")
+        outcomes.append(outcome)
+        # ★ 子 job 在 LLM 调用**之后**才建：那一步中途会 commit，先建的话它会以
+        #   `running` 落盘，worker 一死/超时就成了没人收的孤儿。
+        child = create_job(
+            db, account_id=account_id, kind=JOB_KIND_ASSESS_ITEM, library_id=library_id, parent_job_id=job.id
+        )
+        child = transition(db, child.id, "running", allowed=_CHILD_TRANSITIONS)
+        transition(
+            db, child.id, "succeeded" if outcome.status == "done" else "failed",
+            reason=outcome.reason, allowed=_CHILD_TRANSITIONS,
+        )
         update_counts(db, job.id, {"total": total, "done": done, "failed": failed})
         # ★ 每项一 commit：放锁（§12.2）+ 让进度边跑边可见
         db.commit()
@@ -1407,10 +1416,6 @@ def run_bulk_tag_job(db: Session, job: JobDTO, *, transport=None, resolve=None) 
     done = 0
     failed = 0
     for work_id in work_ids:
-        child = create_job(
-            db, account_id=account_id, kind=JOB_KIND_TAG_ITEM, library_id=library_id, parent_job_id=job.id
-        )
-        child = transition(db, child.id, "running", allowed=_CHILD_TRANSITIONS)
         try:
             _tag_with_profile(
                 db, account_id=account_id, library_id=library_id, work_id=work_id,
@@ -1419,12 +1424,21 @@ def run_bulk_tag_job(db: Session, job: JobDTO, *, transport=None, resolve=None) 
             )
         except (AppError, ValueError) as exc:
             failed += 1
-            transition(db, child.id, "failed", reason=str(exc), allowed=_CHILD_TRANSITIONS)
-            outcomes.append(BatchAssessOutcome(work_id=work_id, status="failed", reason=str(exc)))
+            outcome = BatchAssessOutcome(work_id=work_id, status="failed", reason=str(exc))
         else:
             done += 1
-            transition(db, child.id, "succeeded", allowed=_CHILD_TRANSITIONS)
-            outcomes.append(BatchAssessOutcome(work_id=work_id, status="done"))
+            outcome = BatchAssessOutcome(work_id=work_id, status="done")
+        outcomes.append(outcome)
+        # ★ 子 job 在 LLM 调用**之后**才建：那一步中途会 commit，先建的话它会以
+        #   `running` 落盘，worker 一死/超时就成了没人收的孤儿。
+        child = create_job(
+            db, account_id=account_id, kind=JOB_KIND_TAG_ITEM, library_id=library_id, parent_job_id=job.id
+        )
+        child = transition(db, child.id, "running", allowed=_CHILD_TRANSITIONS)
+        transition(
+            db, child.id, "succeeded" if outcome.status == "done" else "failed",
+            reason=outcome.reason, allowed=_CHILD_TRANSITIONS,
+        )
         update_counts(db, job.id, {"total": total, "done": done, "failed": failed})
         # ★ 每项一 commit：放锁（§12.2）+ 让进度边跑边可见
         db.commit()

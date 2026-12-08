@@ -375,58 +375,66 @@ def merge_tags(
         if tag.library_id != library_id:
             raise ValueError(f"tag_id 不属于这个库：{tag.id}")
 
-    target = create_tag(db, library_id=library_id, name=target_name)
-    source_tag_ids = [tag.id for tag in tags if tag.id != target.id]
+    # ★★ **要么整个合并成，要么什么都没发生。** 调用方（设置页那两条路由）接住
+    #   `TagNotFound`/`ValueError` 之后是**正常返回**响应的，请求收尾那次 commit 会
+    #   把做到一半的东西原样落盘：标签搬了一半、job 永远停在 `running`（2026-12-01
+    #   实测攒了 10 条）。所以中途任何异常都在这里先回滚。
+    try:
+        target = create_tag(db, library_id=library_id, name=target_name)
+        source_tag_ids = [tag.id for tag in tags if tag.id != target.id]
 
-    job = create_job(
-        db, account_id=account_id, kind=JOB_KIND_MERGE, library_id=library_id,
-        counts={"tags_merged": 0, "works_retagged": 0},
-    )
-    job = transition(db, job.id, "running", allowed=_PARENT_TRANSITIONS)
+        job = create_job(
+            db, account_id=account_id, kind=JOB_KIND_MERGE, library_id=library_id,
+            counts={"tags_merged": 0, "works_retagged": 0},
+        )
+        job = transition(db, job.id, "running", allowed=_PARENT_TRANSITIONS)
 
-    works_retagged = 0
-    for source_tag_id in source_tag_ids:
-        for work_id in list_work_ids_for_tag(db, source_tag_id):
-            # 继承原来那条关联的 origin。★ 这一处最要紧：AI「找重复」产出的
-            # 提案点下去走的就是这里，不继承的话"用 AI 清理 AI 贴的标签"每跑
-            # 一次就把一批 AI 标签洗成人工的，而那正是"撤掉 AI 加的"要找的。
-            # 多一次查询（这个循环本来每条关联就有两次写），量级没变。
-            origin = next(
-                (link.origin for link in list_work_tags(db, work_id) if link.tag_id == source_tag_id),
-                "manual",
-            )
-            add_tag_to_work(
-                db,
-                library_id=library_id,
-                work_id=work_id,
-                tag_id=target.id,
-                origin=origin,
-                # 这是在**搬关联**（把源标签那几篇挪到目标标签上）。目标标签自己
-                # 可能是停用的——设置页的合并下拉现在列着停用的那几个（它是唯一
-                # 还列着它们的地方）。中途拒掉只会留下一半搬完的状态。
-                allow_disabled=True,
-            )
-            _remove_tag_from_work(db, work_id=work_id, tag_id=source_tag_id)
-            works_retagged += 1
-        # ★ `_remove_tag_from_work` 自己会在"摘掉的是 AI 贴的最后一条关联"时
-        # 顺手删掉那个标签（domain/tags 的规则：AI 标签没人用了就不留着）。
-        # 对 `source_tag_id` 来说，"这是它最后一条关联"和"这是上面循环的最后
-        # 一个 work_id"是同一件事，所以这里的删除经常已经被做过了——按"目标
-        # 本来就该不存在"处理，不是异常。
-        try:
-            _delete_tag(db, source_tag_id)
-        except TagNotFound:
-            pass
+        works_retagged = 0
+        for source_tag_id in source_tag_ids:
+            for work_id in list_work_ids_for_tag(db, source_tag_id):
+                # 继承原来那条关联的 origin。★ 这一处最要紧：AI「找重复」产出的
+                # 提案点下去走的就是这里，不继承的话"用 AI 清理 AI 贴的标签"每跑
+                # 一次就把一批 AI 标签洗成人工的，而那正是"撤掉 AI 加的"要找的。
+                # 多一次查询（这个循环本来每条关联就有两次写），量级没变。
+                origin = next(
+                    (link.origin for link in list_work_tags(db, work_id) if link.tag_id == source_tag_id),
+                    "manual",
+                )
+                add_tag_to_work(
+                    db,
+                    library_id=library_id,
+                    work_id=work_id,
+                    tag_id=target.id,
+                    origin=origin,
+                    # 这是在**搬关联**（把源标签那几篇挪到目标标签上）。目标标签自己
+                    # 可能是停用的——设置页的合并下拉现在列着停用的那几个（它是唯一
+                    # 还列着它们的地方）。中途拒掉只会留下一半搬完的状态。
+                    allow_disabled=True,
+                )
+                _remove_tag_from_work(db, work_id=work_id, tag_id=source_tag_id)
+                works_retagged += 1
+            # ★ `_remove_tag_from_work` 自己会在"摘掉的是 AI 贴的最后一条关联"时
+            # 顺手删掉那个标签（domain/tags 的规则：AI 标签没人用了就不留着）。
+            # 对 `source_tag_id` 来说，"这是它最后一条关联"和"这是上面循环的最后
+            # 一个 work_id"是同一件事，所以这里的删除经常已经被做过了——按"目标
+            # 本来就该不存在"处理，不是异常。
+            try:
+                _delete_tag(db, source_tag_id)
+            except TagNotFound:
+                pass
 
-    update_counts(db, job.id, {"tags_merged": len(source_tag_ids), "works_retagged": works_retagged})
-    job = transition(db, job.id, "succeeded", allowed=_PARENT_TRANSITIONS)
+        update_counts(db, job.id, {"tags_merged": len(source_tag_ids), "works_retagged": works_retagged})
+        job = transition(db, job.id, "succeeded", allowed=_PARENT_TRANSITIONS)
 
-    return MergeResult(
-        job=job,
-        target_tag=target,
-        merged_tag_ids=tuple(source_tag_ids),
-        works_retagged=works_retagged,
-    )
+        return MergeResult(
+            job=job,
+            target_tag=target,
+            merged_tag_ids=tuple(source_tag_ids),
+            works_retagged=works_retagged,
+        )
+    except Exception:
+        db.rollback()
+        raise
 
 
 def apply_tag_groups(
@@ -574,6 +582,7 @@ def propose_ai_simplify(
     if resolve is not None:
         kwargs["resolve"] = resolve
 
+    db.commit()  # §12.2：等模型期间不持有事务
     result = _complete_structured(provider, kwargs)
 
     valid_tag_ids = {tag.id for tag in tags}
@@ -795,6 +804,7 @@ def _propose(
     if resolve is not None:
         kwargs["resolve"] = resolve
 
+    db.commit()  # §12.2：等模型期间不持有事务
     result = _complete_structured(provider, kwargs)
 
     # 模型的输出一律当"建议"过一遍筛，不直接相信——每一组都是一次不可逆合并

@@ -23,7 +23,7 @@
     停用的标签在**这张卡片上照旧列着**（而且是唯一还列着它的地方）——
     `list_tags` 默认不含停用的，设置页刻意传 `include_disabled=True`。
     看不见就等于停用一次就再也启用不回来了。 -#}
-<div id="tag-pool">
+<div id="tag-pool" data-tag-q="{{ tag_q }}" data-tags-shown="{{ tags_shown }}">
   {#- 批量停用/删除的隐藏表单。**只放表单本身，按钮在卡片标题栏那个「批量▾」
       下拉里**（`index.html`，挂在 `?` 旁边——§39.H4：这是对整个标签池的操作，
       不属于某一行，不该占列表上方单独一条）。靠 `form="tag-bulk-form"`
@@ -33,18 +33,12 @@
       批量停用**不用确认**（可逆，§10.4），批量删除和单条删除同一道闸
       ——勾确认框才生效，理由见 `delete_tag_route` 的 docstring，这里不重复。 -#}
   <form id="tag-bulk-form" method="post" action="/settings/tags/bulk" class="visually-hidden-form">
-    <input type="hidden" name="library_id" value="{{ tag_library_id }}">
+    <input type="hidden" name="library_id" value="{{ tag_library_id }}">{% include "settings/_tag_view_inputs.html" %}
   </form>
   <div class="list-group list-group-flush">
-    {% for tag in tags %}
+    {% for tag in visible_tags %}
     {% set used = tag_counts.get(tag.id, 0) %}
-    {#- `data-tag-*` 是给「合并到…」那个下拉现场拼选项用的（见下面
-        `__populateTagMergeSelect`）：标签多的库（几百条）给每一行都
-        预先摆一份"其余全部标签"的 `<option>` 列表是 O(n²)，渲染这一张
-        卡片本身就要跑出几十 MB HTML——这是实测撞到的真实卡顿（不是预防性
-        优化），所以改成只在真的点开某一行的合并面板时，从这些数据属性现场
-        拼那一个下拉，其余 n-1 个合并面板的 `<select>` 永远是空的。 -#}
-    <div class="list-group-item" data-tag-id="{{ tag.id }}" data-tag-name="{{ tag.name }}" data-tag-count="{{ used }}">
+    <div class="list-group-item" id="tag-row-{{ tag.id }}" data-tag-id="{{ tag.id }}">
       <div class="d-flex justify-content-between align-items-start gap-2 settings-row-head">
         <input type="checkbox" class="tag-pool-select form-check-input mt-1" name="tag_ids"
                value="{{ tag.id }}" form="tag-bulk-form"
@@ -76,7 +70,7 @@
               可能已经过期的 HTML 上点的）。**不勾确认**（§10.4：可撤销的不拦）
               ——和这一行最右边那个「删除」正好相反。 -#}
           <form method="post" action="/settings/tags/{{ tag.id }}/toggle" class="d-inline">
-            <input type="hidden" name="library_id" value="{{ tag_library_id }}">
+            <input type="hidden" name="library_id" value="{{ tag_library_id }}">{% include "settings/_tag_view_inputs.html" %}
             <input type="hidden" name="enabled" value="{{ '0' if tag.enabled else '1' }}">
             <button type="submit" class="btn btn-sm btn-outline-secondary"
                     title="{{ '停用之后就打不上这个标签了（标签▾ 下拉里会隐藏它），已经打过的关联留着；随时能启用回来' if tag.enabled else '启用回来：标签▾ 下拉和侧栏里又能看到它，原来打过的也重新显示' }}"
@@ -84,22 +78,22 @@
             >{{ '停用' if tag.enabled else '启用' }}</button>
           </form>
           <a class="btn btn-sm btn-outline-secondary"
-             href="/settings?tag_library_id={{ tag_library_id }}&edit=tag-color-{{ tag.id }}#tags"
+             href="/settings?tab=tags&tag_library_id={{ tag_library_id }}&edit=tag-color-{{ tag.id }}{{ tag_view_query }}#tags"
              data-edit-panel="tag-color-{{ tag.id }}"
              onclick="return __toggleSettingsEdit(this)"
              title="换一个颜色（侧栏那个点和卡片上的 pill 会一起变）">改色</a>
           <a class="btn btn-sm btn-outline-secondary"
-             href="/settings?tag_library_id={{ tag_library_id }}&edit=tag-group-{{ tag.id }}#tags"
+             href="/settings?tab=tags&tag_library_id={{ tag_library_id }}&edit=tag-group-{{ tag.id }}{{ tag_view_query }}#tags"
              data-edit-panel="tag-group-{{ tag.id }}"
              onclick="return __toggleSettingsEdit(this)"
              title="把这个标签放进某个分组（只影响侧栏怎么分堆，标签本身和文献都不动）">分组</a>
           <a class="btn btn-sm btn-outline-secondary"
-             href="/settings?tag_library_id={{ tag_library_id }}&edit=tag-merge-{{ tag.id }}#tags"
+             href="/settings?tab=tags&tag_library_id={{ tag_library_id }}&edit=tag-merge-{{ tag.id }}{{ tag_view_query }}#tag-merge-{{ tag.id }}"
              data-edit-panel="tag-merge-{{ tag.id }}"
-             onclick="return __openTagMergePanel(this)"
+             onclick="return __toggleSettingsEdit(this)"
              title="把这个标签并进另一个：两边的文献都会挂上合并后那个标签，这一个消失">合并到…</a>
           <a class="btn btn-sm btn-outline-secondary"
-             href="/settings?tag_library_id={{ tag_library_id }}&edit=tag-del-{{ tag.id }}#tags"
+             href="/settings?tab=tags&tag_library_id={{ tag_library_id }}&edit=tag-del-{{ tag.id }}{{ tag_view_query }}#tags"
              data-edit-panel="tag-del-{{ tag.id }}"
              onclick="return __toggleSettingsEdit(this)"
              title="删掉这个标签（没法撤销，要在里面勾确认）">删除</a>
@@ -112,7 +106,7 @@
       <form method="post" action="/settings/tags/{{ tag.id }}/color"
             class="settings-edit" id="tag-color-{{ tag.id }}"
             {% if not open_color %}hidden{% endif %}>
-        <input type="hidden" name="library_id" value="{{ tag_library_id }}">
+        <input type="hidden" name="library_id" value="{{ tag_library_id }}">{% include "settings/_tag_view_inputs.html" %}
         <label class="settings-field-label muted" for="tag-color-pick-{{ tag.id }}">颜色</label>
         <select class="form-select form-select-sm" name="color" id="tag-color-pick-{{ tag.id }}"
                 aria-label="标签 {{ tag.name }} 的颜色"
@@ -143,7 +137,7 @@
       <form method="post" action="/settings/tags/{{ tag.id }}/groups"
             class="settings-edit" id="tag-group-{{ tag.id }}"
             {% if not open_group %}hidden{% endif %}>
-        <input type="hidden" name="library_id" value="{{ tag_library_id }}">
+        <input type="hidden" name="library_id" value="{{ tag_library_id }}">{% include "settings/_tag_view_inputs.html" %}
         {% if tag_groups %}
         <label class="settings-field-label muted">放进哪些分组</label>
         <div class="settings-member-picks">
@@ -184,17 +178,14 @@
                实现，必然和那边漂。原生 select 自带键盘输入定位、几百项也撑得住，
                而且**一行新 JS 都不用写**。
           （这条偏离记在计划的 §44 里。） -#}
-      {% set open_merge = edit_panel == "tag-merge-" ~ tag.id %}
-      {#- `others` 只在这一行真的是当前展开的那个面板时才算——`rejectattr`
-          要扫一遍全部标签，放在循环外层算的话就是 O(n²)（见上面
-          `data-tag-*` 那条注释）。没打开的 n-1 个面板统统不算，`<select>`
-          留空，JS 开面板时现场从 `data-tag-*` 拼。 -#}
-      {% set others = (tags | rejectattr("id", "equalto", tag.id) | list) if open_merge else [] %}
+      {#- 合并目标要列全库标签，所以这个面板**只在展开时渲染**（一次只有一个）；
+          没渲染时「合并到…」链接整页跳到 `?edit=` 上。 -#}
+      {% if edit_panel == "tag-merge-" ~ tag.id %}
+      {% set others = tags | rejectattr("id", "equalto", tag.id) | list %}
       <form method="post" action="/settings/tags/{{ tag.id }}/merge-into"
-            class="settings-edit" id="tag-merge-{{ tag.id }}"
-            {% if not open_merge %}hidden{% endif %}>
-        <input type="hidden" name="library_id" value="{{ tag_library_id }}">
-        {% if open_merge and not others %}
+            class="settings-edit" id="tag-merge-{{ tag.id }}">
+        <input type="hidden" name="library_id" value="{{ tag_library_id }}">{% include "settings/_tag_view_inputs.html" %}
+        {% if not others %}
         <span class="muted settings-edit-note">这个库里只有这一个标签，没有可以并进去的目标。</span>
         <div class="settings-edit-actions">
           <button type="button" class="btn btn-sm btn-ghost-secondary ms-auto"
@@ -203,7 +194,6 @@
         {% else %}
         <label class="settings-field-label muted" for="tag-into-{{ tag.id }}">并进哪个标签</label>
         <select class="form-select form-select-sm" name="into_tag_id" id="tag-into-{{ tag.id }}"
-                data-tag-merge-select data-tag-id="{{ tag.id }}"
                 aria-label="把「{{ tag.name }}」并进哪个标签" required>
           {% for other in others %}
             <option value="{{ other.id }}">{{ other.name }}（{{ tag_counts.get(other.id, 0) }} 篇）</option>
@@ -223,6 +213,7 @@
         </div>
         {% endif %}
       </form>
+      {% endif %}
 
       {#- 删除。★ **要勾确认框**——和这一页别的「删除」都不一样，规矩是
           §10.4 那条"可撤销的不拦，不可撤销的拦"：删标签没有撤销，那 N 条
@@ -231,7 +222,7 @@
       <form method="post" action="/settings/tags/{{ tag.id }}/delete"
             class="settings-edit" id="tag-del-{{ tag.id }}"
             {% if not open_del %}hidden{% endif %}>
-        <input type="hidden" name="library_id" value="{{ tag_library_id }}">
+        <input type="hidden" name="library_id" value="{{ tag_library_id }}">{% include "settings/_tag_view_inputs.html" %}
         <label class="settings-field-label muted">
           <input type="checkbox" name="confirm" value="true">
           确认删掉「{{ tag.name }}」——会从 <strong>{{ used }} 篇</strong>文献上摘掉它，<strong>没法撤销</strong>
@@ -244,6 +235,15 @@
         </div>
       </form>
     </div>
+    {% else %}
+    <div class="list-group-item text-secondary">没有名字里带「{{ tag_q }}」的标签。</div>
     {% endfor %}
   </div>
+  {% if hidden_tag_count %}
+  <div class="card-body py-2">
+    <a class="btn btn-sm"
+       href="/settings?tab=tags&tag_library_id={{ tag_library_id }}&tags_shown={{ tags_shown + tags_step }}{% if tag_q %}&tag_q={{ tag_q | urlencode }}{% endif %}#tag-row-{{ visible_tags[tags_shown - 1].id }}">再显示 {{ tags_step }} 个</a>
+    <span class="muted ms-2">还有 {{ hidden_tag_count }} 个没显示</span>
+  </div>
+  {% endif %}
 </div>

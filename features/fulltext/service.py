@@ -759,6 +759,7 @@ def initiate_fulltext_download(
 
         # fetchers/direct 内部已经过了 caps/fileprobe 的 magic/大小/类型校验，
         # 这里不重复探一遍，直接落盘。
+        db.commit()  # §12.2：落盘几十 MB（远端存储时还要联网），别带着写事务
         put_result = blob_store.put(result.bytes)
         #: ★ 本模块**不认识命名模板**，落盘就用这条取件路自己的默认名。按用户的
         #: 模板改名是**后置**的一步，由 app 层在拿到 `attachment_id` 之后调

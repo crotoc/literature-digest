@@ -467,3 +467,39 @@ def expire_overdue_jobs(
         )
         for row in rows
     ]
+
+
+#: 本该在一个事务里走完、却停在 `running` 上的 job 被收掉时留的 reason。
+REASON_ABANDONED = "abandoned"
+
+
+def fail_abandoned_jobs(
+    db: Session,
+    *,
+    kinds: list[str] | tuple[str, ...],
+    older_than_seconds: int,
+    now: datetime | None = None,
+) -> list[JobDTO]:
+    """把停在 `running` 上、**没有租约**、开始得够久的指定 kind 标成 failed。
+
+    `expire_overdue_jobs` 刻意不碰没有租约的 job（它们可能正在请求里同步跑）。
+    但有些 kind 从建出来到终态本来就在**同一个事务**里——它们能以 `running` 被
+    别人看见，本身就说明那次执行已经没了。哪些 kind 是这样由调用方说，本模块
+    照旧不认识任何 kind。
+    """
+    moment = now or _utcnow()
+    rows = db.scalars(
+        select(Job).where(
+            Job.kind.in_(list(kinds)),
+            Job.status == "running",
+            Job.leased_until.is_(None),
+            Job.created_at < moment - timedelta(seconds=older_than_seconds),
+        )
+    ).all()
+    return [
+        transition(
+            db, row.id, "failed", reason=REASON_ABANDONED,
+            allowed={"running": {"failed"}}, now=moment,
+        )
+        for row in rows
+    ]

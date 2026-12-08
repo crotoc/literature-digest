@@ -127,3 +127,27 @@
 
   window.setInterval(tick, TICK_MS);
 })();
+
+// 输入框：Enter 换行，Ctrl+Enter（Mac 上 ⌘+Enter）发送；随内容长高。监听挂在 document 上，抽屉里换内容也有效。
+(function () {
+  function isQuestion(el) {
+    return el && el.tagName === 'TEXTAREA' && el.name === 'question' && el.form && el.form.hasAttribute('data-chat-form');
+  }
+  function grow(el) {
+    el.style.height = 'auto';
+    el.style.height = el.value ? el.scrollHeight + 'px' : '';   // 最高由 CSS 的 max-height 管
+  }
+  document.addEventListener('keydown', function (event) {
+    if (event.key !== 'Enter' || !(event.ctrlKey || event.metaKey) || event.isComposing || !isQuestion(event.target)) { return; }
+    event.preventDefault();
+    var button = event.target.form.querySelector('button[type=submit]');
+    if (button && !button.disabled) { event.target.form.requestSubmit(button); }   // 上一问还在生成时不发
+  });
+  document.addEventListener('input', function (event) {
+    if (isQuestion(event.target)) { grow(event.target); }
+  });
+  document.addEventListener('submit', function (event) {
+    var el = event.target.querySelector && event.target.querySelector('textarea[name="question"]');
+    if (isQuestion(el)) { setTimeout(function () { grow(el); }, 0); }              // 发出去清空后缩回一行
+  });
+})();

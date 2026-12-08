@@ -58,7 +58,7 @@ def test_pick_existing_destination_and_enable(client):
     assert (settings.enabled, settings.destination_id, settings.idle_minutes) == (True, dest, 45)
     [config] = load_active_configs(session)
     assert (config.account_id, config.destination_id, config.idle_minutes) == (1, dest, 45)
-    assert "已开启" in client.get("/settings").text
+    assert "已开启" in client.get("/settings?tab=telegram").text
 
 
 def test_add_destination_reusing_an_existing_bots_token(client):
@@ -102,7 +102,7 @@ def test_destination_row_actions_enable_default_check_delete(client):
     finally:
         client.app.dependency_overrides.pop(telegram_transport_dependency, None)
     assert rows()[a].last_check_ok is True and "mybot" in rows()[a].last_check_message
-    page = client.get("/settings").text
+    page = client.get("/settings?tab=telegram").text
     assert "★ 默认推送" in page and "上次测试" in page and "mybot" in page
 
     client.post(f"/settings/telegram/destinations/{a}/delete")
@@ -167,8 +167,8 @@ def test_add_apprise_destination_hides_the_url_and_the_first_becomes_default(cli
     row = _destinations(client)[0]
     assert (row.kind, row.name, row.is_default, row.has_secret) == (
         "apprise_destination", "我的 Discord", True, True)
-    assert _DISCORD not in client.get("/settings").text      # URL 是密文，页面上看不到
-    assert "通用 · discord" in client.get("/settings").text
+    assert _DISCORD not in client.get("/settings?tab=telegram").text      # URL 是密文，页面上看不到
+    assert "通用 · discord" in client.get("/settings?tab=telegram").text
 
 
 def test_apprise_refuses_bad_and_generic_webhook_urls(client):

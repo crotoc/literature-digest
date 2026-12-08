@@ -88,6 +88,7 @@ def route_push(
     for destination in destinations:
         thread_id, topic_note = topic_for(
             db, account_id=account_id, intent=intent, destination=destination, transport=transport)
+        db.commit()  # §12.2：话题记录先落盘，发消息（联网）时不持有写事务
         key = (destination.kind, destination.config.get("chat_id") or destination.id,
                thread_id if thread_id is not None else destination.config.get("thread_id"))
         if key in seen:

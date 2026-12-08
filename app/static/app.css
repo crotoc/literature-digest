@@ -122,9 +122,15 @@
    只有 library/index.html 把 container_class 换成 library-layout——其他
    页面 sidebar block 留空、container_class 仍是默认的 "container"，这条
    grid 规则不会套用到它们身上。 */
-.library-layout { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 1.5rem; align-items: start; }
+.library-layout { display: grid; grid-template-columns: var(--sidebar-width, 220px) minmax(0, 1fr); gap: 1.5rem; align-items: start; position: relative; }
+/* 两栏之间可拖动的分隔线（app/static/sidebar-resize.js）。绝对定位，不占网格列。 */
+.sidebar-resizer { position: absolute; top: 0; bottom: 0; width: 9px; cursor: col-resize; touch-action: none; z-index: 11; }
+.sidebar-resizer::after { content: ""; position: absolute; top: 0; bottom: 0; left: 4px; width: 1px; background: rgba(128, 128, 128, 0.25); }
+.sidebar-resizer:hover::after, .resizing-sidebar .sidebar-resizer::after { left: 3px; width: 3px; background: #206bc4; }
+body.resizing-sidebar { cursor: col-resize; user-select: none; }
 @media (max-width: 760px) {
   .library-layout { grid-template-columns: 1fr; }
+  .sidebar-resizer { display: none; }
 }
 
 /* ── 两列各滚各的（2026-10-27，用户：「左边和右边的panel需要单独的下拉条」）──
@@ -1411,7 +1417,7 @@ button.todo-badge, a.todo-badge { pointer-events: none; }
 
 .chat-messages {
   flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 1.1rem;
-  padding: 1.25rem 1.5rem; max-width: 46rem; width: 100%; margin: 0 auto;
+  padding: 1.25rem 1.5rem; width: 100%;             /* 跟着窗口铺满，不限宽 */
 }
 .chat-message { line-height: 1.6; font-size: 0.93rem; }
 .chat-message-role { font-size: 0.72rem; opacity: 0.6; margin-bottom: 0.2rem; text-transform: uppercase; letter-spacing: 0.03em; }
@@ -1447,7 +1453,7 @@ button.todo-badge, a.todo-badge { pointer-events: none; }
   padding: 0.75rem 1.5rem 1rem; background: var(--tblr-bg-surface, var(--tblr-body-bg));
 }
 .chat-input-form {
-  display: flex; align-items: flex-end; gap: 0.5rem; max-width: 46rem; margin: 0 auto;
+  display: flex; align-items: flex-end; gap: 0.5rem; width: 100%;
   background: var(--tblr-bg-surface-secondary, rgba(0, 0, 0, 0.05));
   border: 1px solid var(--tblr-border-color, rgba(0, 0, 0, 0.1));
   border-radius: 1.25rem; padding: 0.35rem 0.4rem 0.35rem 1rem;
@@ -1463,7 +1469,7 @@ button.todo-badge, a.todo-badge { pointer-events: none; }
 }
 .chat-send-btn:hover { opacity: 0.9; }
 .chat-send-btn:disabled { opacity: 0.4; cursor: not-allowed; }
-.chat-busy-hint { max-width: 46rem; margin: 0.35rem auto 0; font-size: 0.78rem; text-align: center; }
+.chat-busy-hint { margin: 0.35rem auto 0; font-size: 0.78rem; text-align: center; }
 
 /* 独立聊天页外壳（`chat.html`，没有 JS 或直接访问 URL 时落地的样子）：满高、
    不套 Tabler 默认 `.container` 的居中定宽，面板自己撑满剩下的空间。 */
@@ -1486,7 +1492,7 @@ body:has(> .chat-embed) { overflow: hidden; }
 }
 .chat-drawer-backdrop.is-open { opacity: 1; pointer-events: auto; }
 .chat-drawer {
-  position: fixed; top: 0; right: 0; bottom: 0; width: min(880px, 92vw);
+  position: fixed; top: 0; right: 0; bottom: 0; width: min(92vw, max(880px, 70vw));
   background: var(--tblr-bg-surface, var(--tblr-body-bg)); box-shadow: -12px 0 32px rgba(0, 0, 0, 0.2);
   transform: translateX(100%); transition: transform 0.25s ease; z-index: 1050;
   display: flex; flex-direction: column;

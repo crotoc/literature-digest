@@ -42,3 +42,23 @@ def test_bulk_index_isolates_per_item_failure(db, library_id, blob_store):
     failed_children = [c for c in list_child_jobs(db, result.job.id) if c.status == "failed"]
     assert len(failed_children) == 1
     assert len(search_work(db, good, "good")) == 1  # 坏的那篇没有连累好的那篇
+
+
+def test_bulk_index_has_no_open_transaction_while_parsing(db, library_id, work_id, blob_store, monkeypatch):
+    """§12.2：解析 PDF 是慢的 CPU 活，那时手上不能有没提交的写事务。"""
+    import features.pdf_index.service as service
+
+    attach_pdf(db, library_id=library_id, work_id=work_id, digest=blob_store.put(make_pdf("hello")).digest)
+    enqueue_bulk_index(db, account_id=ACCOUNT, library_id=library_id, work_ids=[work_id])
+    job = _claim(db)
+    db.commit()
+    real, seen = service.extract_chunks, []
+
+    def probe(stream):
+        seen.append(db.in_transaction())
+        return real(stream)
+
+    monkeypatch.setattr(service, "extract_chunks", probe)
+
+    assert run_bulk_index_job(db, job, blob_store=blob_store).job.status == "succeeded"
+    assert seen == [False]
