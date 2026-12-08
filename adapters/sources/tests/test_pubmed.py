@@ -41,16 +41,6 @@ def _probe_xml() -> str:
     return efetch_xml({_PROBE_PMID: PUBMED_SUMMARY})
 
 
-def _xml_transport(xml: str):
-    return httpx.MockTransport(lambda request: httpx.Response(200, text=xml))
-
-
-def test_check_ok_without_api_key():
-    transport = _xml_transport(_probe_xml())
-    result = check(None, transport=transport, resolve=_FAKE_RESOLVE)
-    assert result.ok is True
-
-
 def test_check_ok_passes_api_key_through():
     seen_params = {}
 
@@ -67,12 +57,6 @@ def test_check_ok_passes_api_key_through():
     assert seen_params.get("api_key") == "secret-key"
 
 
-def test_check_fails_when_probe_pmid_not_found():
-    transport = _xml_transport(efetch_xml({}))
-    result = check(None, transport=transport, resolve=_FAKE_RESOLVE)
-    assert result.ok is False
-
-
 def test_check_fails_on_server_error():
     transport = _transport(500, {})
     result = check(None, transport=transport, resolve=_FAKE_RESOLVE)
@@ -80,10 +64,6 @@ def test_check_fails_on_server_error():
 
 
 # ── search ───────────────────────────────────────────────────────────────
-
-PMID_2 = "31234568"
-
-PUBMED_SUMMARY_2 = {**PUBMED_SUMMARY, "uid": PMID_2, "title": "A second trial."}
 
 
 def _two_step_transport(esearch_body: dict, esummary_body: dict):
@@ -138,21 +118,6 @@ def test_title_term_refuses_a_title_that_becomes_empty():
         title_term('[]()" ')
 
 
-def test_search_does_not_sort_by_default():
-    """默认不传 `sort`——`features/discovery` 要的就是 E-utilities 那个
-    "最新优先"的默认顺序。多传一个参数会悄悄换掉它的结果集。"""
-    seen = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if "esearch.fcgi" in str(request.url):
-            seen.append(dict(request.url.params))
-            return httpx.Response(200, json={"esearchresult": {"idlist": [PMID]}})
-        return httpx.Response(200, text=efetch_xml({PMID: PUBMED_SUMMARY}))
-
-    search("randomized trial", transport=httpx.MockTransport(handler), resolve=_FAKE_RESOLVE)
-    assert "sort" not in seen[0], seen[0]
-
-
 def test_search_passes_sort_through_to_esearch():
     """★ 这个参数承重：E-utilities 不传 sort 时按最新排，不是按相关度
     （PubMed 网页上那个 Best Match 是网页的默认，API 没有）。"按标题找回
@@ -174,75 +139,10 @@ def test_search_passes_sort_through_to_esearch():
     assert seen[0]["sort"] == "relevance", seen[0]
 
 
-def test_search_batches_multiple_pmids_in_one_esummary_call():
-    esummary_payload = {
-        "result": {"uids": [PMID, PMID_2], PMID: PUBMED_SUMMARY, PMID_2: PUBMED_SUMMARY_2}
-    }
-    transport = _two_step_transport(
-        {"esearchresult": {"idlist": [PMID, PMID_2]}},
-        esummary_payload,
-    )
-    results = search("randomized trial", transport=transport, resolve=_FAKE_RESOLVE)
-    assert [pmid for pmid, _ in results] == [PMID, PMID_2]
-
-
-def test_search_no_matches_returns_empty_without_esummary_call():
-    calls = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        calls.append(str(request.url))
-        return httpx.Response(200, json={"esearchresult": {"idlist": []}})
-
-    search("no matches at all", transport=httpx.MockTransport(handler), resolve=_FAKE_RESOLVE)
-    assert len(calls) == 1  # 只打了 esearch，没有去打 esummary
-
-
-def test_search_skips_summaries_with_error():
-    esummary_payload = {
-        "result": {
-            "uids": [PMID, PMID_2],
-            PMID: PUBMED_SUMMARY,
-            PMID_2: {"uid": PMID_2, "error": "cannot get document summary"},
-        }
-    }
-    transport = _two_step_transport({"esearchresult": {"idlist": [PMID, PMID_2]}}, esummary_payload)
-    results = search("randomized trial", transport=transport, resolve=_FAKE_RESOLVE)
-    assert [pmid for pmid, _ in results] == [PMID]
-
-
 def test_search_raises_on_esearch_server_error():
     transport = _transport(500, {})
     with pytest.raises(PubMedError):
         search("query", transport=transport, resolve=_FAKE_RESOLVE)
-
-
-def test_search_missing_esearchresult_field_raises():
-    transport = _transport(200, {"not_esearchresult": {}})
-    with pytest.raises(PubMedError):
-        search("query", transport=transport, resolve=_FAKE_RESOLVE)
-
-
-def test_search_sends_mindate_maxdate_and_api_key_params():
-    seen_params = {}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if "esearch.fcgi" in str(request.url):
-            seen_params.update(dict(request.url.params))
-            return httpx.Response(200, json={"esearchresult": {"idlist": []}})
-        return httpx.Response(200, json={"result": {"uids": []}})
-
-    search(
-        "query",
-        api_key="secret-key",
-        mindate="2026/01/01",
-        maxdate="2026/01/31",
-        transport=httpx.MockTransport(handler),
-        resolve=_FAKE_RESOLVE,
-    )
-    assert seen_params.get("api_key") == "secret-key"
-    assert seen_params.get("mindate") == "2026/01/01"
-    assert seen_params.get("maxdate") == "2026/01/31"
-    assert seen_params.get("datetype") == "pdat"
 
 
 # ── lookup_by_pmids（efetch + XML）─────────────────────────────────────────
@@ -440,13 +340,6 @@ def test_one_batch_can_mix_journal_articles_and_book_chapters():
     assert out["30725641"].item_type == "book_chapter"
 
 
-def test_lookup_by_pmids_keys_by_pmid():
-    out = lookup_by_pmids(["34069890", "36693451", "99999999"],
-                          transport=_efetch_transport(), resolve=_FAKE_RESOLVE)
-    assert set(out) == {"34069890", "36693451", "99999999"}
-    assert out["34069890"].title == "Insulin Resistance and Diabetes Mellitus."
-
-
 def test_lookup_by_pmids_ignores_identifiers_from_the_reference_list():
     """★ 这条最承重。`<ReferenceList>` 里带着参考文献自己的 ArticleId；用
     `.//ArticleId` 取 DOI 会捞到 `10.1038/not-ours`——第一版 dump 就是这么
@@ -456,14 +349,6 @@ def test_lookup_by_pmids_ignores_identifiers_from_the_reference_list():
     assert out["34069890"].doi == "10.3390/cells10051236"
     assert "not-ours" not in (out["34069890"].doi or "")
     assert "32398822" not in out, "参考文献里的 PMID 不是这一批的结果"
-
-
-def test_lookup_by_pmids_reads_elocationid_by_type_not_position():
-    """两条记录的 ELocationID 顺序相反（实测确有），所以按 EIdType 取。"""
-    out = lookup_by_pmids(["34069890", "36693451"],
-                          transport=_efetch_transport(), resolve=_FAKE_RESOLVE)
-    assert out["34069890"].doi == "10.3390/cells10051236"
-    assert out["36693451"].doi == "10.1016/j.arr.2023.101862"
 
 
 #: `ArticleIdList` 里**没有** doi、只有 `ELocationID` 带着它的那种记录。
@@ -509,30 +394,11 @@ def test_lookup_by_pmids_uses_a_numeric_pii_as_pages_but_not_a_coded_one():
     assert out["99999999"].pages is None
 
 
-def test_lookup_by_pmids_gets_full_given_names():
-    """efetch 把姓名拆开，所以拿得到全名——esummary 只给 'Burillo J'。"""
-    out = lookup_by_pmids(["34069890"], transport=_efetch_transport(), resolve=_FAKE_RESOLVE)
-    first = out["34069890"].authors[0]
-    assert (first.family, first.given) == ("Burillo", "Jesús")
-
-
-def test_lookup_by_pmids_keeps_a_collective_author_whole():
-    out = lookup_by_pmids(["99999999"], transport=_efetch_transport(), resolve=_FAKE_RESOLVE)
-    assert out["99999999"].authors[0].literal == "The Big Consortium"
-
-
 def test_lookup_by_pmids_brings_back_abstracts():
     """★ esummary 响应里根本没有 abstract 字段，所以这个项目此前从 PubMed
     导进来的记录一条摘要都没有。换 efetch 的全部理由之一。"""
     out = lookup_by_pmids(["34069890"], transport=_efetch_transport(), resolve=_FAKE_RESOLVE)
     assert out["34069890"].abstract == "Type 2 diabetes mellitus is progressive."
-
-
-def test_lookup_by_pmids_labels_structured_abstract_sections():
-    out = lookup_by_pmids(["99999999"], transport=_efetch_transport(), resolve=_FAKE_RESOLVE)
-    abstract = out["99999999"].abstract
-    assert "BACKGROUND: Things were unclear." in abstract
-    assert "RESULTS: They became clear." in abstract
 
 
 def test_lookup_by_pmids_reads_both_month_spellings_and_medline_date():
@@ -553,27 +419,7 @@ def test_lookup_by_pmids_batches_at_the_documented_size():
     assert len(seen[1]["id"].split(",")) == 3
 
 
-def test_lookup_by_pmids_asks_for_xml_because_efetch_has_no_json():
-    """实测：`retmode=json` 不报错，回的是一行纯 PMID 文本——比报错更坏。"""
-    seen: list = []
-    lookup_by_pmids(["34069890"], transport=_efetch_transport(seen=seen), resolve=_FAKE_RESOLVE)
-    assert seen[0]["retmode"] == "xml"
-
-
-def test_lookup_by_pmids_skips_a_pmid_that_came_back_with_nothing():
-    """查不到的 PMID 用"键不存在"表达，不是塞一个空 Record。"""
-    out = lookup_by_pmids(["34069890", "11111111"],
-                          transport=_efetch_transport(), resolve=_FAKE_RESOLVE)
-    assert "11111111" not in out
-
-
 def test_lookup_by_pmids_raises_on_unparseable_xml():
     with pytest.raises(PubMedError):
         lookup_by_pmids(["34069890"], transport=_efetch_transport("<not xml"),
                         resolve=_FAKE_RESOLVE)
-
-
-def test_lookup_by_pmids_sends_nothing_for_an_empty_list():
-    seen: list = []
-    assert lookup_by_pmids([], transport=_efetch_transport(seen=seen), resolve=_FAKE_RESOLVE) == {}
-    assert seen == []

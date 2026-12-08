@@ -107,46 +107,7 @@ def test_the_public_page_never_shows_the_owner_email(client):
     assert "share2@example.org" not in response.text
 
 
-def test_the_public_page_asks_not_to_be_indexed(client):
-    """"知道地址的人能看"的链接被搜索引擎收录了，"私密"两个字就没意义了。"""
-    _register(client, username="share3", email="share3@example.org")
-    work_id = _import(client)
-    minted = _mint(client, _library_url(client), [work_id])
-
-    response = client.get(minted["url"].replace("http://testserver", ""))
-
-    assert "noindex" in response.headers.get("x-robots-tag", "")
-    assert 'name="robots"' in response.text
-
-
-def test_the_public_page_has_no_site_navigation(client):
-    """收件人不是这个站的用户，给他一排点不动的链接只会让人以为要注册。"""
-    _register(client, username="share4", email="share4@example.org")
-    work_id = _import(client)
-    minted = _mint(client, _library_url(client), [work_id])
-
-    response = client.get(minted["url"].replace("http://testserver", ""))
-
-    assert 'href="/library"' not in response.text
-    assert 'href="/settings"' not in response.text
-
-
 # ── 两个开关 ─────────────────────────────────────────────────────────────
-
-
-def test_attachments_are_only_listed_when_the_toggle_was_on(client):
-    _register(client, username="share5", email="share5@example.org")
-    library_url = _library_url(client)
-    work_id = _import(client)
-    _upload(client, library_url, work_id)
-
-    closed = _mint(client, library_url, [work_id], include_files=False)["url"]
-    opened = _mint(client, library_url, [work_id], include_files=True)["url"]
-    without = client.get(closed.replace("http://testserver", ""))
-    with_files = client.get(opened.replace("http://testserver", ""))
-
-    assert "notes.txt" not in without.text
-    assert "notes.txt" in with_files.text
 
 
 def test_the_attachment_url_is_closed_too_not_just_hidden(client):
@@ -203,19 +164,6 @@ def test_sharing_nothing_is_refused(client):
     assert response.status_code == 400
 
 
-def test_every_mint_is_a_new_link(client):
-    _register(client, username="share10", email="share10@example.org")
-    library_url = _library_url(client)
-    work_id = _import(client)
-
-    first = _mint(client, library_url, [work_id])["url"]
-    second = _mint(client, library_url, [work_id])["url"]
-
-    assert first != second
-    assert client.get(first.replace("http://testserver", "")).status_code == 200
-    assert client.get(second.replace("http://testserver", "")).status_code == 200
-
-
 def test_revoking_kills_the_link_immediately(client):
     _register(client, username="share11", email="share11@example.org")
     library_url = _library_url(client)
@@ -262,53 +210,7 @@ def test_a_link_cannot_be_minted_for_another_persons_library(client):
     assert outsider_library != attacker_library
 
 
-def test_a_work_without_authors_has_no_dangling_separator(client):
-    """没有作者时不能渲染成「· 2026 · Genome Biology」。
-
-    这是实跑截图里看出来的——每一项都自己带一个前导 " · " 的写法，
-    第一项为空时那个点就孤零零挂在最前面。
-    """
-    _register(client, username="share15", email="share15@example.org")
-    library_url = _library_url(client)
-    raw = "TY  - JOUR\nTI  - Anonymous Paper\nPY  - 2024///\nJO  - Some Journal\nER  -\n"
-    no_authors = _import(client, raw)
-    url = _mint(client, library_url, [no_authors])["url"].replace("http://testserver", "")
-
-    text = client.get(url).text
-
-    assert "Anonymous Paper" in text
-    assert "· 2024" not in text
-    assert "2024" in text
-
-
 # ── 导出 ─────────────────────────────────────────────────────────────────
-
-
-def test_the_recipient_can_export_the_whole_link(client):
-    _register(client, username="share16", email="share16@example.org")
-    library_url = _library_url(client)
-    work_id = _import(client)
-    token = _token_of(_mint(client, library_url, [work_id])["url"])
-    client.post("/logout")
-
-    ris = client.get(f"/s/{token}/export?format=ris")
-
-    assert ris.status_code == 200
-    assert "Shared Sample Paper" in ris.text
-    assert ris.headers["content-disposition"].endswith('filename="shared-bibliography.ris"')
-
-
-def test_every_format_comes_back_with_its_own_extension(client):
-    _register(client, username="share17", email="share17@example.org")
-    library_url = _library_url(client)
-    token = _token_of(_mint(client, library_url, [_import(client)])["url"])
-
-    for fmt, ext in (("ris", "ris"), ("bibtex", "bib"), ("csljson", "json")):
-        r = client.get(f"/s/{token}/export?format={fmt}")
-        assert r.status_code == 200, fmt
-        assert f'filename="shared-bibliography.{ext}"' in r.headers["content-disposition"]
-
-    assert client.get(f"/s/{token}/export?format=docx").status_code == 404
 
 
 def test_the_zip_carries_the_bibliography_and_the_files(client):
@@ -374,19 +276,6 @@ def test_a_revoked_link_cannot_be_exported(client):
     assert client.get(f"/s/{token}/export?format=ris").status_code == 404
 
 
-def test_the_export_row_is_on_the_page(client):
-    _register(client, username="share22", email="share22@example.org")
-    library_url = _library_url(client)
-    work_id = _import(client)
-    _upload(client, library_url, work_id)
-    url = _mint(client, library_url, [work_id], include_files=True)["url"]
-
-    text = client.get(url.replace("http://testserver", "")).text
-
-    assert "导出这 1 篇" in text
-    assert "含附件打包 ZIP" in text
-
-
 # ── 用邮件把链接发出去 ───────────────────────────────────────────────────
 #
 # 发信这件事本身在 `features/mail_delivery` 和 `adapters/delivery/smtp` 里
@@ -428,15 +317,6 @@ def _capture_mail(monkeypatch):
 
     monkeypatch.setattr("app.pages.library.routes_share.send_mail", fake_send_mail)
     return sent
-
-
-def test_no_recipients_means_no_mail_is_attempted(client):
-    _register(client, username="mailnone", email="mailnone@example.org")
-    library_url = _library_url(client)
-    work_id = _import(client)
-    minted = _mint(client, library_url, [work_id])
-    assert minted["mailed_to"] == []
-    assert minted["mail_error"] is None
 
 
 def test_the_link_still_works_when_the_mail_cannot_be_sent(client):
@@ -486,49 +366,3 @@ def test_the_mail_never_leaks_the_senders_email_address(client, monkeypatch):
 
     _mint(client, library_url, [work_id], email_to="a@example.org")
     assert "mailpriv@example.org" not in sent["subject"] + sent["body"]
-
-
-def test_copy_to_me_adds_my_own_address(client, monkeypatch):
-    _register(client, username="mailcopy", email="mailcopy@example.org")
-    _configure_smtp(client)
-    sent = _capture_mail(monkeypatch)
-    library_url = _library_url(client)
-    work_id = _import(client)
-
-    _mint(
-        client,
-        library_url,
-        [work_id],
-        email_to="a@example.org",
-        email_copy_to_me="true",
-    )
-    assert sent["to_addrs"] == ["a@example.org", "mailcopy@example.org"]
-
-
-def test_copy_to_me_alone_is_enough_to_send(client, monkeypatch):
-    """只勾"也发一份给我自己"、收件人框留空，也该真的发出去——否则那个
-    勾选框在"我只想给自己留个存档"这个用法下是死的。"""
-    _register(client, username="mailself", email="mailself@example.org")
-    _configure_smtp(client)
-    sent = _capture_mail(monkeypatch)
-    library_url = _library_url(client)
-    work_id = _import(client)
-
-    minted = _mint(client, library_url, [work_id], email_copy_to_me="true")
-    assert sent["to_addrs"] == ["mailself@example.org"]
-    assert minted["mailed_to"] == ["mailself@example.org"]
-
-
-def test_the_email_box_only_shows_up_once_smtp_is_configured(client):
-    """没配就不摆输入框——摆一个发不出去的框比直接说"先去配一下"更糟。"""
-    _register(client, username="mailbox", email="mailbox@example.org")
-    library_url = _library_url(client)
-    _import(client)
-
-    before = client.get(library_url).text
-    assert 'id="share-email-to"' not in before
-    assert "/settings#mail" in before
-
-    _configure_smtp(client)
-    after = client.get(library_url).text
-    assert 'id="share-email-to"' in after

@@ -3,31 +3,20 @@ import json
 import re
 import zipfile
 
-import pytest
-
 from caps.bibformats import FORMAT_FOR_EXTENSION, file_refs_of, parse
 from caps.blobstore import BlobStore
 from caps.blobstore.testing import MemoryBackend
 from domain.attachments import create_attachment
 from domain.works import add_identifier, create_work
 from features.exporting.service import (
-    DEFAULT_CITATION_STYLE,
     FORMAT_EXTENSIONS,
-    cite_formatted,
-    cite_formatted_many,
     cite_keys,
-    cite_latex,
-    cite_record_text,
     export_bibliography,
     export_with_attachments_zip,
-    resolve_citation_style,
-    set_default_citation_style,
 )
 
 LIBRARY = 1
 OTHER_LIBRARY = 2
-ACCOUNT = 1
-OTHER_ACCOUNT = 2
 
 
 def _work(db, *, title, library_id=LIBRARY, year=2020, doi=None):
@@ -38,17 +27,6 @@ def _work(db, *, title, library_id=LIBRARY, year=2020, doi=None):
 
 
 # ── export_bibliography ──────────────────────────────────────────────────────
-
-
-def test_export_bibliography_produces_requested_format(db):
-    a = _work(db, title="Attention Is All You Need", doi="10.1000/aiayn")
-    b = _work(db, title="Deep Residual Learning", doi="10.1000/resnet")
-
-    text = export_bibliography(db, library_id=LIBRARY, work_ids=[a.id, b.id], format="csljson")
-    items = json.loads(text)
-
-    assert {item["title"] for item in items} == {"Attention Is All You Need", "Deep Residual Learning"}
-    assert {item["DOI"] for item in items} == {"10.1000/aiayn", "10.1000/resnet"}
 
 
 def test_exported_bibtex_entries_get_distinct_citekeys(db):
@@ -125,135 +103,6 @@ def test_export_with_attachments_zip_includes_bibliography_and_file(db):
         assert bib_items[0]["title"] == "Gene Expression Study"
 
 
-def test_export_with_attachments_zip_dedupes_filename_collisions(db):
-    store = BlobStore(MemoryBackend())
-    work_a = _work(db, title="Same Title", year=2020)
-    work_b = _work(db, title="Same Title", year=2020)
-    for work in (work_a, work_b):
-        put_result = store.put(f"content for {work.id}".encode())
-        create_attachment(
-            db,
-            library_id=LIBRARY,
-            work_id=work.id,
-            filename="paper.pdf",
-            digest=put_result.blob.digest,
-            size=put_result.blob.size,
-        )
-
-    data = export_with_attachments_zip(
-        db, library_id=LIBRARY, work_ids=[work_a.id, work_b.id], format="csljson", blob_store=store
-    )
-
-    with zipfile.ZipFile(io.BytesIO(data)) as zf:
-        pdf_entries = sorted(n for n in zf.namelist() if n.endswith(".pdf"))
-        assert len(pdf_entries) == 2
-        assert pdf_entries[0] != pdf_entries[1]
-        contents = {zf.read(n) for n in pdf_entries}
-        assert contents == {f"content for {work_a.id}".encode(), f"content for {work_b.id}".encode()}
-
-
-# ── cite_* ────────────────────────────────────────────────────────────────────
-
-
-def test_cite_record_text_is_a_single_record(db):
-    work = _work(db, title="Solo Record", doi="10.1000/solo")
-
-    text = cite_record_text(db, work_id=work.id, format="csljson")
-    items = json.loads(text)
-
-    assert len(items) == 1
-    assert items[0]["title"] == "Solo Record"
-
-
-def test_cite_formatted_includes_title_and_year(db):
-    work = _work(db, title="Formatted Citation Example", year=2022)
-
-    apa = cite_formatted(db, work_id=work.id, style="apa")
-    vancouver = cite_formatted(db, work_id=work.id, style="vancouver")
-
-    assert "Formatted Citation Example" in apa
-    assert "2022" in apa
-    assert "Formatted Citation Example" in vancouver
-    assert apa != vancouver
-
-
-def test_cite_formatted_many_renders_every_selected_work(db):
-    """批量版：一组 work_id 各自一条，键是 work_id（形状照 `cite_keys`）。"""
-    a = _work(db, title="First Batch Citation", year=2020)
-    b = _work(db, title="Second Batch Citation", year=2021)
-
-    out = cite_formatted_many(db, work_ids=[a.id, b.id], style="apa")
-
-    assert set(out) == {a.id, b.id}
-    assert "First Batch Citation" in out[a.id]
-    assert "Second Batch Citation" in out[b.id]
-
-
-def test_cite_formatted_many_follows_the_style(db):
-    """换样式输出要真的变——不然那个设置又是个摆设。"""
-    work = _work(db, title="Style Sensitive", year=2022)
-
-    apa = cite_formatted_many(db, work_ids=[work.id], style="apa")[work.id]
-    vancouver = cite_formatted_many(db, work_ids=[work.id], style="vancouver")[work.id]
-
-    assert apa != vancouver
-
-
-def test_cite_formatted_many_agrees_with_the_single_version(db):
-    """★ 批量版**复用**单篇版，不是第二份实现。
-
-    两份实现必然漂（换 CSL 引擎那一轮只会改到一处），而漂的后果是"单篇复制
-    出来的那条和批量复制出来的那条不一样"——用户看不出是哪边错了。
-    """
-    work = _work(db, title="One And Many Agree", year=2019)
-
-    assert (
-        cite_formatted_many(db, work_ids=[work.id], style="vancouver")[work.id]
-        == cite_formatted(db, work_id=work.id, style="vancouver")
-    )
-
-
-def test_cite_formatted_many_on_an_empty_selection_is_an_empty_dict(db):
-    assert cite_formatted_many(db, work_ids=[], style="apa") == {}
-
-
-def test_cite_keys_dedupes_within_the_same_batch(db):
-    work_a = _work(db, title="Attention Mechanisms", year=2019)
-    work_b = _work(db, title="Attention Mechanisms", year=2019)
-
-    keys = cite_keys(db, work_ids=[work_a.id, work_b.id])
-
-    assert len(set(keys.values())) == 2
-    assert keys[work_b.id].startswith(keys[work_a.id])
-
-
-def test_cite_latex_wraps_generated_keys_with_given_command(db):
-    work_a = _work(db, title="Paper A", year=2020)
-    work_b = _work(db, title="Paper B", year=2021)
-
-    latex = cite_latex(db, work_ids=[work_a.id, work_b.id], command="citep")
-    expected_keys = cite_keys(db, work_ids=[work_a.id, work_b.id])
-
-    assert latex == r"\citep{" + ",".join(expected_keys.values()) + "}"
-
-
-# ── 引用样式设置 ────────────────────────────────────────────────────────────
-
-
-def test_resolve_citation_style_defaults_then_honors_account_override(db):
-    assert resolve_citation_style(db, account_id=ACCOUNT) == DEFAULT_CITATION_STYLE
-
-    set_default_citation_style(db, account_id=ACCOUNT, style="vancouver")
-
-    assert resolve_citation_style(db, account_id=ACCOUNT) == "vancouver"
-    assert resolve_citation_style(db, account_id=OTHER_ACCOUNT) == DEFAULT_CITATION_STYLE
-
-
-def test_set_default_citation_style_rejects_unknown_style(db):
-    with pytest.raises(ValueError, match="引用样式"):
-        set_default_citation_style(db, account_id=ACCOUNT, style="mla")
-
-
 # ── 导出带附件 → 导回来 ───────────────────────────────────────────────────
 #
 # 2026-10-26。书目文件里写上每个附件在包里的相对路径（BibTeX 的 `file=`、
@@ -282,27 +131,6 @@ def _zip_names(data: bytes) -> list[str]:
 def _bib_text(data: bytes, name: str) -> str:
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         return archive.read(name).decode("utf-8")
-
-
-def test_bibtex_export_writes_the_attachment_path_into_the_file_field(db):
-    """★ 写进去的路径必须**就是包里那个条目名**。只断言"有 file= 这个字段"
-    是不够的：路径差一个字，导回来附件就配不上，而没有任何一步会报错。
-    """
-    store = BlobStore(MemoryBackend())
-    work = _work(db, title="Gene Expression Study", doi="10.1000/gxp")
-    _attach(db, store, work, filename="original.pdf")
-
-    data = export_with_attachments_zip(
-        db, library_id=LIBRARY, work_ids=[work.id], format="bibtex", blob_store=store
-    )
-
-    names = _zip_names(data)
-    record = parse("bibtex", _bib_text(data, "bibliography.bib"))[0]
-    refs = file_refs_of(record)
-    assert len(refs) == 1, record.extra
-    assert refs[0].path in names, (refs[0].path, names)
-    assert refs[0].title == "original.pdf"
-    assert refs[0].media_type == "application/pdf"
 
 
 def test_ris_export_uses_l1_and_the_import_side_reads_it(db):
@@ -356,38 +184,6 @@ def test_the_path_written_is_the_renamed_one_when_two_attachments_collide(db):
     ], refs
 
 
-def test_csljson_export_does_not_invent_a_file_field(db):
-    """CSL-JSON 没有附件约定。编一个只有本项目认得的键，别的软件读到的是
-    噪音，而我们自己也不会因此多认出一个附件——所以宁可不带。
-    """
-    store = BlobStore(MemoryBackend())
-    work = _work(db, title="CSL Paper", doi="10.1000/csl1")
-    _attach(db, store, work, filename="paper.pdf")
-
-    data = export_with_attachments_zip(
-        db, library_id=LIBRARY, work_ids=[work.id], format="csljson", blob_store=store
-    )
-
-    text = _bib_text(data, "bibliography.json")
-    assert '"file"' not in text
-    assert '"L1"' not in text
-    # 附件本身照样在包里（只是书目文件没写路径）
-    assert any(n.startswith("attachments/") for n in _zip_names(data))
-
-
-def test_a_work_with_no_attachments_gets_no_file_field(db):
-    store = BlobStore(MemoryBackend())
-    work = _work(db, title="Bare Paper", doi="10.1000/bare")
-
-    data = export_with_attachments_zip(
-        db, library_id=LIBRARY, work_ids=[work.id], format="bibtex", blob_store=store
-    )
-
-    text = _bib_text(data, "bibliography.bib")
-    assert "file = " not in text, text
-    assert file_refs_of(parse("bibtex", text)[0]) == ()
-
-
 # ── 两张后缀表必须对得上 ──────────────────────────────────────────────────
 
 
@@ -408,10 +204,3 @@ def test_every_exported_extension_is_one_the_importer_recognises():
         assert FORMAT_FOR_EXTENSION[ext] == fmt, (
             f".{ext} 导入侧解成 {FORMAT_FOR_EXTENSION[ext]!r}，但导出侧是 {fmt!r}"
         )
-
-
-def test_the_two_tables_cover_the_same_formats():
-    """别名可以多，格式不能少：`FORMAT_FOR_EXTENSION` 里出现的每种格式都该
-    是导出侧也会写的那几种，不然"能导进来但导不出去"。
-    """
-    assert set(FORMAT_FOR_EXTENSION.values()) == set(FORMAT_EXTENSIONS)

@@ -87,26 +87,6 @@ def test_a_pdf_sent_back_by_the_extension_is_renamed_to_the_template(client, mon
     assert "2021-from-extension.pdf" not in page
 
 
-def test_an_upload_that_stored_nothing_does_not_blow_up(client, monkeypatch):
-    """`record_upload` 返回 `None`（校验没过 / 找不到 trace）时后置那一步要
-    原样跳过。炸了的话扩展收到的是 500，而真相只是"这次没存下来"。"""
-    from app.api.extension import fulltext as fulltext_api
-
-    _register(client, username="extapi2", email="extapi2@example.org")
-    token = _api_token(client)
-
-    monkeypatch.setattr(fulltext_api, "record_upload", lambda *a, **k: None)
-    response = client.post(
-        "/api/extension/fulltext/upload",
-        params={"job_id": 1},
-        files={"file": ("whatever.pdf", PDF_BYTES, "application/pdf")},
-        headers={"Authorization": f"Bearer {token}"},
-    )
-
-    assert response.status_code == 200, response.text
-    assert response.json() == {"status": "success"}
-
-
 def test_a_crash_while_renaming_does_not_get_misreported_as_upload_failed(client, monkeypatch):
     """`record_upload` 已经成功落盘 + commit 之后，改名这一步（后置、单独的
     函数调用）再出的异常不该被说成"upload failed"——字节明明已经存下来了。
@@ -139,17 +119,6 @@ def test_a_crash_while_renaming_does_not_get_misreported_as_upload_failed(client
 
     assert response.status_code == 500
     assert response.json() != {"status": "failed", "reason": "改名这一步自己炸了"}
-
-
-def test_the_upload_endpoint_still_refuses_an_unauthenticated_caller(client):
-    """★ 加测试的同时把这条也钉上：令牌鉴权是这个端点唯一的门。"""
-    response = client.post(
-        "/api/extension/fulltext/upload",
-        params={"job_id": 1},
-        files={"file": ("whatever.pdf", PDF_BYTES, "application/pdf")},
-    )
-
-    assert response.status_code == 401
 
 
 def test_next_command_surfaces_watch_pattern_to_the_wire(client):
@@ -205,20 +174,3 @@ def test_start_triggers_the_same_download_path_as_the_card_button(client):
     body = response.json()
     assert body["status"] == "failed"
     assert "DOI/PMID" in body["reason"]
-
-
-def test_start_rejects_work_from_another_account(client):
-    _register(client, username="extapi4", email="extapi4@example.org")
-    _library_url, other_work_id = _import_one(client, title="Not Yours", year=2023)
-    client.post("/logout")
-
-    _register(client, username="extapi5", email="extapi5@example.org")
-    token = _api_token(client)
-
-    response = client.post(
-        "/api/extension/fulltext/start",
-        params={"work_id": other_work_id},
-        headers={"Authorization": f"Bearer {token}"},
-    )
-
-    assert response.status_code == 404

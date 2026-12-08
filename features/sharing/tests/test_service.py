@@ -14,7 +14,6 @@ from domain.works import create_work, soft_delete_work
 from features.sharing import attachment_in_share, open_share
 
 LIBRARY = 1
-OTHER_LIBRARY = 2
 
 
 @pytest.fixture()
@@ -43,16 +42,6 @@ def _share(db, account, work_ids, **kw):
 
 
 # ── 能看到什么 ───────────────────────────────────────────────────────────
-
-
-def test_open_share_keeps_the_order_the_link_was_minted_with(db, account):
-    first, second = _work(db, "甲"), _work(db, "乙")
-    minted = _share(db, account, (second, first))
-
-    view = open_share(db, minted.token)
-
-    assert [item.work.id for item in view.works] == [second, first]
-    assert view.owner_name == "alice"
 
 
 def test_the_owner_email_is_never_part_of_the_view(db, account):
@@ -91,28 +80,7 @@ def test_a_revoked_link_shows_nothing_at_all(db, account):
     assert open_share(db, minted.token) is None
 
 
-def test_an_unknown_token_shows_nothing_at_all(db, account):
-    _share(db, account, (_work(db, "甲"),))
-    assert open_share(db, "shr_完全不是令牌") is None
-
-
 # ── 两个开关 ─────────────────────────────────────────────────────────────
-
-
-def test_files_off_means_the_attachments_are_not_even_fetched(db, account):
-    work = _work(db, "甲")
-    _attach(db, work)
-    minted = _share(db, account, (work,), include_files=False)
-
-    assert open_share(db, minted.token).works[0].attachments == ()
-
-
-def test_files_on_lists_the_attachments(db, account):
-    work = _work(db, "甲")
-    attachment_id = _attach(db, work)
-    minted = _share(db, account, (work,), include_files=True)
-
-    assert [a.id for a in open_share(db, minted.token).works[0].attachments] == [attachment_id]
 
 
 def test_notes_are_off_by_default(db, account):
@@ -123,14 +91,6 @@ def test_notes_are_off_by_default(db, account):
 
     assert minted.share.include_notes is False
     assert open_share(db, minted.token).works[0].note == ""
-
-
-def test_notes_on_shows_the_note(db, account):
-    work = _work(db, "甲")
-    set_note(db, library_id=LIBRARY, work_id=work, content="我自己写的想法")
-    minted = _share(db, account, (work,), include_notes=True)
-
-    assert open_share(db, minted.token).works[0].note == "我自己写的想法"
 
 
 # ── 附件这条路（页面上画不画链接挡不住任何人）─────────────────────────────

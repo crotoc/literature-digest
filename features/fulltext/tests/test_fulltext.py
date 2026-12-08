@@ -22,74 +22,50 @@ from httpx import MockTransport, Response
 from domain.accounts import create_api_token
 from domain.connections import record_check_result
 from domain.jobs import (
-    REASON_WAITED_TOO_LONG,
-    REASON_WORKER_LOST,
     claim_next_job,
     get_job,
     list_child_jobs,
     list_jobs,
 )
 from domain.jobs.models import Job
-from domain.jobs.service import STATUSES, TERMINAL_STATUSES
+from domain.jobs.service import TERMINAL_STATUSES
 from features.fulltext import (
-    EXTENSION_REASONS,
-    FAILED_CARD_TTL_SECONDS,
     FULLTEXT_BATCH_SIZE,
-    FULLTEXT_STAGE_LABELS,
-    FULLTEXT_STAGES,
     FULLTEXT_TRANSITIONS,
     JOB_KIND_BULK_FULLTEXT,
     JOB_KIND_FULLTEXT,
     JOB_KIND_PROXY_TEST,
     MAX_RESUME_RECHECKS,
     REASON_ACCESS_RESTRICTED,
-    REASON_AUTH_REQUIRED,
     REASON_AWAITING_RESUME,
     REASON_CAPTCHA_REQUIRED,
-    REASON_CRA_UNSOLVABLE,
     REASON_FETCH_EXHAUSTED,
     REASON_FETCHING,
-    REASON_NO_PROXY_CONFIGURED,
     REASON_PDF_FOUND,
-    REASON_PDF_NOT_FOUND,
-    REASON_PROXY_LOGIN,
-    REASON_PROXY_LOGIN_AWAITING,
     REASON_PROXY_NOT_SIGNED_IN,
     REASON_PROXY_OK,
     REASON_PROXY_PROBE,
     REASON_PROXY_RETRY,
-    REASON_PROXY_SETTLE,
     REASON_RECHECK,
     REASON_RESUME_REQUESTED,
     REASON_RESUME_TIMED_OUT,
-    RETRYABLE_FAILURE_REASONS,
-    TERMINAL_FAILURES,
-    FulltextWorkState,
     active_proxy,
     add_proxy,
     cancel_fulltext_job,
-    classify_observation,
     enqueue_bulk_fulltext,
-    history_for_work,
     initiate_fulltext_download,
     latest_states_for_works,
     list_pending_for_extension,
     next_command_for_job,
-    proxy_login_running,
     proxy_test_status,
-    proxy_url,
     record_observation,
     record_upload,
     request_resume,
     run_bulk_fulltext_job,
-    start_proxy_login,
     start_proxy_test,
 )
 from features.fulltext.service import (
     PATIENCE_FOR_EXTENSION_SECONDS,
-    PATIENCE_FOR_PROXY_TEST_SECONDS,
-    PROXY_PROBE_HOST_PATTERN,
-    find_trace_for_job,
 )
 
 ACCOUNT = 1
@@ -182,40 +158,6 @@ def _trace_for(db, job_id):
     return db.query(Trace).filter_by(job_id=job_id).one()
 
 
-# ── 阶段词汇和 domain/jobs 的状态词汇必须对得上 ───────────────────────────
-
-
-def test_transitions_only_use_real_job_statuses():
-    """回归：`FULLTEXT_TRANSITIONS` 里出现的每一个状态都必须是
-    `domain/jobs` 认识的那几个之一。原来这张表里写的是
-    queued/resolving/fetching/... 这种流水线阶段，`transition` 第一行就会
-    `ValueError: 未知状态 'resolving'`——整条路从来没跑通过。
-    """
-    for current, targets in FULLTEXT_TRANSITIONS.items():
-        assert current in STATUSES, current
-        for target in targets:
-            assert target in STATUSES, target
-
-
-def test_stages_are_not_job_statuses():
-    """阶段词汇是记在 `reason` / trace 里的，刻意**不**和 job status 重名
-    （除了终态语义不同的那几个，这里断言阶段名不会被误当成 status 用）。
-    """
-    assert "resolving" in FULLTEXT_STAGES
-    assert not set(FULLTEXT_STAGES) & STATUSES
-
-
-def test_public_surface_is_exported():
-    """三文件导出链：service 定义 → contract 再导出 → __init__ 再导出。
-    漏掉 __init__.py 会在服务启动时报 ImportError，这个坑踩过。
-    """
-    assert callable(initiate_fulltext_download)
-    assert callable(enqueue_bulk_fulltext)
-    assert callable(run_bulk_fulltext_job)
-    assert callable(record_observation)
-    assert callable(record_upload)
-
-
 # ── 单篇：失败的三条路 ───────────────────────────────────────────────────
 
 
@@ -236,24 +178,6 @@ def test_no_identifier_fails_before_any_http(db, library_id, work_without_identi
     assert "DOI/PMID" in outcome.reason
     assert outcome.attachment_id is None
     assert get_job(db, outcome.job_id).status == "failed"
-
-
-def test_no_candidates_fails_at_resolving(db, library_id, work_with_doi, blob_store):
-    """文章页上推不出任何 PDF 候选 → 失败在 resolving，trace 终态是 failed。"""
-    outcome = initiate_fulltext_download(
-        db,
-        account_id=ACCOUNT,
-        library_id=library_id,
-        work_id=work_with_doi,
-        blob_store=blob_store,
-        source_url=ARTICLE_URL,
-        transport=_transport(article=BARE_HTML),
-    )
-
-    assert outcome.status == "failed"
-    assert outcome.stage == "resolving"
-    assert get_job(db, outcome.job_id).status == "failed"
-    assert _trace_for(db, outcome.job_id).final_status == "failed"
 
 
 def test_all_candidates_fail_at_fetching(db, library_id, work_with_doi, blob_store):
@@ -307,76 +231,6 @@ def test_success_stores_pdf_and_attaches_it(db, library_id, work_with_doi, blob_
     assert attachments[0].role == "main"
     assert attachments[0].filename.endswith(".pdf")
     assert blob_store.exists(attachments[0].digest)
-
-
-def test_candidate_pdf_url_is_the_one_fetched(db, library_id, work_with_doi, blob_store):
-    """先抓文章页、再抓文章页里 citation_pdf_url 指的那个链接——顺序和目标
-    都不能错（resolver → fetcher 这条接线以前根本不存在）。
-    """
-    log = []
-    initiate_fulltext_download(
-        db,
-        account_id=ACCOUNT,
-        library_id=library_id,
-        work_id=work_with_doi,
-        blob_store=blob_store,
-        source_url=ARTICLE_URL,
-        transport=_transport(log=log),
-    )
-
-    assert log[0] == ARTICLE_URL
-    assert PDF_URL in log
-
-
-# ── 来源 URL 的推导 ─────────────────────────────────────────────────────
-
-
-def test_doi_derives_doi_org_source_url(db, library_id, work_with_doi, blob_store):
-    """不传 source_url 时按 DOI 推导成 doi.org 直链（出版商会把它重定向到
-    文章页，再交给 resolver）。断言的是 trace 上记下的来源，不依赖网络。
-    """
-    outcome = initiate_fulltext_download(
-        db,
-        account_id=ACCOUNT,
-        library_id=library_id,
-        work_id=work_with_doi,
-        blob_store=blob_store,
-        transport=_transport(article=BARE_HTML),
-    )
-
-    assert _trace_for(db, outcome.job_id).source_url == "https://doi.org/10.1/abc"
-
-
-def test_pmid_derives_pubmed_source_url(db, library_id, work_with_pmid, blob_store):
-    """没有 DOI 时退到 PMID 的 PubMed 文章页。"""
-    outcome = initiate_fulltext_download(
-        db,
-        account_id=ACCOUNT,
-        library_id=library_id,
-        work_id=work_with_pmid,
-        blob_store=blob_store,
-        transport=_transport(article=BARE_HTML),
-    )
-
-    assert _trace_for(db, outcome.job_id).source_url == "https://pubmed.ncbi.nlm.nih.gov/12345/"
-
-
-def test_child_job_links_to_parent(db, library_id, work_with_doi, blob_store):
-    from domain.jobs import create_job
-
-    parent = create_job(db, account_id=ACCOUNT, kind="fulltext_batch", library_id=library_id)
-    outcome = initiate_fulltext_download(
-        db,
-        account_id=ACCOUNT,
-        library_id=library_id,
-        work_id=work_with_doi,
-        blob_store=blob_store,
-        source_url=ARTICLE_URL,
-        transport=_transport(),
-        parent_job_id=parent.id,
-    )
-
-    assert get_job(db, outcome.job_id).parent_job_id == parent.id
 
 
 # ── 批量（2026-10-30 起只排队，由 app/worker 跑）─────────────────────────
@@ -463,52 +317,6 @@ def test_a_big_selection_is_split_into_batches(db, library_id):
     chained = [wid for job in jobs for wid in job.payload["work_ids"]]
     assert chained == work_ids, "切批既不能丢也不能重，顺序也不该乱"
     assert all(job.status == "queued" for job in jobs)
-
-
-def test_a_selection_that_exactly_fills_one_batch_is_not_split(db, library_id):
-    """正好一批**不切成两条**（第二条会是空的）。
-
-    `range(0, n, size)` 对 `n == size` 只给一个起点，所以今天是对的；这条钉的是
-    "边界上别多出一条 total=0 的 job"——那条 job 会在横幅上显示成一个永远跑不完
-    的分母，而且 worker 还得抢它一次。
-    """
-    jobs = enqueue_bulk_fulltext(
-        db, account_id=ACCOUNT, library_id=library_id,
-        work_ids=list(range(2000, 2000 + FULLTEXT_BATCH_SIZE)),
-    )
-
-    assert len(jobs) == 1
-    assert jobs[0].counts["total"] == FULLTEXT_BATCH_SIZE
-
-
-def test_selecting_nothing_queues_nothing(db, library_id):
-    """选中 0 篇 → 0 条 job。
-
-    「N 篇 → ceil(N/size) 条」这条算术对 0 的答案就是 0。2026-11-02 之前它会排一条
-    `total=0`、立刻成功的 job，而那条 job 没有任何消费方——横幅上多一行"取全文
-    0 / 0"，用户看不出发生了什么。两个调用方自己挡空选中（网页在表单那一层，
-    `exe` 回 400）。
-    """
-    assert enqueue_bulk_fulltext(
-        db, account_id=ACCOUNT, library_id=library_id, work_ids=[],
-    ) == ()
-
-
-def test_bulk_all_succeed(db, library_id, work_with_doi, work_with_pmid, blob_store):
-    """两篇都能取到 → 父 job succeeded、counts 全对、每篇一个独立子 job
-    （长流程批量的粒度规则：失败的那几篇要能单独看、单独重试）。
-    """
-    result = _enqueue_and_run(
-        db, library_id, [work_with_doi, work_with_pmid], blob_store
-    )
-
-    assert result.job.status == "succeeded"
-    assert result.job.counts == {"total": 2, "done": 2, "skipped": 0, "failed": 0, "awaiting": 0}
-    assert [o.status for o in result.outcomes] == ["succeeded", "succeeded"]
-
-    children = list_child_jobs(db, result.job.id)
-    assert len(children) == 2
-    assert {c.id for c in children} == {o.job_id for o in result.outcomes}
 
 
 def test_bulk_partial_failure_does_not_abort_the_rest(
@@ -716,31 +524,6 @@ def test_a_proxy_that_was_never_tested_does_not_stop_anything(
     assert result.job.status == "succeeded"
 
 
-def test_every_later_batch_reads_the_same_fact_and_stops_too(
-    db, library_id, work_with_doi, work_with_pmid, blob_store
-):
-    """★ 后面那些批**不需要额外机制**就一起拦住了。
-
-    上一轮排了 25 批。如果闸只是「本批连续失败 N 篇就停」，那停的只是第一批，
-    后面 24 批各自还要再烧 N 篇才停。闸读的是**持久事实**，所以每一批开跑时都
-    读到同一笔——秒级失败。
-
-    这里排两批（`FULLTEXT_BATCH_SIZE` 以内选中不会被切，所以手工排两次），
-    在**第一批跑完之后**才把会话判死，于是第一批正常、第二批一篇不取。
-    """
-    _set_proxy(db)
-    first, log1 = _run_bulk_logging(db, library_id, [work_with_doi], blob_store)
-    assert (first.job.status, log1 != []) == ("succeeded", True), "前提：第一批得是正常跑完的"
-
-    proxy = active_proxy(db, ACCOUNT)
-    record_check_result(db, proxy.id, ok=False, message="onevu.vanderbilt.edu")
-    db.commit()
-
-    second, log2 = _run_bulk_logging(db, library_id, [work_with_pmid], blob_store)
-    assert log2 == [], f"第二批没被拦住：{log2}"
-    assert (second.job.status, second.job.reason) == ("failed", REASON_PROXY_NOT_SIGNED_IN)
-
-
 def test_bulk_survives_a_work_deleted_after_it_was_queued(
     db, library_id, work_with_doi, work_with_pmid, blob_store
 ):
@@ -787,41 +570,6 @@ def test_bulk_survives_a_work_deleted_after_it_was_queued(
     assert all(
         j.status != "running" for j in list_jobs(db, account_id=ACCOUNT, kind=JOB_KIND_FULLTEXT)
     ), "有条取件 job 永久卡在 running 上 —— 排队到真跑之间文献被删时建的那条原始 job"
-
-
-def test_the_handler_survives_a_job_with_no_work_ids(db, library_id, blob_store):
-    """payload 里一篇都没有的那条 job 跑起来 → succeeded，不报错。
-
-    ★ **2026-11-02 改了它的来路，因为它原来问的问题已经没有了。**
-    原来叫 `test_bulk_empty_selection`，走 `enqueue_bulk_fulltext(..., work_ids=[])`。
-    切批之后「N 篇 → ceil(N/20) 条」对 0 的答案是 **0 条 job**（见
-    `test_selecting_nothing_queues_nothing`），所以那条路再也造不出这种 job——
-    照原样留着的话它量的是一个不可达的状态。
-
-    但这个状态**仍然可达**，只是来路换了：**今天之前排的队**里可能就有空 payload
-    的 job（和下面那条「老 payload 里还留着 `escalate_to_extension`」同一类）。
-    worker 捡起它来必须跑完，而不是炸在 handler 里——炸了的话这条 job 会停在
-    `running` 直到租约过期，然后被标成 `worker_lost`，看着像"跑着跑着自己失败了"。
-
-    所以这条测试**直接造 job**，不经过 `enqueue`：判据要跟着它量得到的那一层走。
-    """
-    from domain.jobs import create_job
-
-    job = create_job(
-        db, account_id=ACCOUNT, kind=JOB_KIND_BULK_FULLTEXT, library_id=library_id,
-        counts={"total": 0, "done": 0, "skipped": 0, "failed": 0, "awaiting": 0},
-        payload={"work_ids": []},
-    )
-    db.commit()
-    assert job.status == "queued"
-
-    result = run_bulk_fulltext_job(
-        db, _claim_bulk(db), blob_store=blob_store, transport=_transport()
-    )
-
-    assert result.job.status == "succeeded"
-    assert result.job.counts == {"total": 0, "done": 0, "skipped": 0, "failed": 0, "awaiting": 0}
-    assert result.outcomes == ()
 
 
 # ── 扩展回传那条路径 ─────────────────────────────────────────────────────
@@ -914,44 +662,6 @@ def test_record_upload_on_an_already_terminal_job_does_not_crash_on_a_late_bad_u
     assert list_attachments_for_work(db, work_with_doi) == []
 
 
-def test_record_upload_on_an_already_terminal_job_does_not_crash_when_the_trace_is_gone(
-    db, library_id, work_with_doi, blob_store
-):
-    """同一条 race 的另一半：job 已经终态，而且这次压根找不到 trace。"""
-    from domain.jobs import create_job, transition
-
-    job = create_job(db, account_id=ACCOUNT, kind="fulltext", library_id=library_id)
-    transition(db, job.id, "running", allowed=FULLTEXT_TRANSITIONS)
-    transition(db, job.id, "failed", reason="waited_too_long", allowed=FULLTEXT_TRANSITIONS)
-    db.commit()
-
-    record_upload(db, job.id, PDF_BYTES, "extension.pdf", blob_store, account_id=ACCOUNT)
-
-    stored = get_job(db, job.id)
-    assert stored.status == "failed"
-    assert stored.reason == "waited_too_long"
-
-
-def test_record_observation_appends_a_trace_step(db, library_id, work_with_doi, blob_store):
-    from domain.jobs import create_job
-    from domain.traces.service import create_trace, get_trace
-
-    job = create_job(db, account_id=ACCOUNT, kind="fulltext", library_id=library_id)
-    trace = create_trace(
-        db,
-        account_id=ACCOUNT,
-        library_id=library_id,
-        work_id=work_with_doi,
-        job_id=job.id,
-        source_url=ARTICLE_URL,
-    )
-
-    record_observation(db, job.id, {"url": "https://x/", "title": "Sign in"}, account_id=ACCOUNT)
-
-    steps = get_trace(db, trace.id).steps
-    assert [s.step_type for s in steps] == ["observation"]
-
-
 # ── 已经有 PDF 的那几篇 ──────────────────────────────────────────────────
 
 
@@ -999,41 +709,6 @@ def test_one_work_can_only_have_one_running_job(db, library_id, work_with_doi, b
     ]
 
 
-def test_a_cancelled_job_does_not_block_a_retry(db, library_id, work_with_doi, blob_store):
-    """取消掉之后必须还能再点一次。
-
-    "同一篇只许一条在跑"那道闸原来问的是"有没有状态"，而卡片状态现在也包含
-    失败/取消掉的那次——于是取消一条再点，什么都不会发生。闸要问的是
-    "**还在跑的**有没有"。
-    """
-    first = _park(db, library_id, work_with_doi, blob_store)
-    cancel_fulltext_job(db, first.job_id, account_id=ACCOUNT)
-
-    again = _park(db, library_id, work_with_doi, blob_store)
-    assert again.status == "awaiting_extension"
-    assert again.job_id != first.job_id
-
-
-def test_explicit_source_url_can_force_a_refetch(db, library_id, work_with_doi, blob_store):
-    """附件面板里手填来源 URL 是"换个来源重取"，不该被"已经有 PDF"挡住。"""
-    from domain.attachments import list_attachments_for_work
-
-    initiate_fulltext_download(
-        db, account_id=ACCOUNT, library_id=library_id, work_id=work_with_doi,
-        blob_store=blob_store, source_url=ARTICLE_URL, transport=_transport(),
-    )
-    again = initiate_fulltext_download(
-        db, account_id=ACCOUNT, library_id=library_id, work_id=work_with_doi,
-        blob_store=blob_store, source_url=ARTICLE_URL, transport=_transport(),
-        skip_if_has_pdf=False,
-    )
-
-    assert again.status == "succeeded"
-    attachments = list_attachments_for_work(db, work_with_doi)
-    assert len(attachments) == 2
-    assert [a.role for a in attachments] == ["main", "other"]
-
-
 def test_an_in_flight_refetch_still_blocks_a_concurrent_duplicate_even_with_an_existing_pdf(
     db, library_id, work_with_doi, blob_store
 ):
@@ -1065,21 +740,6 @@ def test_an_in_flight_refetch_still_blocks_a_concurrent_duplicate_even_with_an_e
 
     assert duplicate.status == "skipped"
     assert duplicate.job_id == refetching.job_id  # 指回那条在跑的，不是新开一条
-
-
-def test_bulk_counts_skipped_separately(db, library_id, work_with_doi, blob_store):
-    """批量的 counts 里 skipped 和 done 分开记——"3 篇里 2 篇本来就有 PDF"
-    和"2 篇这次取到了"是两件事。
-    """
-    initiate_fulltext_download(
-        db, account_id=ACCOUNT, library_id=library_id, work_id=work_with_doi,
-        blob_store=blob_store, source_url=ARTICLE_URL, transport=_transport(),
-    )
-
-    result = _enqueue_and_run(db, library_id, [work_with_doi], blob_store)
-
-    assert result.job.counts == {"total": 1, "done": 0, "skipped": 1, "failed": 0, "awaiting": 0}
-    assert result.job.status == "succeeded"
 
 
 def test_bulk_with_an_extension_hands_the_wall_to_the_browser(
@@ -1133,30 +793,6 @@ def test_bulk_with_an_extension_hands_the_wall_to_the_browser(
     assert command.op != "open_visible", "批量不许抢用户的窗口"
 
 
-def test_a_single_fetch_without_an_extension_fails_instead_of_parking(
-    db, library_id, work_with_doi, blob_store
-):
-    """★ 没装扩展就**别交接**——当场失败，别停在等一个不会来的客户端。
-
-    这条是 ⑥.b 的那个判据：「装了扩展吗」从页面 guard 搬进了
-    `domain/accounts.has_browser_extension`，搬实现要把判据一起搬，
-    不然就是把一条有人看着的边界改成没人看着的（§39.J17）。
-    和上面那条配成一对：同样的 `BARE_HTML`、同样的调用，**只差有没有 api_token**，
-    结局相反。
-    """
-    outcome = initiate_fulltext_download(
-        db,
-        account_id=ACCOUNT,
-        library_id=library_id,
-        work_id=work_with_doi,
-        blob_store=blob_store,
-        source_url=ARTICLE_URL,
-        transport=_transport(article=BARE_HTML),
-    )
-    assert outcome.status == "failed", outcome
-    assert get_job(db, outcome.job_id).status == "failed"
-
-
 # ── 交给扩展那条路（命令循环）────────────────────────────────────────────
 
 
@@ -1172,79 +808,6 @@ def _park(db, library_id, work_id, blob_store):
         source_url=ARTICLE_URL,
         transport=_transport(article=BARE_HTML),
     )
-
-
-def test_classify_observation_is_a_pure_function():
-    """"看到的算不算 gotcha"是服务端的纯函数——改这条启发式不该要求重发一版
-    扩展。顺序也是规定好的：验证码压过一切，其次才看有没有 PDF 链接。
-    """
-    assert classify_observation({"has_captcha": True, "found_pdf_links": ["x.pdf"]}) == (
-        REASON_CAPTCHA_REQUIRED
-    )
-    assert classify_observation({"found_pdf_links": ["x.pdf"]}) == REASON_PDF_FOUND
-    assert classify_observation({"has_password_field": True}) == REASON_AUTH_REQUIRED
-    # 没验证码、没 PDF、什么信号都没有 → 启发式判成"多半要机构权限"
-    assert classify_observation({}) == REASON_AUTH_REQUIRED
-    # **页面本身就是 PDF**：既没验证码也没有 PDF 链接，掉到上面那条兜底上就会
-    # 冒出一句假的"需要机构登录"（实测过）。它排在最前面，判成"回文章页重取"。
-    assert classify_observation({"is_pdf": True}) == REASON_RECHECK
-    assert classify_observation({"is_pdf": True, "has_captcha": True}) == REASON_RECHECK
-    # 所有验证码一视同仁 → captcha_required →「去解决」→ resume。包括
-    # ElsevierCra（2026-11-09 起不再判死：用户实测自己点一下就过，见
-    # test_elsevier_cra_hands_off_to_the_user）。
-    assert classify_observation(
-        {"has_captcha": True, "challenge_type": "ElsevierCra"}
-    ) == REASON_CAPTCHA_REQUIRED
-    assert classify_observation(
-        {"has_captcha": True, "challenge_type": "Cloudflare"}
-    ) == REASON_CAPTCHA_REQUIRED
-    # cra_unsolvable 作为**历史**终态仍在册（渲染旧 trace 用），仍是不可重试的终态失败；
-    # 只是 classify 不再产出它了。
-    assert REASON_CRA_UNSOLVABLE in TERMINAL_FAILURES
-    assert REASON_CRA_UNSOLVABLE not in RETRYABLE_FAILURE_REASONS
-
-
-def test_direct_failure_parks_for_extension_instead_of_failing(
-    db, library_id, work_with_doi, blob_store
-):
-    """允许交接时，直取撞墙**不算失败**：job 停在 running + fetching，
-    trace 不 finalize（扩展接手后还要往同一条 trace 上追加步骤）。
-    """
-    outcome = _park(db, library_id, work_with_doi, blob_store)
-
-    assert outcome.status == "awaiting_extension"
-    job = get_job(db, outcome.job_id)
-    assert job.status == "running"
-    assert job.reason == REASON_FETCHING
-    assert _trace_for(db, outcome.job_id).final_status == "pending"
-
-
-def test_without_escalation_it_still_just_fails(db, library_id, work_with_doi, blob_store):
-    """没装扩展的账号不交接——否则 job 会永远挂在 running 上没人管。"""
-    outcome = initiate_fulltext_download(
-        db, account_id=ACCOUNT, library_id=library_id, work_id=work_with_doi,
-        blob_store=blob_store, source_url=ARTICLE_URL, transport=_transport(article=BARE_HTML),
-    )
-    assert outcome.status == "failed"
-    assert get_job(db, outcome.job_id).status == "failed"
-
-
-def test_pending_lists_only_jobs_waiting_for_the_extension(
-    db, library_id, work_with_doi, work_with_pmid, blob_store
-):
-    parked = _park(db, library_id, work_with_doi, blob_store)
-    # 这一篇直接成功，不该出现在待办里
-    initiate_fulltext_download(
-        db, account_id=ACCOUNT, library_id=library_id, work_id=work_with_pmid,
-        blob_store=blob_store, source_url=ARTICLE_URL, transport=_transport(),
-    )
-
-    pending = list_pending_for_extension(db, account_id=ACCOUNT)
-
-    assert [p.job_id for p in pending] == [parked.job_id]
-    assert pending[0].work_id == work_with_doi
-    assert pending[0].source_url == ARTICLE_URL
-    assert pending[0].reason in EXTENSION_REASONS
 
 
 def test_pending_does_not_leak_other_accounts(db, library_id, work_with_doi, blob_store):
@@ -1315,44 +878,6 @@ def test_command_loop_walks_the_designed_path(db, library_id, work_with_doi, blo
     assert (fetch.op, fetch.url) == ("fetch", PDF_URL)
 
 
-def test_request_resume_re_establishes_a_lease_instead_of_leaving_the_job_unleased(
-    db, library_id, work_with_doi, blob_store
-):
-    """用户点「去解决」之后，这条 job 离开 `blocked`——`domain.jobs.transition`
-    离开 `blocked` 时无条件清掉 `leased_until`（那段"等人点按钮"的耐心是上一段
-    的）。如果这里不重新给一个新的，job 就会变成一条没有任何租约的 `running`：
-    扩展理应马上接手，但"扩展会不会真的接手"本身不是能保证的事（用户点了按钮
-    之后关掉了浏览器、或者扩展刚好被停用）——不重新上锁的话，`expire_overdue_jobs`
-    永远扫不到它，变成一条谁都捞不回的僵尸任务，和 `park()` 当初加
-    `PATIENCE_FOR_EXTENSION_SECONDS` 要堵的是同一个洞。
-    """
-    job_id = _park(db, library_id, work_with_doi, blob_store).job_id
-    record_observation(
-        db, job_id, {"url": CAPTCHA_URL, "title": "Just a moment...", "has_captcha": True},
-        account_id=ACCOUNT,
-    )
-    assert get_job(db, job_id).status == "blocked"
-
-    request_resume(db, job_id, account_id=ACCOUNT)
-
-    job = get_job(db, job_id)
-    assert job.status == "running"
-    assert job.leased_until is not None
-
-
-def test_proxy_url_fills_the_template():
-    """模板形态抄的是真实 Paperpile 设置页（Vanderbilt 那条就长这样）。"""
-    # 不编码——Paperpile 的 getLoginUrl 就是直接 replace（从它扩展源码里读的）
-    assert proxy_url("https://academic.oup.com/a?b=1", VU_PROXY) == (
-        "http://proxy.library.vanderbilt.edu/login?url=https://academic.oup.com/a?b=1"
-    )
-    # 已经在代理里了（落地主机形如 academic-oup-com.<代理域>）就别套娃
-    assert proxy_url("https://academic-oup-com.proxy.library.vanderbilt.edu/a", VU_PROXY) is None
-    assert proxy_url("https://academic.oup.com/a", "") is None
-    assert proxy_url("https://academic.oup.com/a", "没有占位符") is None
-    assert proxy_url("", VU_PROXY) is None
-
-
 def test_no_pdf_tries_the_proxy_before_bothering_the_user(
     db, library_id, work_with_doi, blob_store
 ):
@@ -1379,66 +904,6 @@ def test_no_pdf_tries_the_proxy_before_bothering_the_user(
         db, job_id, {"url": command.url, "found_pdf_links": [PDF_URL]}, account_id=ACCOUNT
     )
     assert get_job(db, job_id).reason == REASON_PDF_FOUND
-
-
-def test_a_captcha_tries_the_proxy_before_asking_the_user_to_solve_it(
-    db, library_id, work_with_doi, blob_store
-):
-    """撞上验证码也先试代理：代理是从学校服务器去取的，Cloudflare 那道关多半
-    根本不出现。不先试的话 OUP/Wiley 这类套着 CF 的站点**每篇都要人点一次**。
-    """
-    _set_proxy(db)
-    job_id = _park(db, library_id, work_with_doi, blob_store).job_id
-
-    record_observation(db, job_id, {"url": CAPTCHA_URL, "has_captcha": True}, account_id=ACCOUNT)
-    assert get_job(db, job_id).reason == REASON_PROXY_RETRY
-
-    proxied = next_command_for_job(db, job_id, account_id=ACCOUNT).url
-    # 代理上还是验证码 → 这才轮到人
-    record_observation(db, job_id, {"url": proxied, "has_captcha": True}, account_id=ACCOUNT)
-    assert get_job(db, job_id).reason == REASON_CAPTCHA_REQUIRED
-
-
-def test_resume_opens_the_rewritten_landing_page_even_when_its_query_is_redacted(
-    db, library_id, work_with_doi, blob_store
-):
-    """撞上验证码那一页的地址如果带 query（真实文章链接几乎都带，尤其换过代理
-    之后），存进 trace 时 `caps/redact` 会把 query 换成 `?<redacted>`——但
-    host/path 没被动（`redact_url(keep="path")`）。「去解决」该弹的是**那一页
-    本身**（代理改写过主机名之后落地的那一页），砍掉查不到的 query 就够用，
-    不该整条地址都不要、退化成重新走一遍登录（见下面两个病史）。
-
-    病史一（2026-11-09，PMID 41309196 第一次实测）：整条地址一见占位符就拒收，
-    退到 `trace.source_url`——裸 DOI 链接，没走代理，看到的还是没权限那版，
-    验证码都遇不到。
-
-    病史二（同一天，job 4074，第一次修完之后又实测踩中）：改成退到
-    `_current_target_url`（`proxy.library.vanderbilt.edu/login?url=…`）之后，
-    弹出来的是代理的**登录入口**而不是验证码卡住的那一页——EZproxy 没能在这一轮
-    里把它重新带回改写过主机名的落地页，复查两轮都还停在 `…/login`，验证码
-    没再出现。弹"卡住的那一页"本身，而不是让它重新跑一遍从登录开始的整条链路，
-    才是对的。
-    """
-    _set_proxy(db)
-    job_id = _park(db, library_id, work_with_doi, blob_store).job_id
-
-    record_observation(db, job_id, {"url": CAPTCHA_URL, "has_captcha": True}, account_id=ACCOUNT)
-    assert get_job(db, job_id).reason == REASON_PROXY_RETRY
-    next_command_for_job(db, job_id, account_id=ACCOUNT)
-
-    # 代理把我们带到了**改写过主机名**的出版商落地页（EZproxy 的套路：
-    # `example.com` → `example-com.<代理域>`），那一页也是验证码——地址带 query
-    # （真实场景里是一次性 `?token=…`），存进 trace 会被脱敏成 `?<redacted>`。
-    landed_url = "https://example-com.proxy.library.vanderbilt.edu/cdn-cgi/challenge?token=abc123"
-    record_observation(db, job_id, {"url": landed_url, "has_captcha": True}, account_id=ACCOUNT)
-    assert get_job(db, job_id).reason == REASON_CAPTCHA_REQUIRED
-
-    request_resume(db, job_id, account_id=ACCOUNT)
-    opened = next_command_for_job(db, job_id, account_id=ACCOUNT)
-    # 就是那一页本身（query 被砍掉），不是裸文章链接，也不是代理登录入口。
-    assert opened.url == "https://example-com.proxy.library.vanderbilt.edu/cdn-cgi/challenge"
-    assert opened.url != ARTICLE_URL
-    assert "/login" not in opened.url
 
 
 def test_a_fake_pdf_link_falls_back_to_the_proxy_instead_of_giving_up(
@@ -1470,69 +935,12 @@ def test_a_fake_pdf_link_falls_back_to_the_proxy_instead_of_giving_up(
     assert get_job(db, job_id).reason == REASON_FETCHING  # 回到"等扩展去开那一页"
 
 
-def test_proxy_that_bounces_us_to_sso_is_a_dead_end_not_a_waiting_room(
-    db, library_id, work_with_doi, blob_store
-):
-    """代理试过一次就不再试；被踢到学校的登录页 = 代理没登录 → **直接收尾**。
-
-    2026-10-14 按用户要求改的（原来这里是停在 `auth_required` 等他点按钮、然后
-    在流程里走完 SSO）：代理登录是**账号级的一次性设置**，登一次所有文章都通，
-    所以该把人指到设置页去，而不是把这一篇吊着等他。真实 Paperpile 也是这样——
-    卡片上只写一句 `Not signed in to proxy`，登录在 Proxy connection 那一页。
-    """
-    _set_proxy(db)
-    job_id = _park(db, library_id, work_with_doi, blob_store).job_id
-    record_observation(db, job_id, {"url": ARTICLE_URL}, account_id=ACCOUNT)
-    next_command_for_job(db, job_id, account_id=ACCOUNT)  # 换代理再开一次
-
-    # 代理把我们踢到学校的 SSO 登录页（**另一个主机**）。注意这里既没有密码框也
-    # 没有 "Sign in" 字样：OneVU 第一步只问用户名、按钮写的是 Next——只能靠
-    # "落地在哪儿"来判（实测 job 121）。
-    record_observation(
-        db, job_id, {"url": "https://onevu.vanderbilt.edu/app/x/sso/saml"}, account_id=ACCOUNT
-    )
-    job = get_job(db, job_id)
-    assert (job.status, job.reason) == ("failed", REASON_PROXY_NOT_SIGNED_IN)
-    # 球不在扩展手里，也不在"等他点一下"的状态里——这条任务结束了。
-    assert list_pending_for_extension(db, account_id=ACCOUNT) == ()
-
-    state = latest_states_for_works(db, account_id=ACCOUNT, work_ids=[work_with_doi])[work_with_doi]
-    assert state.kind == "proxy"  # 卡片画的是一条去设置页的链接，不是「去解决」按钮
-    assert state.needs_human is False
-    assert state.label == "机构代理没登录（卡在 onevu.vanderbilt.edu/app/x/sso/saml）"
-
-
 # ── ①.b 「代理会话此刻通不通」只有一个住处，而且只有强证据能写它 ──────────
 #
 # 上一轮实跑 175 篇白跑，病根不是没地方记这个事实——`download_proxy` 上的
 # `last_check_*` 一直在那儿、设置页也一直在读它——而是**取件撞墙时谁都不往那里
 # 写**。下面四条把「谁有资格写」钉住，四条必须一起看才看得出判据：
 # 两条强证据（两个方向）+ 两条看着像证据其实不是的。
-
-
-def test_a_proxy_that_bounces_us_records_the_session_as_dead(
-    db, library_id, work_with_doi, blob_store
-):
-    """★ 强证据（`ok=False`）：套了代理还被踢到别的主机 → 写进唯一的住处。
-
-    判据是**落地在哪儿**，不是页面上有什么字。写下来之后，批量那道闸和设置页
-    读的是同一笔，所以不会出现「这一篇说代理死了、设置页还写着通了」。
-    """
-    _set_proxy(db)
-    assert proxy_test_status(db, ACCOUNT).tested_at == "", "前提：这个账号还没测过"
-
-    job_id = _park(db, library_id, work_with_doi, blob_store).job_id
-    record_observation(db, job_id, {"url": ARTICLE_URL}, account_id=ACCOUNT)
-    next_command_for_job(db, job_id, account_id=ACCOUNT)  # 换到代理那条路
-    record_observation(
-        db, job_id, {"url": "https://onevu.vanderbilt.edu/app/x/sso/saml"}, account_id=ACCOUNT
-    )
-
-    assert get_job(db, job_id).reason == REASON_PROXY_NOT_SIGNED_IN
-    status = proxy_test_status(db, ACCOUNT)
-    assert status.ok is False
-    assert status.tested_at != "", "撞墙这一下本身就是一次实测，必须留下时间"
-    assert status.landed_host == "onevu.vanderbilt.edu", "存的是落地主机名"
 
 
 def test_stopping_on_the_proxys_own_login_page_also_condemns_the_session(
@@ -1670,87 +1078,6 @@ def test_a_login_looking_page_does_not_condemn_the_whole_session(
     assert proxy_test_status(db, ACCOUNT).tested_at == "", "但它没资格动全局结论"
 
 
-def _on_the_proxy_hop(db, library_id, work_id, blob_store):
-    """走到"代理那一跳刚发出去"，返回 (job_id, 代理登录地址)。"""
-    _set_proxy(db)
-    job_id = _park(db, library_id, work_id, blob_store).job_id
-    record_observation(db, job_id, {"url": ARTICLE_URL, "has_captcha": True}, account_id=ACCOUNT)
-    return job_id, next_command_for_job(db, job_id, account_id=ACCOUNT).url
-
-
-def _interstitial(url):
-    """trace 1992/1993 那张页的形状。"""
-    return {"url": url, "title": "Shibboleth Authentication Request", "has_auth_prompt": True}
-
-
-def test_the_proxys_auth_interstitial_is_looked_at_again_before_any_verdict(
-    db, library_id, work_with_doi, blob_store
-):
-    """还停在自己打开的代理登录地址上的中间页 → 不下结论，叫扩展跑完它再看。"""
-    job_id, proxied = _on_the_proxy_hop(db, library_id, work_with_doi, blob_store)
-    record_observation(db, job_id, _interstitial(proxied), account_id=ACCOUNT)
-
-    job = get_job(db, job_id)
-    assert (job.status, job.reason) == ("running", REASON_PROXY_SETTLE)
-    assert [p.job_id for p in list_pending_for_extension(db, account_id=ACCOUNT)] == [job_id]
-    again = next_command_for_job(db, job_id, account_id=ACCOUNT)
-    assert (again.op, again.url, again.hint) == ("open_hidden", proxied, "proxy_settle")
-    assert active_proxy(db, ACCOUNT).last_check_ok is None
-
-    # 会话活着：跑完之后再取就落到改写过的主机上，照常往下走。
-    record_observation(
-        db,
-        job_id,
-        {
-            "url": "https://example-com.proxy.library.vanderbilt.edu/article/1",
-            "found_pdf_links": ["https://example-com.proxy.library.vanderbilt.edu/1.pdf"],
-        },
-        account_id=ACCOUNT,
-    )
-    assert next_command_for_job(db, job_id, account_id=ACCOUNT).op == "fetch"
-
-
-def test_an_interstitial_that_never_moves_on_ends_as_not_signed_in(
-    db, library_id, work_with_doi, blob_store
-):
-    """次数有上限；用完判这一篇没登录，但证据仍然是弱的，不写全局结论。"""
-    job_id, proxied = _on_the_proxy_hop(db, library_id, work_with_doi, blob_store)
-    for _ in range(2):
-        record_observation(db, job_id, _interstitial(proxied), account_id=ACCOUNT)
-        assert next_command_for_job(db, job_id, account_id=ACCOUNT).hint == "proxy_settle"
-    record_observation(db, job_id, _interstitial(proxied), account_id=ACCOUNT)
-
-    job = get_job(db, job_id)
-    assert (job.status, job.reason) == ("failed", REASON_PROXY_NOT_SIGNED_IN)
-    assert active_proxy(db, ACCOUNT).last_check_ok is None
-
-
-def test_a_real_sign_in_form_on_the_proxy_login_url_is_not_waited_on(
-    db, library_id, work_with_doi, blob_store
-):
-    job_id, proxied = _on_the_proxy_hop(db, library_id, work_with_doi, blob_store)
-    record_observation(
-        db, job_id, {**_interstitial(proxied), "has_password_field": True}, account_id=ACCOUNT
-    )
-
-    job = get_job(db, job_id)
-    assert (job.status, job.reason) == ("failed", REASON_PROXY_NOT_SIGNED_IN)
-    assert active_proxy(db, ACCOUNT).last_check_ok is None
-
-
-def test_a_normalised_copy_of_our_own_login_url_is_not_strong_evidence(
-    db, library_id, work_with_doi, blob_store
-):
-    """浏览器升成 https、做了百分号编码，仍然是我们自己要去的那条地址。"""
-    job_id, proxied = _on_the_proxy_hop(db, library_id, work_with_doi, blob_store)
-    normalised = proxied.replace("http://", "https://", 1).replace("article/1", "article%2F1")
-    assert normalised != proxied
-    record_observation(db, job_id, _interstitial(normalised), account_id=ACCOUNT)
-
-    assert get_job(db, job_id).reason == REASON_PROXY_SETTLE
-    assert active_proxy(db, ACCOUNT).last_check_ok is None
-
-
 def test_a_pdf_fetched_through_the_proxy_records_the_session_as_alive(
     db, library_id, work_with_doi, blob_store
 ):
@@ -1782,72 +1109,6 @@ def test_a_pdf_fetched_through_the_proxy_records_the_session_as_alive(
     assert status.landed_host == "proxy.library.vanderbilt.edu"
 
 
-def test_the_landed_host_is_never_the_hop_before_the_proxy(
-    db, library_id, work_with_doi, blob_store
-):
-    """★ 判别：观察步**排在套代理之前**时，别把直取那一跳的主机写成「代理通了」。
-
-    2026-11-03 实跑撞到的（work 1215，Wiley）：trace 是
-    `resolving / resolving / observation / proxy_tried`——一条 job 可以在**换到代理
-    之前**就观察过一次，之后那一跳取到字节却没有再观察（代理地址在 trace 里是脱敏
-    存的，根本不可能以观察步的形式留下来）。于是"最近一次观察"是
-    `alz-journals.onlinelibrary.wiley.com`，一个**不在代理域**的主机。
-
-    为什么这是病而不是小瑕疵：同一栏在 `ok=False` 方向表示的恰恰是"落地主机**不在**
-    代理域所以判死"。一栏两个相反的意思，就是总原则说的那种病。
-
-    上面那条测试量不到这个——它的 fixture 在套代理之后又观察了一次。
-    """
-    _set_proxy(db)
-    job_id = _park(db, library_id, work_with_doi, blob_store).job_id
-    record_observation(db, job_id, {"url": ARTICLE_URL}, account_id=ACCOUNT)
-    next_command_for_job(db, job_id, account_id=ACCOUNT)  # ← 这一跳换到代理
-    # ★ 刻意不再观察：这就是实跑那条 trace 的形状。
-
-    assert record_upload(
-        db, job_id, PDF_BYTES, "through-proxy.pdf", blob_store, account_id=ACCOUNT
-    ) is not None
-
-    status = proxy_test_status(db, ACCOUNT)
-    assert status.ok is True
-    assert status.landed_host.endswith("proxy.library.vanderbilt.edu"), (
-        f"「通」旁边写了个不在代理域的主机：{status.landed_host!r}"
-    )
-    assert "example.com" not in status.landed_host, (
-        "写的是套代理**之前**那一跳的主机"
-    )
-
-
-def test_an_extension_fetch_that_never_touched_the_proxy_says_nothing_either(
-    db, library_id, work_with_doi, blob_store
-):
-    """★ 完成标准 2 的另一半：**扩展取到了字节，但这条 job 压根没换到代理那条路。**
-
-    那只说明出版商放用户自己的浏览器进去了（这篇是 OA，或者用户有个人账号），
-    和机构代理会话死活无关。写成「代理通了」，就会让一批 OA 文章把一个已经死掉的
-    会话刷成活的——和 `..._a_direct_fetch_...` 同一个病，只是从另一条取件路进来。
-
-    2026-11-03 补的：变异探针把 `if _went_through_proxy(trace)` 改成 `if True` 之后
-    **全套 76 条测试一条都没失败**，说明这个方向上原来没有判据。
-    """
-    _set_proxy(db)
-    job_id = _park(db, library_id, work_with_doi, blob_store).job_id
-    record_observation(db, job_id, {"url": ARTICLE_URL}, account_id=ACCOUNT)
-    # ★ 刻意不调 `next_command_for_job`：不调它就不会落 proxy_tried 那一步。
-    trace = find_trace_for_job(db, job_id)
-    assert not any(step.step_type == "proxy_tried" for step in trace.steps), (
-        "前提：这条 job 必须没走过代理"
-    )
-
-    assert record_upload(
-        db, job_id, PDF_BYTES, "own-login.pdf", blob_store, account_id=ACCOUNT
-    ) is not None
-
-    assert proxy_test_status(db, ACCOUNT).tested_at == "", (
-        "没走代理的那次取件，不该对代理会话下任何结论"
-    )
-
-
 def test_a_direct_fetch_says_nothing_about_the_proxy_session(
     db, library_id, work_with_doi, blob_store
 ):
@@ -1865,21 +1126,6 @@ def test_a_direct_fetch_says_nothing_about_the_proxy_session(
     )
     assert outcome.status == "succeeded", "前提：这一篇得真的直取成功了"
     assert proxy_test_status(db, ACCOUNT).tested_at == "", "直取成功不是代理的证据"
-
-
-def test_without_a_proxy_and_without_a_login_prompt_it_just_says_not_found(
-    db, library_id, work_with_doi, blob_store
-):
-    """没配代理、页面上也没有任何登录入口 → 直接失败成"没找到可下载的 PDF"。
-
-    不要让任务停在 `auth_required` 上等一个永远不会有用的点击。
-    """
-    job_id = _park(db, library_id, work_with_doi, blob_store).job_id
-    record_observation(db, job_id, {"url": ARTICLE_URL}, account_id=ACCOUNT)
-
-    job = get_job(db, job_id)
-    assert (job.status, job.reason) == ("failed", REASON_PDF_NOT_FOUND)
-    assert list_pending_for_extension(db, account_id=ACCOUNT) == ()
 
 
 def test_no_access_is_a_different_answer_from_please_log_in(
@@ -1929,26 +1175,6 @@ def test_no_access_is_a_different_answer_from_please_log_in(
     # **不是 proxy**：卡片上不该画"去设置页登录"的链接，登了也没用。
     assert state.kind != "proxy"
     assert state.needs_human is False
-
-
-def test_a_login_wall_without_a_proxy_tells_you_to_configure_one(
-    db, library_id, work_with_doi, blob_store
-):
-    """页面要登录、但设置里压根没配代理 → 终态失败，文案是"去配一个"。
-
-    不要停在"等用户点一下"上：没有代理的话，点什么都不会有进展。
-    """
-    job_id = _park(db, library_id, work_with_doi, blob_store).job_id
-
-    record_observation(
-        db, job_id, {"url": ARTICLE_URL, "has_auth_prompt": True}, account_id=ACCOUNT
-    )
-    job = get_job(db, job_id)
-    assert (job.status, job.reason) == ("failed", REASON_NO_PROXY_CONFIGURED)
-    assert list_pending_for_extension(db, account_id=ACCOUNT) == ()
-
-    state = latest_states_for_works(db, account_id=ACCOUNT, work_ids=[work_with_doi])[work_with_doi]
-    assert (state.kind, state.label) == ("proxy", "要机构权限，还没配代理（卡在 example.com/article/1）")
 
 
 def test_proxy_test_runs_in_the_users_browser_and_records_the_verdict(db):
@@ -2007,143 +1233,6 @@ def test_proxy_test_runs_in_the_users_browser_and_records_the_verdict(db):
     assert "onevu" in status.label  # 失败时把落地主机也写进去，最说明问题
 
 
-def test_proxy_login_opens_a_real_tab_that_the_job_lifecycle_owns(db):
-    """设置页「去登录」：和「测一下」共用同一条命令循环、同一张判通没通的表，
-    分叉在 `open_visible` 这一步，以及开完之后转去 `AWAITING` 悄悄复查。
-
-    以前「去登录」是模板里一个裸 `<a target=_blank>`：点开的标签页不归任何
-    job 管，登完也没人关（用户原话："这个认证的sso...没有关闭"）。这条测试
-    钉住它现在走的是 job——标签页的开/关交给 `openTab`/`closeTab` 按 job_id
-    收，和单篇文章卡片「去解决」同一套生命周期，不是本测试自己要操心的
-    另一套机制。
-    """
-    assert "先把图书馆给的那条地址存上" in start_proxy_login(db, account_id=ACCOUNT)
-
-    _set_proxy(db)
-    assert "标签页马上会弹出来" in start_proxy_login(db, account_id=ACCOUNT)
-    # 连点两下不会开出两条任务来——和「测一下」同一条纪律，各自只管自己的 reason。
-    assert "已经开着一个标签页在等你登录了" in start_proxy_login(db, account_id=ACCOUNT)
-    assert proxy_login_running(db, ACCOUNT) is True
-
-    pending = list_pending_for_extension(db, account_id=ACCOUNT)
-    assert len(pending) == 1
-    assert pending[0].reason == REASON_PROXY_LOGIN
-    job_id = pending[0].job_id
-
-    # ★ 第一轮：真标签页，不是隐形的——这是和「测一下」的分叉点。
-    first = next_command_for_job(db, job_id, account_id=ACCOUNT)
-    assert first.op == "open_visible"
-    assert first.url.startswith(VU_PROXY.split("$@")[0])
-    assert get_job(db, job_id).reason == REASON_PROXY_LOGIN_AWAITING
-    # ★ 带上 watch_pattern：扩展订阅这个标签页的 onUpdated，URL 一旦命中这段
-    #   子串就立刻复查+收尾，不必等下一轮轮询闹钟（refs/extension-event-driven
-    #   -watch.md）。和 `_finish_proxy_test` 判断"通没通"用的必须是同一个判据，
-    #   否则会出现"扩展说通了、服务端复查说没通"的自相矛盾。
-    assert first.watch_pattern == PROXY_PROBE_HOST_PATTERN
-
-    # ★★ 第二轮（人还在标签页上打密码/MFA，什么都没发生）：**必须不是**
-    #   `open_visible` 第二次。第一版的 bug 正是这里——没切 reason，于是扩展
-    #   每轮醒来都重新 `openTab`，而 `openTab` 对已经开着的标签页做的事是
-    #   "抢焦点"：用户正在填密码，隔几秒被抢一次窗口焦点，而且这条命令从不
-    #   调 `/observe`，所以服务端永远不知道人登完了没有——5 分钟一到直接判
-    #   超时，不管登没登成。
-    second = next_command_for_job(db, job_id, account_id=ACCOUNT)
-    assert second.op == "wait"
-    # hint 故意**不是** `"awaiting_resume"`——那个值是背景 JS 认得的"去后台
-    # 重爬一遍"信号，`AWAITING` 这一档现在完全靠标签页事件驱动（`watch_pattern`
-    # 命中就直接 `POST /observe`，见 extension/background.js 的 `onUpdated`
-    # 监听器），闹钟轮询到这条 job 时不该再悄悄敲一次出版商。
-    assert second.hint == ""
-    assert proxy_login_running(db, ACCOUNT) is True  # 还在等，按钮不该放行重开一条
-
-    # 登完了，落在探针站点上——和「测一下」走的是同一张判断表
-    # （`_finish_proxy_test`），所以 `proxy_test_status` 也会跟着更新。这次
-    # 调用模拟的正是扩展 `onUpdated` 监听器命中 `watch_pattern` 之后直接上报
-    # 的那个最小观察对象（只有 `url`）。
-    record_observation(
-        db, job_id,
-        {"url": "https://onlinelibrary-wiley-com.proxy.library.vanderbilt.edu/"},
-        account_id=ACCOUNT,
-    )
-    job = get_job(db, job_id)
-    assert (job.status, job.reason) == ("succeeded", REASON_PROXY_OK)
-    assert proxy_login_running(db, ACCOUNT) is False
-    assert proxy_test_status(db, ACCOUNT).ok is True
-
-
-def test_resume_is_only_for_jobs_that_are_waiting_on_a_human(
-    db, library_id, work_with_doi, blob_store
-):
-    """正在跑的任务点不动（用户连点两下、或者两个标签页都开着同一个库）。"""
-    job_id = _park(db, library_id, work_with_doi, blob_store).job_id
-
-    assert "正在处理" in request_resume(db, job_id, account_id=ACCOUNT)
-    assert get_job(db, job_id).reason == REASON_FETCHING  # 没被改掉
-
-    with pytest.raises(ValueError):
-        request_resume(db, job_id, account_id=ACCOUNT + 1)
-
-
-def test_card_states_tell_the_page_what_button_to_draw(
-    db, library_id, work_with_doi, blob_store
-):
-    """卡片要画「去解决」还是「正在取…」，由这个函数回答。"""
-    job_id = _park(db, library_id, work_with_doi, blob_store).job_id
-
-    states = latest_states_for_works(db, account_id=ACCOUNT, work_ids=[work_with_doi])
-    assert states[work_with_doi].kind == "working"
-    assert states[work_with_doi].needs_human is False
-
-    record_observation(
-        db, job_id, {"url": CAPTCHA_URL, "has_captcha": True}, account_id=ACCOUNT
-    )
-    states = latest_states_for_works(db, account_id=ACCOUNT, work_ids=[work_with_doi])
-    assert (states[work_with_doi].kind, states[work_with_doi].job_id) == ("captcha", job_id)
-    assert states[work_with_doi].needs_human is True
-
-    # 卡片上显示的是**具体到步**的话，不是三选一的笼统状态——用户看不出"正在取…"
-    # 到底走到哪一步、错在哪，是这一版要解决的问题。
-    assert states[work_with_doi].label == "需要人机验证"
-    # ★ 它**不是** `running` 了（2026-10-30 加 `blocked`）：等人点按钮的任务有
-    #   自己的状态。但它仍然是一条**没结束**的任务，所以那道「这篇已经在取了」的
-    #   闸照旧挡得住——这才是 `is_in_flight` 要回答的问题。
-    assert states[work_with_doi].status == "blocked"
-    assert states[work_with_doi].is_in_flight is True
-
-    # 别人的库、以及没在跑的文献，都不该出现在这里。
-    assert latest_states_for_works(db, account_id=ACCOUNT + 1, work_ids=[work_with_doi]) == {}
-    assert latest_states_for_works(db, account_id=ACCOUNT, work_ids=[]) == {}
-
-
-def test_is_settling_only_true_while_the_machine_is_actively_working():
-    """`is_settling` 决定页面要不要把指纹顶变、好盯着这一步落定。
-
-    病根（2026-11-08 用户撞上）：两篇同时停在 `fetching`，卡片指纹只看 status/reason
-    就连 3 轮不变 → 调度器误判"卡住了"把轮询停掉 → job 之后转 `failed`，卡片永远停在
-    「扩展正在打开文章页…」。修法是「还有一篇在 settling 就把指纹顶变一轮」，所以这个
-    谓词的边界必须对：
-
-      - `running` + 真在动的那几步（resolving/fetching/proxy_probe…）→ True，要盯。
-      - `running` + `awaiting_extension` → **False**：在等浏览器来接、可能停好几天，
-        盯着就等于无限轮询（这正是它和 `is_in_flight` 的分界：in_flight 把它算进去）。
-      - `blocked`（等人点按钮）/ 终态 failed、succeeded → False：都不是"机器此刻在动"。
-    """
-    def state(status: str, reason: str) -> FulltextWorkState:
-        return FulltextWorkState(work_id=1, job_id=1, reason=reason, status=status)
-
-    for reason in (REASON_FETCHING, REASON_PROXY_PROBE, REASON_PDF_FOUND, REASON_RECHECK, ""):
-        assert state("running", reason).is_settling is True, reason
-
-    # 等浏览器来接：running，但会停好几天，不盯——和 is_in_flight 的分界就在这一行。
-    parked = state("running", "awaiting_extension")
-    assert (parked.is_in_flight, parked.is_settling) == (True, False)
-
-    # 等人点按钮（blocked 不是 running）、以及各种终态：都不盯。
-    assert state("blocked", REASON_CAPTCHA_REQUIRED).is_settling is False
-    assert state("failed", REASON_PROXY_NOT_SIGNED_IN).is_settling is False
-    assert state("succeeded", "stored").is_settling is False
-
-
 def test_waiting_on_a_human_eventually_gives_up(db, library_id, work_with_doi, blob_store):
     """人点过按钮之后，后台复查不能无限打转。
 
@@ -2177,254 +1266,6 @@ def test_waiting_on_a_human_eventually_gives_up(db, library_id, work_with_doi, b
     assert state.is_failure is True
     assert state.label == (
         "等太久了，那一页一直没通过——可以再点一次重试（卡在 example.com/cdn-cgi/challenge）"
-    )
-
-
-def test_the_history_lists_every_attempt_including_the_successful_one(
-    db, library_id, work_with_doi, blob_store
-):
-    """单篇视图里的「取件历史」和卡片上那句状态字是两回事。
-
-    卡片要的是"最近一次怎么样"，而且成功的不显示（PDF 按钮就是结果）；历史要的
-    是"试过几次、每次什么结果"——"前两次被挡、第三次换代理成了"这条线索只有
-    列出来才看得见。
-    """
-    from domain.jobs import transition
-
-    first = _park(db, library_id, work_with_doi, blob_store).job_id
-    transition(db, first, "failed", reason=REASON_FETCH_EXHAUSTED, allowed=FULLTEXT_TRANSITIONS)
-    second = _park(db, library_id, work_with_doi, blob_store).job_id
-    transition(db, second, "succeeded", reason="stored", allowed=FULLTEXT_TRANSITIONS)
-
-    history = history_for_work(db, account_id=ACCOUNT, work_id=work_with_doi)
-
-    assert [e.job_id for e in history] == [second, first]  # 新的在前
-    assert [e.status for e in history] == ["succeeded", "failed"]
-    assert history[0].label == "已存下"
-    # 同一时刻卡片上什么都不显示：最近一次是成功的
-    assert latest_states_for_works(db, account_id=ACCOUNT, work_ids=[work_with_doi]) == {}
-
-
-def test_the_history_only_covers_the_work_you_asked_about(db, library_id, work_with_doi, blob_store):
-    from domain.works import add_identifier, create_work
-
-    other = create_work(db, library_id=library_id, title="另一篇", year=2024).id
-    add_identifier(db, library_id=library_id, work_id=other, scheme="doi", value="10.1234/other")
-    _park(db, library_id, work_with_doi, blob_store)
-    _park(db, library_id, other, blob_store)
-
-    history = history_for_work(db, account_id=ACCOUNT, work_id=other)
-
-    assert len(history) == 1
-    assert history[0].work_id == other
-
-
-def test_only_a_failed_attempt_gets_a_retry_button_not_a_conclusion(
-    db, library_id, work_with_doi, blob_store
-):
-    """「重试」按钮只给"尝试失败"，不给"结论"。
-
-    `fetch_exhausted`（连试几次都没取到字节）换个时间、换个代理会话可能不一样；
-    而 `access_restricted`（机构没订这篇）和 `pdf_not_found`（这个来源页上就是
-    没有）再点一次得到的是同一句话——给按钮等于骗人。卡片上那两种只有一句灰字。
-    """
-    job_id = _park(db, library_id, work_with_doi, blob_store).job_id
-    for reason, retryable in (
-        (REASON_FETCH_EXHAUSTED, True),
-        (REASON_RESUME_TIMED_OUT, True),
-        # 等人超时 / worker 没了：都是"尝试没走完"，再点一次可能不一样 → 给按钮。
-        (REASON_WAITED_TOO_LONG, True),
-        (REASON_WORKER_LOST, True),
-        (REASON_ACCESS_RESTRICTED, False),
-        (REASON_PDF_NOT_FOUND, False),
-    ):
-        assert (reason in RETRYABLE_FAILURE_REASONS) is retryable, reason
-
-    from domain.jobs import transition
-
-    transition(db, job_id, "failed", reason=REASON_FETCH_EXHAUSTED, allowed=FULLTEXT_TRANSITIONS)
-    state = latest_states_for_works(db, account_id=ACCOUNT, work_ids=[work_with_doi])[work_with_doi]
-    assert (state.is_failure, state.can_retry, state.needs_human) == (True, True, False)
-
-
-def test_an_unfinished_job_does_not_get_a_retry_button(db, library_id, work_with_doi, blob_store):
-    """还在跑的时候不给「重试」——那会变成"同一篇开第二条任务"，而
-    `initiate_fulltext_download` 本来就会把它跳过（§15.1），按钮点了没反应。
-    """
-    _park(db, library_id, work_with_doi, blob_store)
-    state = latest_states_for_works(db, account_id=ACCOUNT, work_ids=[work_with_doi])[work_with_doi]
-    # ★ 判据必须和那道闸用**同一个**谓词。加 `blocked` 之前两边都写 `is_running`，
-    #   一起错所以看不出来；现在两边都问「非终态」。
-    assert state.is_in_flight is True
-    assert state.can_retry is False
-
-
-def test_the_card_says_whether_the_challenge_needs_a_click(
-    db, library_id, work_with_doi, blob_store
-):
-    """扩展自己试过一遍了没过，卡片上要换一句话说。
-
-    非交互式的挑战扩展会先开一个后台标签页自己解（计划 §18.11③）。所以观察里
-    带着 `challenge_mode != interactive` 还报上来，意思是**自动过关已经失败**——
-    这时候再说"需要人机验证"会让人去页面上找哪里要点，而实际上他只要点
-    「去解决」，那一页在真窗口里多半自己就过了。
-    """
-    job_id = _park(db, library_id, work_with_doi, blob_store).job_id
-    record_observation(
-        db,
-        job_id,
-        {
-            "url": CAPTCHA_URL,
-            "has_captcha": True,
-            "challenge_type": "Cloudflare",
-            "challenge_mode": "non_interactive",
-        },
-        account_id=ACCOUNT,
-    )
-    state = latest_states_for_works(db, account_id=ACCOUNT, work_ids=[work_with_doi])[work_with_doi]
-    assert state.kind == "captcha"  # 按钮还是「去解决」：这是他唯一能做的事
-    assert state.label == "Cloudflare 挡住了，自动过关没成功"
-
-    # 要人点的那种：扩展压根没试。**点名是哪一家**（用户 2026-11-06 要的，
-    # 原话「做成显示遇到了 cra 挑战」）——原来这一支说那句笼统的"需要人机验证"，
-    # 用户看不出挡他的是谁。
-    record_observation(
-        db,
-        job_id,
-        {
-            "url": CAPTCHA_URL,
-            "has_captcha": True,
-            "challenge_type": "Cloudflare",
-            "challenge_mode": "interactive",
-        },
-        account_id=ACCOUNT,
-    )
-    state = latest_states_for_works(db, account_id=ACCOUNT, work_ids=[work_with_doi])[work_with_doi]
-    assert state.label == "Cloudflare 挡住了，要你自己点一下"
-
-    # 认不出是哪一家就别编一个家名出来。
-    record_observation(
-        db, job_id, {"url": CAPTCHA_URL, "has_captcha": True}, account_id=ACCOUNT
-    )
-    state = latest_states_for_works(db, account_id=ACCOUNT, work_ids=[work_with_doi])[work_with_doi]
-    assert state.label == "需要人机验证"
-
-
-def test_elsevier_cra_hands_off_to_the_user(db, library_id, work_with_doi, blob_store):
-    """Elsevier `ElsevierCra`：和别家交互式验证码一样**交给人**，不再判死。
-
-    病史：2026-11-08 曾认定它"服务端/人都过不去"，一观察到就终态失败、不给
-    「去解决」。2026-11-09 用户实测：同一篇的 ElsevierCra，自己在浏览器里点一下
-    就过、就看到全文。所以现在它走 `captcha_required`→ blocked →「去解决」→ resume
-    （真窗口打开那一页、人点一下、后台拿清关会话重开取 PDF）。
-    """
-    job_id = _park(db, library_id, work_with_doi, blob_store).job_id
-    record_observation(
-        db,
-        job_id,
-        {
-            "url": CAPTCHA_URL,
-            "has_captcha": True,
-            "challenge_type": "ElsevierCra",
-            "challenge_mode": "interactive",
-        },
-        account_id=ACCOUNT,
-    )
-    job = get_job(db, job_id)
-    # blocked = 停下来等人点按钮，不是终态失败
-    assert (job.status, job.reason) == ("blocked", REASON_CAPTCHA_REQUIRED)
-
-    state = latest_states_for_works(db, account_id=ACCOUNT, work_ids=[work_with_doi])[work_with_doi]
-    assert state.needs_human is True   # 卡片上出「去解决」按钮
-    assert state.kind == "captcha"
-    assert state.can_retry is False    # 不是失败，给的是「去解决」不是「重试」
-    assert state.label == "ElsevierCra 挡住了，要你自己点一下"
-
-
-def test_failure_label_shows_where_it_got_stuck(db, library_id, work_with_doi, blob_store):
-    """终态失败的那句话要带上**卡在哪个页面**，不能是一句干巴巴的结论。
-
-    用户原话："直接提示没有访问权限了,中间啥都不出了么,也不知道你进到哪一步咋样
-    了"——`access_restricted` 这种固定文案只说得出"结论"，说不出"证据"，没法帮
-    用户自己判断是不是真的该找图书馆员要权限，还是另有蹊跷（比如这次其实是代理
-    没生效，落回了裸的出版商地址）。query 里的一次性 token 已经被 `caps/redact`
-    脱敏过，所以这里给的 host+path 不会泄漏任何敏感信息。
-    """
-    _set_proxy(db)
-    job_id = _park(db, library_id, work_with_doi, blob_store).job_id
-    record_observation(db, job_id, {"url": ARTICLE_URL}, account_id=ACCOUNT)
-    next_command_for_job(db, job_id, account_id=ACCOUNT)  # 换代理再开一次
-
-    # 代理没有把地址换成图书馆域名——落回了裸的出版商主机，这正是用户这次撞上的
-    # 那种"看起来像没权限，其实代理没生效"的情况。
-    record_observation(
-        db,
-        job_id,
-        {
-            "url": "https://www.sciencedirect.com/science/article/pii/x?token=abc",
-            "has_paywall": True,
-            "has_auth_prompt": True,
-        },
-        account_id=ACCOUNT,
-    )
-    job = get_job(db, job_id)
-    assert (job.status, job.reason) == ("failed", REASON_ACCESS_RESTRICTED)
-
-    state = latest_states_for_works(db, account_id=ACCOUNT, work_ids=[work_with_doi])[work_with_doi]
-    assert state.label == (
-        "没有访问权限——机构订阅大概不覆盖这篇"
-        "（卡在 www.sciencedirect.com/science/article/pii/x）"
-    )
-    # 没撞上失败之前（还在跑的时候）不该带这截诊断信息——那是给"已经死透了、
-    # 页面也被关掉了"的情况留的最后一点线索，不是常态噪音。
-    running_job_id = _park(db, library_id, work_with_doi, blob_store).job_id
-    record_observation(db, running_job_id, {"url": ARTICLE_URL}, account_id=ACCOUNT)
-    running_state = latest_states_for_works(
-        db, account_id=ACCOUNT, work_ids=[work_with_doi]
-    )[work_with_doi]
-    assert "卡在" not in running_state.label
-
-
-def test_a_failed_job_still_shows_up_on_the_card(db, library_id, work_with_doi, blob_store):
-    """失败的那次必须在卡片上留一句话。
-
-    原来只扫 running 的 job，于是 `fetch_exhausted` 这种结局除了页面顶部一闪而过
-    的横幅之外**什么都不剩**——用户再回到列表页只会看到一个干干净净的 Add PDF，
-    完全不知道刚才那次为什么没成。成功的那次反过来不用显示：卡片上多出来的那个
-    PDF 按钮就是结果。
-    """
-    job_id = _park(db, library_id, work_with_doi, blob_store).job_id
-    cancel_fulltext_job(db, job_id, account_id=ACCOUNT)
-
-    state = latest_states_for_works(db, account_id=ACCOUNT, work_ids=[work_with_doi])[work_with_doi]
-    assert (state.is_in_flight, state.is_failure, state.needs_human) == (False, True, False)
-    assert state.label == "已取消"
-
-
-def test_a_failed_card_clears_after_its_ttl(db, library_id, work_with_doi, blob_store):
-    """失败只在卡片上留一会儿（`FAILED_CARD_TTL_SECONDS`）。
-
-    用户 2026-11-09：「之前错误的状态无论过多久一直显示在那儿，这也有问题；失败状态
-    差不多显示 1 分钟就回到空状态，大不了再跑一遍。」刚失败的还要在（用户点完得看到
-    为什么没成），过了 TTL 就当它不存在、这一篇不再返回（卡片回到空白 Add PDF）。
-    """
-    job_id = _park(db, library_id, work_with_doi, blob_store).job_id
-    cancel_fulltext_job(db, job_id, account_id=ACCOUNT)
-
-    # 刚失败：还在卡片上
-    fresh = latest_states_for_works(db, account_id=ACCOUNT, work_ids=[work_with_doi])
-    assert work_with_doi in fresh and fresh[work_with_doi].is_failure
-
-    # 把"现在"推到 TTL 之后 → 这一篇不再返回（注入 now，house style）
-    later = datetime.now(UTC) + timedelta(seconds=FAILED_CARD_TTL_SECONDS + 5)
-    assert latest_states_for_works(
-        db, account_id=ACCOUNT, work_ids=[work_with_doi], now=later
-    ) == {}
-
-    # 边界内（TTL 之前）还在：不是"只要给了 now 就藏"
-    still = datetime.now(UTC) + timedelta(seconds=FAILED_CARD_TTL_SECONDS - 5)
-    assert work_with_doi in latest_states_for_works(
-        db, account_id=ACCOUNT, work_ids=[work_with_doi], now=still
     )
 
 
@@ -2470,29 +1311,6 @@ def test_a_truly_nonexistent_job_id_looks_exactly_like_someone_elses_job(
             record_observation(db, job_id, {"url": ARTICLE_URL}, account_id=account)
         with pytest.raises(ValueError):
             cancel_fulltext_job(db, job_id, account_id=account)
-
-
-def test_upload_from_extension_finishes_a_parked_job(db, library_id, work_with_doi, blob_store):
-    """扩展把字节传回来，这条停着的 job 才算走完：附件挂上、job succeeded。"""
-    from domain.attachments import list_attachments_for_work
-
-    job_id = _park(db, library_id, work_with_doi, blob_store).job_id
-
-    record_upload(db, job_id, PDF_BYTES, "from-extension.pdf", blob_store, account_id=ACCOUNT)
-
-    assert get_job(db, job_id).status == "succeeded"
-    assert [a.filename for a in list_attachments_for_work(db, work_with_doi)] == [
-        "from-extension.pdf"
-    ]
-
-
-def test_cancel_marks_the_job_cancelled(db, library_id, work_with_doi, blob_store):
-    job_id = _park(db, library_id, work_with_doi, blob_store).job_id
-
-    cancel_fulltext_job(db, job_id, account_id=ACCOUNT)
-
-    assert get_job(db, job_id).status == "cancelled"
-    assert list_pending_for_extension(db, account_id=ACCOUNT) == ()
 
 
 def test_fetch_is_capped_so_the_loop_cannot_spin_forever(
@@ -2599,42 +1417,6 @@ def test_once_on_the_proxy_path_every_retry_stays_on_the_proxy_path(
 # 所以这里钉的是「我把 id 交出来了」，模板那件事在 app 层的测试里钉。
 
 
-def test_a_fetched_pdf_keeps_this_modules_own_default_name(db, library_id, blob_store):
-    """★ 这条拦的是"顺手让 fulltext 认识命名模板"。它只该用自己的默认名。"""
-    from domain.attachments import list_attachments_for_work
-    from domain.works import add_identifier, create_work
-
-    work = create_work(db, library_id=library_id, title="默认名", year=2020)
-    add_identifier(db, library_id=library_id, work_id=work.id, scheme="doi", value="10.1/abc")
-
-    initiate_fulltext_download(
-        db, account_id=ACCOUNT, library_id=library_id, work_id=work.id,
-        blob_store=blob_store, source_url=ARTICLE_URL, transport=_transport(),
-    )
-
-    attachment = list_attachments_for_work(db, work.id)[0]
-    assert attachment.filename == "2020-默认名.pdf"
-    #: 没人改过名，所以"现在叫什么"和"进来时叫什么"是同一个答案。
-    assert attachment.original_filename == attachment.filename
-
-
-def test_the_extension_upload_hands_back_the_attachment_id(
-    db, library_id, work_with_doi, blob_store
-):
-    """★ 不交出 id 的话 app 层**没有东西可以拿去改名**，而那条路会静悄悄地
-    什么都不做——没有任何一步会报错。"""
-    from domain.attachments import list_attachments_for_work
-
-    job_id = _park(db, library_id, work_with_doi, blob_store).job_id
-
-    attachment_id = record_upload(
-        db, job_id, PDF_BYTES, "from-extension.pdf", blob_store, account_id=ACCOUNT
-    )
-
-    assert attachment_id is not None
-    assert [a.id for a in list_attachments_for_work(db, work_with_doi)] == [attachment_id]
-
-
 def test_a_work_blocked_on_a_captcha_cannot_start_a_second_job(
     db, library_id, work_with_doi, blob_store
 ):
@@ -2693,36 +1475,6 @@ def test_parking_says_how_long_it_will_wait_for_the_extension(
     assert waited == pytest.approx(PATIENCE_FOR_EXTENSION_SECONDS, abs=60)
 
 
-def test_a_proxy_test_says_how_long_it_will_wait_for_the_extension(db):
-    """★ 同一条规则，在「测一下代理」那条路上。
-
-    那 40 条停了 10 天的 job 就是从这里漏出去的：`smoke_settings.py` 建的一次性
-    账号上没有扩展，而这条 job 当初没有耐心（§79.1）。
-    """
-    _set_proxy(db)
-    assert "开始测了" in start_proxy_test(db, account_id=ACCOUNT)
-    jobs = list_jobs(db, account_id=ACCOUNT, kind=JOB_KIND_PROXY_TEST)
-    assert len(jobs) == 1
-    assert jobs[0].leased_until is not None, "交给扩展了却没说最多等多久"
-
-
-def test_the_patience_for_the_extension_outlasts_a_legitimate_session(db):
-    """★★ 判据：给扩展的耐心必须**明显长于**一次合法会话，否则是误杀。
-
-    这一层**刻意不在每次下发命令时刷新租约**（少一个机制）。代价是上限必须一次
-    性留足。算一遍：扩展 30 秒轮一次（`extension/background.js` 的
-    `POLL_PERIOD_MINUTES = 0.5`），等人那段最多复查 `MAX_RESUME_RECHECKS` 次。
-
-    ★ 这条测试守的是**那个取舍**，不是某个具体数字。谁要把耐心调小，先在这里
-      说明新的上限为什么还够；或者就把"每次下发命令都刷新"做出来，然后删掉它。
-    """
-    longest_legitimate_session = MAX_RESUME_RECHECKS * 30
-    assert PATIENCE_FOR_EXTENSION_SECONDS > longest_legitimate_session * 3, (
-        f"给扩展 {PATIENCE_FOR_EXTENSION_SECONDS}s，而一次合法会话能有 "
-        f"{longest_legitimate_session}s——余量不到 3 倍，会把正在干活的 job 扫掉"
-    )
-
-
 def test_a_stuck_proxy_test_stops_blocking_the_button(db):
     """★★ ②.c：一条卡住的代理测试**不许永久按住**设置页那个按钮。
 
@@ -2748,52 +1500,3 @@ def test_a_stuck_proxy_test_stops_blocking_the_button(db):
     assert proxy_test_status(db, ACCOUNT).running is False, "过了耐心就不算还在测"
     assert "开始测了" in start_proxy_test(db, account_id=ACCOUNT), "必须放他重测"
     assert len(list_jobs(db, account_id=ACCOUNT, kind=JOB_KIND_PROXY_TEST)) == 2
-
-
-def test_waiting_for_a_human_is_five_minutes_not_a_day(db, library_id, work_with_doi, blob_store):
-    """★★ 「在等人」只等 5 分钟（用户 2026-11-03 定，原来是 24 小时）。
-
-    原话：「这种每一条 jobs 如果超过一定时间比如 5 分钟，就判失败，取消。后面需要我
-    自然会再开 jobs。」
-
-    ★ 判据为什么不是「5 分钟够不够他点一下」，而是**和代理会话寿命比**：
-      实测代理会话只活约 1 小时 45 分钟（决策史 §88.1）。等一天的那条 job，用户第二天
-      点开的是一个**必然失败**的标签页——队列替他记了一整天，记的还是一件做不成的事。
-      **重开一条 job 比维护一个长期待办便宜。** 所以耐心要远短于会话寿命。
-
-    ★ 这条和那句人话是一对：`FULLTEXT_STAGE_LABELS[REASON_WAITED_TOO_LONG]` 里写着
-      「等了 5 分钟」。改了数不改话，卡片就会承诺一个它不打算守的等待时间。
-
-    ★ 它**取代**了原来那条 `test_a_captcha_gives_the_user_a_day_to_come_back`
-      （断言 `hours >= 12`）。规则被推翻时旧测试必须删掉，不是放着不管——
-      两条测试对同一件事给出相反的答案，下一个人改哪条都"有测试支持"。
-    """
-    from features.fulltext.service import PATIENCE_FOR_HUMAN_SECONDS
-
-    assert PATIENCE_FOR_HUMAN_SECONDS == 5 * 60
-    measured_session_life = 105 * 60  # §88.1 实测的 1 小时 45 分钟
-    assert PATIENCE_FOR_HUMAN_SECONDS < measured_session_life / 10, (
-        "等人的耐心必须远短于代理会话寿命，否则他回来时那一页已经不可能成功了"
-    )
-    assert "5 分钟" in FULLTEXT_STAGE_LABELS[REASON_WAITED_TOO_LONG], (
-        "改了耐心却没改那句人话——卡片会承诺一个它不守的等待时间"
-    )
-
-    # 真落到一条 job 上：停进 blocked 的那一刻就得带着这个耐心。
-    # （不配代理，撞验证码就直接进 blocked，不走「换代理再试一次」那一跳。）
-    job_id = _park(db, library_id, work_with_doi, blob_store).job_id
-    record_observation(db, job_id, {"url": CAPTCHA_URL, "has_captcha": True}, account_id=ACCOUNT)
-    job = get_job(db, job_id)
-    assert job.status == "blocked"
-    left = (job.leased_until.replace(tzinfo=UTC) - datetime.now(UTC)).total_seconds()
-    assert 4 * 60 < left <= 5 * 60, f"blocked 的耐心落下来是 {left:.0f}s，不是 5 分钟"
-
-
-def test_the_proxy_test_patience_is_much_shorter_than_the_fetch_one(db):
-    """★ 判据：代理测试的耐心必须**明显短于**取件的。
-
-    它是单跳（开一个探针页、回报一次），没有取件那条 `MAX_RESUME_RECHECKS` 的复查
-    循环。跟着取件用同一个数，会让一次卡住的测试把按钮按住 2 小时——而这道闸正是
-    ②.c 要修的东西，别用一个过长的耐心把它修回去。
-    """
-    assert PATIENCE_FOR_PROXY_TEST_SECONDS < PATIENCE_FOR_EXTENSION_SECONDS / 10

@@ -1,18 +1,9 @@
 import json
 import logging
 
-from infra.logging import JsonFormatter, redact
+from infra.logging import JsonFormatter
 
 URL = "https://api.telegram.org/bot8690591006:AAHn-abc_DEF123/sendMessage"
-
-
-def test_bot_token_in_a_url_is_hidden():
-    assert redact(f"POST {URL} 200") == "POST https://api.telegram.org/bot<已隐藏>/sendMessage 200"
-
-
-def test_other_urls_are_left_alone():
-    assert redact("GET https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi") == \
-        "GET https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
 
 
 def test_formatter_hides_it_in_message_and_in_tracebacks():

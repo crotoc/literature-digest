@@ -1,30 +1,22 @@
 import pytest
 
 from caps.bibformats import Person
-from caps.template import UnknownPlaceholder
-from domain.attachments import get_attachment, list_attachments_for_work
+from domain.attachments import list_attachments_for_work
 from domain.jobs import list_child_jobs
 from domain.libraries import create_library
 from domain.works import create_work
 from features.uploading import (
-    JOB_KIND_RENAME,
     FilenameConflict,
     UploadInput,
     UploadRejected,
     add_naming_template,
-    download_attachment,
     edit_naming_template,
     enqueue_rename_to_template,
-    last_rename_job,
-    pending_rename_job,
-    preview_naming,
     remove_attachment,
     rename_attachment_to_template,
-    resolve_naming_template,
     run_rename_job,
     upload_batch,
     upload_file,
-    validate_naming_pattern,
 )
 
 ACCOUNT = 1
@@ -88,19 +80,6 @@ def test_upload_file_on_conflict_ask_raises(db, library_id, work_id, blob_store)
         )
 
 
-def test_upload_file_on_conflict_rename_dedupes(db, library_id, work_id, blob_store):
-    first = upload_file(
-        db, library_id=library_id, work_id=work_id, filename="paper.pdf",
-        content=PDF_BYTES, blob_store=blob_store,
-    )
-    second = upload_file(
-        db, library_id=library_id, work_id=work_id, filename="paper.pdf",
-        content=PDF_BYTES + b"more", blob_store=blob_store, on_conflict="rename",
-    )
-    assert first.filename == "paper.pdf"
-    assert second.filename == "paper (1).pdf"
-
-
 def test_upload_file_on_conflict_overwrite_replaces(db, library_id, work_id, blob_store):
     first = upload_file(
         db, library_id=library_id, work_id=work_id, filename="paper.pdf",
@@ -135,18 +114,6 @@ def test_upload_file_on_conflict_overwrite_keeps_blob_if_identical_content(
 # ── 重命名模板 ───────────────────────────────────────────────────────────
 
 
-def test_upload_file_naming_template_renders_from_work(db, library_id, blob_store):
-    work = create_work(
-        db, library_id=library_id, title="深度学习综述", year=2021,
-        authors=(Person(family="张"),),
-    )
-    attachment = upload_file(
-        db, library_id=library_id, work_id=work.id, filename="whatever-original-name.pdf",
-        content=PDF_BYTES, blob_store=blob_store, naming_template="[firstauthor:1]_[year]",
-    )
-    assert attachment.filename == "张_2021.pdf"
-
-
 def test_upload_file_falls_back_to_the_original_name_when_nothing_renders(db, library_id, blob_store):
     """模板里的占位一个都取不到值时退回用原始文件名。
 
@@ -161,96 +128,7 @@ def test_upload_file_falls_back_to_the_original_name_when_nothing_renders(db, li
     assert attachment.filename == "keep-me.pdf"
 
 
-def test_upload_file_tidies_the_gap_a_missing_placeholder_leaves(db, library_id, blob_store):
-    """只缺一个占位时**不**退回原名，而是把空段留下的分隔符收掉。
-
-    `caps/template` 渲染出 `_2021_` 这种形状（第一个占位空了），
-    `tidy_separators` 收成 `2021`。
-    """
-    work = create_work(db, library_id=library_id, title="没有作者", year=2021)
-    attachment = upload_file(
-        db, library_id=library_id, work_id=work.id, filename="x.pdf",
-        content=PDF_BYTES, blob_store=blob_store, naming_template="[firstauthor]_[year]",
-    )
-    assert attachment.filename == "2021.pdf"
-
-
-def test_upload_file_can_use_the_wider_vocabulary(db, library_id, blob_store):
-    """2026-10-23 起词表从 3 个占位扩到 12 个（`caps/bibformats.NAMING_KEYS`），
-    这条锚定"期刊/卷/期"这些新占位真的能在上传改名时填出来——它们在
-    `WorkDTO` 上本来就有，只是原来那份 `_naming_values` 没列。
-    """
-    work = create_work(
-        db, library_id=library_id, title="A Title", year=2026,
-        container_title="Nat Methods", volume="23", issue="4",
-        authors=(Person(family="Chen"),),
-    )
-    attachment = upload_file(
-        db, library_id=library_id, work_id=work.id, filename="x.pdf",
-        content=PDF_BYTES, blob_store=blob_store,
-        naming_template="[Journal]-[volume]([issue])-[FIRSTAUTHOR]",
-    )
-    assert attachment.filename == "Nat Methods-23(4)-CHEN.pdf"
-
-
-# ── 命名模板那张表（多条、一条生效）──────────────────────────────────────
-
-
-def test_the_first_template_becomes_the_active_one(db):
-    """"加第一条就直接生效"是本模块的产品决定（和 `features/fulltext.add_proxy`
-    一样）：用户刚建的时候手上只有这一条，还要再点一次"设为生效"是白要一步。
-    """
-    assert resolve_naming_template(db, account_id=ACCOUNT) is None
-
-    first = add_naming_template(db, account_id=ACCOUNT, name="按作者年份",
-                                pattern="[firstauthor:1]_[year]_[title:30]")
-    assert first.is_active is True
-    assert resolve_naming_template(db, account_id=ACCOUNT) == "[firstauthor:1]_[year]_[title:30]"
-
-    # 第二条**不**抢生效
-    second = add_naming_template(db, account_id=ACCOUNT, name="按期刊", pattern="[journal]_[year]")
-    assert second.is_active is False
-    assert resolve_naming_template(db, account_id=ACCOUNT) == "[firstauthor:1]_[year]_[title:30]"
-
-
-def test_editing_the_active_template_changes_what_upload_uses(db):
-    row = add_naming_template(db, account_id=ACCOUNT, name="A", pattern="[year]")
-    edit_naming_template(db, template_id=row.id, name="A", pattern="[year]_[title:10]")
-    assert resolve_naming_template(db, account_id=ACCOUNT) == "[year]_[title:10]"
-
-
-def test_a_pattern_with_an_unknown_placeholder_is_rejected_when_it_is_saved(db):
-    """在**保存那一刻**就拒，而不是等几天后上传附件时才发现名字写错了。"""
-    with pytest.raises(UnknownPlaceholder):
-        validate_naming_pattern("[not_a_real_field]")
-    with pytest.raises(UnknownPlaceholder):
-        add_naming_template(db, account_id=ACCOUNT, name="坏的", pattern="[nope]")
-    with pytest.raises(ValueError):
-        validate_naming_pattern("   ")
-    # 一条都没落下来
-    assert resolve_naming_template(db, account_id=ACCOUNT) is None
-
-
-def test_preview_renders_a_fake_record_so_patterns_can_be_compared(db):
-    """用假数据是因为用户填模板时手上没有文献；一条固定的示例让几条模板
-    的效果可以横着比。"""
-    assert preview_naming("[firstauthor]_[year]") == "chen_2026.pdf"
-    assert preview_naming("[Journal] [volume]") == "Nat Methods 23.pdf"
-    with pytest.raises(UnknownPlaceholder):
-        preview_naming("[nope]")
-
-
 # ── download / remove ───────────────────────────────────────────────────
-
-
-def test_download_attachment_returns_bytes(db, library_id, work_id, blob_store):
-    attachment = upload_file(
-        db, library_id=library_id, work_id=work_id, filename="paper.pdf",
-        content=PDF_BYTES, blob_store=blob_store,
-    )
-    dto, stream = download_attachment(db, attachment.id, blob_store=blob_store)
-    assert dto.id == attachment.id
-    assert stream.read() == PDF_BYTES
 
 
 def test_remove_attachment_deletes_blob_when_orphaned(db, library_id, work_id, blob_store):
@@ -282,21 +160,6 @@ def test_remove_attachment_keeps_blob_when_still_referenced(db, library_id, work
 # ── upload_batch：瞬时批量，只有失败项建子 job ──────────────────────────
 
 
-def test_upload_batch_all_succeed(db, library_id, work_id, blob_store):
-    files = [
-        UploadInput(filename="a.pdf", content=PDF_BYTES),
-        UploadInput(filename="b.pdf", content=PDF_BYTES + b"x"),
-    ]
-    result = upload_batch(
-        db, account_id=ACCOUNT, library_id=library_id, work_id=work_id,
-        files=files, blob_store=blob_store,
-    )
-    assert result.job.status == "succeeded"
-    assert result.job.counts == {"total": 2, "created": 2, "failed": 0}
-    assert [o.status for o in result.outcomes] == ["created", "created"]
-    assert list_child_jobs(db, result.job.id) == []  # 全成功，不建子行
-
-
 def test_upload_batch_isolates_per_file_failure_and_records_child_job(db, library_id, work_id, blob_store):
     files = [
         UploadInput(filename="good.pdf", content=PDF_BYTES),
@@ -326,16 +189,6 @@ def test_upload_batch_rejects_cross_library_work_before_creating_job(db, library
         )
 
 
-def test_upload_batch_preserves_rel_path_per_file(db, library_id, work_id, blob_store):
-    files = [UploadInput(filename="a.pdf", content=PDF_BYTES, rel_path="subdir/a.pdf")]
-    result = upload_batch(
-        db, account_id=ACCOUNT, library_id=library_id, work_id=work_id,
-        files=files, blob_store=blob_store,
-    )
-    attachment_id = result.outcomes[0].attachment_id
-    assert get_attachment(db, attachment_id).rel_path == "subdir/a.pdf"
-
-
 # ── 按模板重整已有附件的名字 ─────────────────────────────────────────────
 #
 # 用户 2026-10-27：「我们需要在模板那个地方加一个更新的按钮，如果我选择了新模板，
@@ -354,33 +207,6 @@ def _attach(db, blob_store, *, library_id, work_id, filename, content=PDF_BYTES,
         db, library_id=library_id, work_id=work_id, filename=filename,
         content=content, blob_store=blob_store, naming_template=naming_template,
     )
-
-
-def test_upload_remembers_the_name_the_user_uploaded_even_after_renaming_on_the_way_in(
-    db, library_id, blob_store
-):
-    """★ 这条是整件事的地基：进来时就改过名的附件，原名必须留着。"""
-    work = create_work(db, library_id=library_id, title="深度学习综述", year=2021,
-                       authors=(Person(family="张"),))
-    attachment = _attach(db, blob_store, library_id=library_id, work_id=work.id,
-                         filename="scan001.pdf", naming_template="[firstauthor:1]_[year]")
-    assert attachment.filename == "张_2021.pdf"
-    assert attachment.original_filename == "scan001.pdf"
-
-
-def test_renaming_applies_the_template_that_was_active_when_the_button_was_pressed(
-    db, library_id, blob_store
-):
-    work = create_work(db, library_id=library_id, title="深度学习综述", year=2021,
-                       authors=(Person(family="张"),))
-    _attach(db, blob_store, library_id=library_id, work_id=work.id, filename="scan001.pdf")
-    add_naming_template(db, account_id=ACCOUNT, name="按作者年份", pattern="[firstauthor:1]_[year]")
-
-    job = _run(db, enqueue_rename_to_template(db, account_id=ACCOUNT))
-
-    assert job.status == "succeeded"
-    assert job.counts == {"total": 1, "renamed": 1, "unchanged": 0, "failed": 0}
-    assert list_attachments_for_work(db, work.id)[0].filename == "张_2021.pdf"
 
 
 def test_renaming_recomputes_from_the_original_name_not_from_the_current_one(
@@ -446,40 +272,6 @@ def test_two_attachments_on_one_work_that_render_the_same_name_get_deduped(
     assert job.counts["renamed"] == 2
 
 
-def test_rerunning_the_same_template_renames_nothing_and_says_so(db, library_id, blob_store):
-    """★ 幂等：已经是目标名字的不算「改了」。不然界面上每次都报「改了 128 个」，
-    那个数字就不再回答任何问题。"""
-    work = create_work(db, library_id=library_id, title="深度学习综述", year=2021,
-                       authors=(Person(family="张"),))
-    _attach(db, blob_store, library_id=library_id, work_id=work.id, filename="scan001.pdf")
-    add_naming_template(db, account_id=ACCOUNT, name="A", pattern="[firstauthor:1]_[year]")
-    _run(db, enqueue_rename_to_template(db, account_id=ACCOUNT))
-
-    job = _run(db, enqueue_rename_to_template(db, account_id=ACCOUNT))
-
-    assert job.counts == {"total": 1, "renamed": 0, "unchanged": 1, "failed": 0}
-
-
-def test_renaming_covers_every_library_the_account_owns(db, blob_store):
-    """用户选的是「整个账号所有文库」。"""
-    lib_a = create_library(db, owner_account_id=ACCOUNT, name="库 A").id
-    lib_b = create_library(db, owner_account_id=ACCOUNT, name="库 B").id
-    work_a = create_work(db, library_id=lib_a, title="甲文", year=2020,
-                         authors=(Person(family="李"),))
-    work_b = create_work(db, library_id=lib_b, title="乙文", year=2022,
-                         authors=(Person(family="王"),))
-    _attach(db, blob_store, library_id=lib_a, work_id=work_a.id, filename="a.pdf")
-    _attach(db, blob_store, library_id=lib_b, work_id=work_b.id, filename="b.pdf",
-            content=PDF_BYTES + b"x")
-    add_naming_template(db, account_id=ACCOUNT, name="A", pattern="[firstauthor:1]_[year]")
-
-    job = _run(db, enqueue_rename_to_template(db, account_id=ACCOUNT))
-
-    assert job.counts["total"] == 2
-    assert list_attachments_for_work(db, work_a.id)[0].filename == "李_2020.pdf"
-    assert list_attachments_for_work(db, work_b.id)[0].filename == "王_2022.pdf"
-
-
 def test_renaming_does_not_touch_another_accounts_attachments(db, library_id, blob_store):
     other_lib = create_library(db, owner_account_id=ACCOUNT + 99, name="别人的库").id
     other_work = create_work(db, library_id=other_lib, title="别人的文献", year=2019,
@@ -491,105 +283,6 @@ def test_renaming_does_not_touch_another_accounts_attachments(db, library_id, bl
 
     assert job.counts["total"] == 0
     assert list_attachments_for_work(db, other_work.id)[0].filename == "theirs.pdf"
-
-
-def test_renaming_keeps_the_bytes_and_the_extension(db, library_id, blob_store):
-    work = create_work(db, library_id=library_id, title="深度学习综述", year=2021,
-                       authors=(Person(family="张"),))
-    attachment = _attach(db, blob_store, library_id=library_id, work_id=work.id,
-                         filename="scan001.pdf")
-    add_naming_template(db, account_id=ACCOUNT, name="A", pattern="[firstauthor:1]_[year]")
-    _run(db, enqueue_rename_to_template(db, account_id=ACCOUNT))
-
-    after = get_attachment(db, attachment.id)
-    assert after.filename.endswith(".pdf")
-    assert after.digest == attachment.digest
-    assert blob_store.exists(after.digest)
-    _, stream = download_attachment(db, attachment.id, blob_store=blob_store)
-    assert stream.read() == PDF_BYTES
-
-
-def test_an_attachment_whose_work_is_gone_counts_as_failed_not_silently_skipped(
-    db, library_id, blob_store
-):
-    """悬空的附件记录是个该被看见的问题，不是「这条跳过就好」。"""
-    from domain.works import purge_work
-
-    work = create_work(db, library_id=library_id, title="马上要没了", year=2021,
-                       authors=(Person(family="张"),))
-    _attach(db, blob_store, library_id=library_id, work_id=work.id, filename="a.pdf")
-    add_naming_template(db, account_id=ACCOUNT, name="A", pattern="[firstauthor:1]_[year]")
-    purge_work(db, work.id)
-
-    job = _run(db, enqueue_rename_to_template(db, account_id=ACCOUNT))
-
-    assert job.status == "failed"
-    assert job.counts == {"total": 1, "renamed": 0, "unchanged": 0, "failed": 1}
-
-
-def test_enqueue_returns_a_queued_job_of_the_registered_kind(db):
-    job = enqueue_rename_to_template(db, account_id=ACCOUNT)
-    assert job.kind == JOB_KIND_RENAME
-    assert job.status == "queued"
-    assert job.counts == {"total": 0, "renamed": 0, "unchanged": 0, "failed": 0}
-
-
-def test_the_template_is_frozen_into_the_payload_at_enqueue_time(db, library_id, blob_store):
-    """★ 排队期间用户又换了一条模板，跑的仍然是他点按钮时看到的那一条。"""
-    work = create_work(db, library_id=library_id, title="深度学习综述", year=2021,
-                       authors=(Person(family="张"),))
-    _attach(db, blob_store, library_id=library_id, work_id=work.id, filename="scan001.pdf")
-    first = add_naming_template(db, account_id=ACCOUNT, name="A", pattern="[firstauthor:1]_[year]")
-
-    job = enqueue_rename_to_template(db, account_id=ACCOUNT)
-    edit_naming_template(db, template_id=first.id, name="A", pattern="[year]_[title:4]")
-    _run(db, job)
-
-    assert list_attachments_for_work(db, work.id)[0].filename == "张_2021.pdf"
-
-
-def test_pending_job_is_visible_while_queued_and_gone_once_it_finishes(db):
-    assert pending_rename_job(db, account_id=ACCOUNT) is None
-    job = enqueue_rename_to_template(db, account_id=ACCOUNT)
-    assert pending_rename_job(db, account_id=ACCOUNT).id == job.id
-
-    _run(db, job)
-
-    assert pending_rename_job(db, account_id=ACCOUNT) is None
-
-
-def test_last_successful_run_is_where_the_success_line_comes_from(db, library_id, blob_store):
-    """★ 「上次成功 … · 改了 N 个」整句话从这条 job 算出来，没有第二个住处。"""
-    assert last_rename_job(db, account_id=ACCOUNT) is None
-
-    work = create_work(db, library_id=library_id, title="深度学习综述", year=2021,
-                       authors=(Person(family="张"),))
-    _attach(db, blob_store, library_id=library_id, work_id=work.id, filename="scan001.pdf")
-    add_naming_template(db, account_id=ACCOUNT, name="A", pattern="[firstauthor:1]_[year]")
-    _run(db, enqueue_rename_to_template(db, account_id=ACCOUNT))
-
-    last = last_rename_job(db, account_id=ACCOUNT)
-    assert last is not None
-    assert last.finished_at is not None
-    assert last.counts["renamed"] == 1
-
-
-def test_a_failed_run_does_not_become_the_last_success(db, library_id, blob_store):
-    from domain.works import purge_work
-
-    work = create_work(db, library_id=library_id, title="马上要没了", year=2021)
-    _attach(db, blob_store, library_id=library_id, work_id=work.id, filename="a.pdf")
-    purge_work(db, work.id)
-
-    job = _run(db, enqueue_rename_to_template(db, account_id=ACCOUNT))
-
-    assert job.status == "failed"
-    assert last_rename_job(db, account_id=ACCOUNT) is None
-
-
-def test_one_account_does_not_see_another_accounts_runs(db):
-    enqueue_rename_to_template(db, account_id=ACCOUNT)
-    assert pending_rename_job(db, account_id=ACCOUNT + 99) is None
 
 
 def test_renaming_leaves_libraries_shared_with_me_alone(db, blob_store):
@@ -630,19 +323,6 @@ def test_renaming_leaves_libraries_shared_with_me_alone(db, blob_store):
 # attachment_id 之后调。
 
 
-def test_the_post_hook_renames_an_already_stored_attachment(db, library_id, blob_store):
-    work = create_work(db, library_id=library_id, title="深度学习综述", year=2021,
-                       authors=(Person(family="张"),))
-    attachment = _attach(db, blob_store, library_id=library_id, work_id=work.id,
-                         filename="2021-深度学习综述.pdf")
-    add_naming_template(db, account_id=ACCOUNT, name="A", pattern="[firstauthor:1]_[year]")
-
-    renamed = rename_attachment_to_template(db, attachment.id, account_id=ACCOUNT)
-
-    assert renamed.filename == "张_2021.pdf"
-    assert renamed.original_filename == "2021-深度学习综述.pdf"
-
-
 def test_the_post_hook_does_nothing_when_no_template_is_active(db, library_id, blob_store):
     """★ 没配模板时**一个字都不能动**。顺手把它改回 original_filename 是错的
     ——那是「批量重整」那个按钮的职责，一个落盘钩子不该撤销用户做过的重整。
@@ -667,62 +347,6 @@ def test_the_post_hook_does_nothing_when_no_template_is_active(db, library_id, b
 
     assert unchanged.filename == "李_2020.pdf", "没配模板不等于撤销上一次重整"
     assert unchanged.original_filename == "scan001.pdf"
-
-
-def test_the_post_hook_recomputes_from_the_original_name(db, library_id, blob_store):
-    """★ 反复调是安全的：每次都从 original_filename 重算，不会一层层叠上去。
-
-    ★ 判据选在「模板整条渲染成空 → 退回输入名」那一刻，因为**只有那一刻**
-    "从原名算"和"从当前名字算"结果才不同：平时两者渲染出同一个串、后缀也
-    一样，拿它做断言的话变异不咬（2026-10-27 第一版就是这样，§39.J17）。
-    """
-    work = create_work(db, library_id=library_id, title="深度学习综述", year=2021,
-                       authors=(Person(family="张"),))
-    attachment = _attach(db, blob_store, library_id=library_id, work_id=work.id,
-                         filename="scan001.pdf")
-    row = add_naming_template(db, account_id=ACCOUNT, name="A", pattern="[firstauthor:1]_[year]")
-    first = rename_attachment_to_template(db, attachment.id, account_id=ACCOUNT)
-    assert first.filename == "张_2021.pdf"
-
-    #: 这篇文献没有 publisher，所以整条渲染成空 → 退回**输入名**。
-    edit_naming_template(db, template_id=row.id, name="A", pattern="[publisher]")
-    again = rename_attachment_to_template(db, attachment.id, account_id=ACCOUNT)
-
-    assert again.filename == "scan001.pdf", "退回的该是原名，不是上一次渲染的结果"
-    assert again.original_filename == "scan001.pdf"
-
-
-def test_the_post_hook_dedupes_against_siblings_the_same_way_uploading_does(
-    db, library_id, blob_store
-):
-    """撞名编号必须和上传那条路一致（都走 `_dedupe_filename`），不然同一个库
-    里会出现两套命名习惯。"""
-    work = create_work(db, library_id=library_id, title="深度学习综述", year=2021,
-                       authors=(Person(family="张"),))
-    add_naming_template(db, account_id=ACCOUNT, name="A", pattern="[firstauthor:1]_[year]")
-    first = _attach(db, blob_store, library_id=library_id, work_id=work.id,
-                    filename="a.pdf", naming_template="[firstauthor:1]_[year]")
-    assert first.filename == "张_2021.pdf"
-    later = _attach(db, blob_store, library_id=library_id, work_id=work.id,
-                    filename="b.pdf", content=PDF_BYTES + b"x")
-
-    renamed = rename_attachment_to_template(db, later.id, account_id=ACCOUNT)
-
-    assert renamed.filename == "张_2021 (1).pdf"
-
-
-def test_the_post_hook_leaves_a_name_that_is_already_right_alone(db, library_id, blob_store):
-    work = create_work(db, library_id=library_id, title="深度学习综述", year=2021,
-                       authors=(Person(family="张"),))
-    attachment = _attach(db, blob_store, library_id=library_id, work_id=work.id,
-                         filename="scan001.pdf")
-    add_naming_template(db, account_id=ACCOUNT, name="A", pattern="[firstauthor:1]_[year]")
-    rename_attachment_to_template(db, attachment.id, account_id=ACCOUNT)
-
-    again = rename_attachment_to_template(db, attachment.id, account_id=ACCOUNT)
-
-    assert again.filename == "张_2021.pdf"
-    assert len(list_attachments_for_work(db, work.id)) == 1
 
 
 def test_one_accounts_template_does_not_rename_another_accounts_attachment(

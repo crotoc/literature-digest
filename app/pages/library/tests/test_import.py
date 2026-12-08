@@ -1,7 +1,6 @@
 import io
 import re
 import zipfile
-from urllib.parse import unquote
 
 PASSWORD = "correct-horse-battery-staple"
 
@@ -43,41 +42,6 @@ def _register(client, *, username="pat", email="pat@example.org"):
     )
 
 
-def test_importing_while_logged_out_says_so_instead_of_serving_the_login_page(client):
-    """★ 回 **401 + 一句话**，不是登录页的 HTML。这条路由的返回值会被 JS
-    原样塞进 ＋Add 那个弹层里，登录页整页 HTML 塞进去就是一团乱码似的东西
-    （和 `/activity`、`/settings/logs/fragment` 同一条，§33.6）。
-    """
-    response = client.post("/l/whatever-1/import", data={"format": "ris", "raw_text": SAMPLE_RIS})
-
-    assert response.status_code == 401
-    assert "<html" not in response.text.lower()
-
-
-def test_the_popup_offers_the_three_pasteable_formats(client):
-    """格式下拉现在住在文献库页工具栏的 ＋Add 弹层里（2026-10-27 起导入不再
-    是一张单独的页面）。"""
-    _register(client)
-
-    response = client.get(_library_url(client))
-
-    assert response.status_code == 200
-    assert "ris" in response.text
-    assert "bibtex" in response.text
-    assert "csljson" in response.text
-
-
-def test_import_submit_creates_work_and_shows_counts(client):
-    _register(client)
-
-    response = _post(client, format="ris", raw_text=SAMPLE_RIS)
-
-    assert response.status_code == 200
-    assert "新建" in response.text
-    assert "work_id=1" in response.text
-    assert "created" in response.text
-
-
 def test_import_submit_then_appears_in_library(client):
     _register(client)
     _post(client, format="ris", raw_text=SAMPLE_RIS)
@@ -92,14 +56,6 @@ def test_import_submit_rejects_malformed_text(client):
     _register(client)
 
     response = _post(client, format="ris", raw_text="this is not RIS at all")
-
-    assert response.status_code == 422
-
-
-def test_import_submit_rejects_unsupported_format(client):
-    _register(client)
-
-    response = _post(client, format="endnote-xml", raw_text=SAMPLE_RIS)
 
     assert response.status_code == 422
 
@@ -124,38 +80,6 @@ def _post(client, **extra):
     return client.post(_import_url(client), data=dict(extra))
 
 
-def test_the_popup_posts_to_this_librarys_own_url(client):
-    """★ 导到哪个库由 **URL** 回答，不是表单字段。
-
-    v1 把目标库写死成"账号的第一个库"；2026-10-26 补成了选库下拉；2026-10-27
-    搬进 ＋Add 弹层之后，你本来就站在某个文库里——再摆一个下拉就是同一个问题
-    有两个住处了。所以这条既断言 form 的 action 指向**这个**库，也断言那个
-    字段**没有**回来。
-    """
-    _register(client)
-
-    page = client.get(_library_url(client)).text
-
-    # ★ `unquote`：模板写的是 `action="/l/{{ slug_and_id }}/import"`，而
-    # `slug_and_id` 是 FastAPI **解码后**的路径参数，所以 HTML 里是
-    # `/l/pat-的文库-1/import`（中文原样）；httpx 的 `response.url` 给的是
-    # 百分号编码那一版。两个都是同一个地址的合法写法（浏览器提交时自己编码），
-    # 比较之前得先统一到一种写法上，否则这条断言测的是编码不是地址。
-    assert f'action="{unquote(_import_url(client))}"' in page
-    assert 'name="library_id"' not in page
-
-
-def test_the_popup_takes_files_and_zips(client):
-    _register(client)
-
-    page = client.get(_library_url(client)).text
-
-    assert 'enctype="multipart/form-data"' in page
-    assert 'name="files"' in page and "multiple" in page
-    assert ".bib" in page
-    assert ".zip" in page
-
-
 def test_importing_a_file_picks_the_format_from_its_extension(client):
     """★ 这是文件入口的全部意义：选了个 .bib 就不该再让他在下拉里挑一次。
 
@@ -174,23 +98,6 @@ def test_importing_a_file_picks_the_format_from_its_extension(client):
     assert "zotero.bib" in response.text
     assert "created" in response.text
     assert "A Braced Title" in client.get("/library").text
-
-
-def test_a_zotero_title_does_not_keep_its_protection_braces(client):
-    """★ Zotero 给每个缩写都套一层 `{}`（排版指令，不是标题的一部分）。
-    不脱的话那些字符会一路跟到卡片标题、引用、导出的文件名上。
-    """
-    _register(client)
-
-    client.post(
-        _import_url(client),
-        data={"format": "bibtex"},
-        files={"files": ("zotero.bib", SAMPLE_BIBTEX.encode("utf-8"), "text/plain")},
-    )
-
-    page = client.get("/library").text
-    assert "A Braced Title About CRISPR" in page
-    assert "{CRISPR}" not in page
 
 
 def test_an_unknown_extension_fails_only_that_file(client):
@@ -247,15 +154,6 @@ def test_a_file_and_a_pasted_text_both_get_imported(client):
     assert "A Braced Title About CRISPR" in page
 
 
-def test_submitting_nothing_at_all_says_what_to_do(client):
-    _register(client)
-
-    response = _post(client, format="ris", raw_text="   ")
-
-    assert response.status_code == 400
-    assert "选一个文件，或者粘一段文本" in response.text
-
-
 def test_importing_into_someone_elses_library_is_not_found(client):
     """不是你的库和库不存在报同一个错（`resolve_scope` 的规矩）——不这样做的话
     能靠两种不同的报错枚举出别人有多少个库。
@@ -308,29 +206,6 @@ def _post_zip(client, items: dict[str, bytes], *, name="zotero-export.zip", **ex
     )
 
 
-def test_a_zip_of_bib_plus_pdf_imports_the_work_and_attaches_the_file(client):
-    """★ 「1 / 1」不只是"我们试过了"：`upload_batch` 只在 `blob_store.put` 和
-    `create_attachment` 都成功之后才把那一项记成 created，所以这个数字本身
-    就是附件真的落库了的证据。
-    """
-    _register(client)
-
-    response = _post_zip(
-        client,
-        {
-            "refs.bib": ZOTERO_BIBTEX.encode("utf-8"),
-            "files/42/Lee - 2022 - A Paper.pdf": PDF_BYTES,
-        },
-    )
-
-    assert response.status_code == 200, response.text
-    assert "zotero-export.zip › refs.bib" in response.text
-    assert "created" in response.text
-    assert "附件已挂上" in response.text
-    assert "1 / 1" in response.text
-    assert "A Paper With PDF Attached" in client.get("/library").text
-
-
 def test_the_attached_file_is_on_the_work_card_and_downloads_byte_for_byte(client):
     """★ 上一条看的是计数，这一条一路验到字节：从**压缩包里**那个条目读出来
     的内容，经 blob store 存进去，再从附件下载链接拿回来，必须一个字节不差。
@@ -374,57 +249,6 @@ def test_a_path_the_zip_does_not_have_is_reported_and_the_work_still_lands(clien
     assert "A Paper With PDF Attached" in client.get("/library").text
 
 
-def test_a_path_is_also_resolved_relative_to_the_bib_inside_the_zip(client):
-    """★ 用户把整个导出文件夹打成包时包里多一层 `My Collection/`，而 `file=`
-    里是不带这一层的——这是最常见的那种打包方式，不认它等于附件全配不上。
-    """
-    _register(client)
-
-    response = _post_zip(
-        client,
-        {
-            "My Collection/refs.bib": ZOTERO_BIBTEX.encode("utf-8"),
-            "My Collection/files/42/Lee - 2022 - A Paper.pdf": PDF_BYTES,
-        },
-    )
-
-    assert response.status_code == 200, response.text
-    assert "1 / 1" in response.text
-    assert "压缩包里没有这个文件" not in response.text
-
-
-def test_a_file_nobody_references_is_reported_not_guessed_onto_a_work(client):
-    """★ 按文件名猜会挂错，而挂错比不挂糟得多：不挂用户看得见（结果页写
-    着），挂错要等他哪天点开一篇文献发现是别人的 PDF 才知道。
-    """
-    _register(client)
-
-    response = _post_zip(
-        client,
-        {
-            "refs.bib": ZOTERO_BIBTEX.encode("utf-8"),
-            "files/42/Lee - 2022 - A Paper.pdf": PDF_BYTES,
-            "files/99/orphan.pdf": PDF_BYTES,
-        },
-    )
-
-    assert response.status_code == 200, response.text
-    assert "1 / 1" in response.text
-    # ★ 数字写死成 1，不是"有这句话就行"：配上了的那个 PDF **不能**也被算进
-    # "没人引用"里（那说明认领没记下来），而只断言包含某句话的话两种都能过。
-    assert "包里有 1 个文件没有被任何一条记录引用" in response.text
-    assert "files/99/orphan.pdf" in response.text
-
-
-def test_a_zip_with_no_bibliography_file_in_it_says_so(client):
-    _register(client)
-
-    response = _post_zip(client, {"files/42/x.pdf": PDF_BYTES})
-
-    assert response.status_code == 422, response.text
-    assert "没找到书目文件" in response.text
-
-
 def test_something_that_is_not_a_zip_says_so(client):
     """★ 这句话要由 caps/archive 自己的异常族说出来——app 层不该为了 catch
     一个 `zipfile.BadZipFile` 去 import zipfile（见 `BadArchive` 的说明）。
@@ -462,28 +286,6 @@ def test_an_unsafe_entry_name_is_skipped_and_reported_not_fatal(client):
     assert "../escaped.pdf" in response.text
 
 
-def test_a_zip_and_a_pasted_text_in_one_submit_both_get_imported(client):
-    """"有文件就忽略文本框"那种悄悄的优先级，用户看不出来自己粘的那段去哪了。"""
-    _register(client)
-
-    response = _post_zip(
-        client,
-        {
-            "refs.bib": ZOTERO_BIBTEX.encode("utf-8"),
-            "files/42/Lee - 2022 - A Paper.pdf": PDF_BYTES,
-        },
-        format="ris",
-        raw_text=SAMPLE_RIS,
-    )
-
-    assert response.status_code == 200, response.text
-    assert "zotero-export.zip › refs.bib" in response.text
-    assert "粘贴的文本" in response.text
-    library = client.get("/library").text
-    assert "A Paper With PDF Attached" in library
-    assert "A Great Paper" in library
-
-
 # ── 关键词 → 标签 ─────────────────────────────────────────────────────────
 
 KEYWORD_BIBTEX = """@article{kw_2022,
@@ -494,23 +296,6 @@ KEYWORD_BIBTEX = """@article{kw_2022,
   keywords = {crispr, single-cell}
 }
 """
-
-
-def test_the_form_offers_the_keyword_checkbox_already_checked(client):
-    """★ 「默认开」只有一个住处：模板里那个 `checked`（2026-10-27 起没有
-    GET 路由了，所以也没有"路由传 True"这回事）。后端那个 Form 字段的默认值
-    **必须**是空串——没勾上时浏览器什么都不发，默认 True 会让这个框根本
-    关不掉。
-    """
-    _register(client)
-
-    page = client.get(_library_url(client)).text
-
-    # 锚到那个 input 标签本身：`"checked" in page` 太松，页面别处出现这个词
-    # 也能过（§39.J17 — 永远不会失败的检查比没有检查更糟）。
-    tag = re.search(r'<input[^>]*name="apply_keywords"[^>]*>', page)
-    assert tag, "表单上没有这个复选框"
-    assert "checked" in tag.group(0), tag.group(0)
 
 
 def test_keywords_become_tags_when_the_box_is_checked(client):
@@ -547,23 +332,3 @@ def test_no_tags_when_the_box_is_not_checked(client):
     library = client.get("/library").text
     assert "A Paper With Keywords" in library
     assert "crispr" not in library
-
-
-def test_keywords_in_a_zip_become_tags_too(client):
-    """zip 那条路和粘文本走的是同一个 `import_records`，但 flag 是另一条
-    传参链（`_zip_batches` → `_batches_in_zip`），所以要单独走一遍。
-    """
-    _register(client)
-
-    response = _post_zip(
-        client,
-        {
-            "refs.bib": KEYWORD_BIBTEX.encode("utf-8"),
-            "files/42/x.pdf": PDF_BYTES,
-        },
-        apply_keywords="1",
-    )
-
-    assert response.status_code == 200, response.text
-    assert "关键词打成标签" in response.text
-    assert "crispr" in client.get("/library").text

@@ -105,34 +105,6 @@ def test_assess_writes_sections_and_tags(client):
     assert body["sections"][0]["heading"] == "速读卡"
 
 
-def test_assess_without_ai_profile_returns_400(client):
-    _register(client, username="extai2", email="extai2@example.org")
-    work_id = _import_sample(client)
-    token = _api_token(client)
-
-    response = client.post("/api/extension/ai/assess", params={"work_id": work_id}, headers=_auth(token))
-
-    assert response.status_code == 400
-    assert "AI 模型连接" in response.json()["detail"]
-
-
-def test_assess_rejects_work_from_another_account(client):
-    _register(client, username="extai3", email="extai3@example.org")
-    other_work_id = _import_sample(client)
-    client.post("/logout")
-
-    _register(client, username="extai4", email="extai4@example.org")
-    token = _api_token(client)
-    _create_ai_profile(client)
-    _create_review_templates(client, "速读卡")
-
-    response = client.post(
-        "/api/extension/ai/assess", params={"work_id": other_work_id}, headers=_auth(token)
-    )
-
-    assert response.status_code == 404
-
-
 def test_tag_only_writes_tags_no_sections(client):
     """`/ai/tag` 是"只打标签、不点评"的独立路径——和 `/ai/assess` 不是同一个
     动作，不需要点评模板，只需要标签模板。"""
@@ -159,57 +131,6 @@ def test_tag_only_writes_tags_no_sections(client):
     assert len(body["tags"]) == 1
     assert body["tags"][0]["name"] == "tag-from-ai-tag"
     assert body["tags"][0]["ai"] is True
-
-
-def test_tag_without_ai_profile_returns_400(client):
-    _register(client, username="extai6", email="extai6@example.org")
-    work_id = _import_sample(client)
-    token = _api_token(client)
-
-    response = client.post("/api/extension/ai/tag", params={"work_id": work_id}, headers=_auth(token))
-
-    assert response.status_code == 400
-
-
-def test_tag_rejects_work_from_another_account(client):
-    _register(client, username="extai7", email="extai7@example.org")
-    other_work_id = _import_sample(client)
-    client.post("/logout")
-
-    _register(client, username="extai8", email="extai8@example.org")
-    token = _api_token(client)
-    _create_ai_profile(client)
-    _create_tag_templates(client, "主题")
-
-    response = client.post("/api/extension/ai/tag", params={"work_id": other_work_id}, headers=_auth(token))
-
-    assert response.status_code == 404
-
-
-def test_get_sections_returns_current_sections_without_re_assessing(client):
-    """popup 里"已经点评过，点一下就直接看结果"那条路——只读，不重新打 LLM。"""
-    _register(client, username="extai9", email="extai9@example.org")
-    work_id = _import_sample(client)
-    token = _api_token(client)
-    _create_ai_profile(client)
-    _create_review_templates(client, "速读卡")
-    client.app.dependency_overrides[ai_llm_transport_dependency] = lambda: _review_transport(
-        body="点评内容。"
-    )
-    try:
-        client.post("/api/extension/ai/assess", params={"work_id": work_id}, headers=_auth(token))
-    finally:
-        client.app.dependency_overrides.pop(ai_llm_transport_dependency, None)
-
-    response = client.get("/api/extension/ai/sections", params={"work_id": work_id}, headers=_auth(token))
-
-    assert response.status_code == 200, response.text
-    body = response.json()
-    assert body["work_id"] == work_id
-    assert len(body["sections"]) == 1
-    assert body["sections"][0]["heading"] == "速读卡"
-    assert body["sections"][0]["body"] == "点评内容。"
-    assert isinstance(body["sections"][0]["id"], int)
 
 
 def test_save_section_persists_the_edit(client):

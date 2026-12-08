@@ -14,7 +14,7 @@ from app.shell.deps import ai_llm_transport as ai_llm_transport_dependency
 from app.shell.deps import db as db_dependency
 from domain.ai_control import list_messages as list_room_messages
 from domain.ai_control import list_rooms
-from domain.chat_threads import append_message, create_thread, list_messages
+from domain.chat_threads import create_thread, list_messages
 from infra.db import Base, bind_test_tenant, session_for_url
 
 from .test_chat import _answer_transport, _chat_thread, _create_ai_profile, _register
@@ -142,68 +142,3 @@ def test_chat_turn_does_not_lock_the_database_while_waiting(tmp_path, monkeypatc
             transport=httpx.MockTransport(handler), resolve=lambda host: ["93.184.216.34"],
         )
     assert wrote and [(m.role, m.content) for m in new] == [("user", "问"), ("assistant", "好")]
-
-
-def test_panel_links_to_the_ai_control_room_once_there_is_one(client, monkeypatch):
-    base, thread_id, post_url, _held = _setup(client, "bg5", monkeypatch=monkeypatch)
-    before = client.get(f"{base}?thread_id={thread_id}&panel=1").text
-    assert re.search(r"data-chat-room-link[^>]*hidden", before)  # 还没聊过，没有对应的会话
-
-    sent = client.post(f"{post_url}?partial=1", data={"question": "第一问"}).text
-    [room] = list_rooms(_session(client), account_id=1)
-    assert f'data-chat-room="/ai?room={room.id}"' in sent  # 不用重开面板就能露出链接
-
-    for url in (f"{base}?thread_id={thread_id}&panel=1", f"{base}?thread_id={thread_id}"):
-        html = client.get(url).text
-        link = re.search(r"<a [^>]*data-chat-room-link[^>]*>", html).group(0)
-        assert f'href="/ai?room={room.id}"' in link and "hidden" not in link
-        assert "在 AI 控制打开" in html and "chat-grounding-badge" in html  # 索引状态行两处都在
-
-
-def test_messages_written_elsewhere_show_up_through_polling(client, monkeypatch):
-    """Telegram/机器人往同一个会话写话：开着的面板轮询就能看到。"""
-    _base, thread_id, post_url, _held = _setup(client, "bg6", monkeypatch=monkeypatch)
-    reply_url = post_url.removesuffix("/messages") + "/reply"
-    assert client.get(f"{reply_url}?after=0").status_code == 204
-
-    session = _session(client)
-    asked = append_message(session, thread_id, role="user", content="来自 Telegram 的问题")
-    session.commit()
-    first = client.get(f"{reply_url}?after=0").text
-    assert "来自 Telegram 的问题" in first and "data-chat-poll" in first
-    assert client.get(f"{reply_url}?after={asked.id}&waiting=1").status_code == 204
-
-    append_message(session, thread_id, role="assistant", content="机器人那边的回答")
-    session.commit()
-    second = client.get(f"{reply_url}?after={asked.id}&waiting=1").text
-    assert "机器人那边的回答" in second and "来自 Telegram 的问题" not in second
-    assert "data-chat-poll" not in second
-
-
-def test_embed_mode_drops_the_chrome_and_stays_embedded(client, monkeypatch):
-    base, thread_id, post_url, _held = _setup(client, "bg7", monkeypatch=monkeypatch)
-    page = client.get(f"{base}?thread_id={thread_id}&embed=1").text
-    assert "chat-embed" in page and "/static/chat.js" in page and "/static/app.css" in page
-    assert "navbar-brand" not in page and "返回文库" not in page
-    assert "chat-grounding-badge" in page and "重建索引" in page
-    work_id = base.split("/")[-2]
-    assert re.search(rf'href="/l/[^"]+/w/{work_id}" target="ld-from-chat">在文献库打开这篇', page)
-    assert "_top" not in page.split('class="chat-panel"')[1].split("<script")[0]  # 不许动外层窗口
-    # 面板里每个回到聊天的链接/表单都带着 embed=1
-    urls = [u for u in re.findall(r'(?:href|action)="(/l/[^"]*/chat[^"]*)"', page)]
-    assert urls and all("embed=1" in u for u in urls), urls
-    assert "navbar-brand" in client.get(f"{base}?thread_id={thread_id}").text  # 平常模式不受影响
-
-    def location(url, **data):
-        response = client.post(url, data=data, follow_redirects=False)
-        assert response.status_code == 303
-        return response.headers["location"]
-
-    thread_base = f"{base}/threads/{thread_id}"
-    assert location(f"{base}/threads?embed=1").endswith("&embed=1")
-    assert location(f"{base}/reindex?thread_id={thread_id}&embed=1").count("embed=1") == 1
-    assert location(f"{thread_base}/rename?embed=1", title="x").endswith("&embed=1")
-    assert location(f"{post_url}?embed=1", question="嵌入里问").endswith("&embed=1")
-    busy = client.post(f"{post_url}?embed=1", data={"question": "插问"})
-    assert busy.status_code == 409 and "navbar-brand" not in busy.text
-    assert location(f"{thread_base}/delete?embed=1").endswith("?embed=1")

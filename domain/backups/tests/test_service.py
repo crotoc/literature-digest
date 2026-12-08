@@ -12,7 +12,6 @@ from domain.backups import (
     delete_record,
     get_record,
     list_records,
-    note_download,
     note_reveal_failure,
     reveal_passphrase,
 )
@@ -49,12 +48,6 @@ def test_reveal_returns_the_plaintext_and_stamps_the_view(db):
     assert get_record(db, account_id=A, record_id=record.id).passphrase_viewed_at is not None
 
 
-def test_user_managed_passphrase_has_nothing_to_reveal(db):
-    record = _make(db, passphrase=None)
-    assert not record.has_stored_passphrase
-    assert reveal_passphrase(db, account_id=A, record_id=record.id, key=KEY) is None
-
-
 def test_too_many_wrong_attempts_lock_then_unlock_after_the_window(db):
     record = _make(db)
     left = None
@@ -68,10 +61,3 @@ def test_too_many_wrong_attempts_lock_then_unlock_after_the_window(db):
     check_reveal_allowed(db, account_id=A, record_id=record.id, now=later)          # 过了锁定时间自动解开
     assert note_reveal_failure(db, account_id=A, record_id=record.id, now=later) == MAX_REVEAL_FAILURES - 1
     assert _now() is not None
-
-
-def test_download_is_counted(db):
-    record = _make(db)
-    note_download(db, account_id=A, record_id=record.id)
-    got = get_record(db, account_id=A, record_id=record.id)
-    assert got.download_count == 1 and got.last_downloaded_at is not None

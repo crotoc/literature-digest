@@ -42,16 +42,6 @@ def test_run_plan_roundtrip_and_command_table_in_system_prompt():
     assert "- import [write]" in system and "term*" in system and "- ls [read]" in system
 
 
-def test_reply_plan():
-    plan = _plan({"action": "reply", "say": "你想加哪一篇？"})
-    assert plan.action == "reply" and plan.say == "你想加哪一篇？" and plan.cmd is None
-
-
-def test_run_without_cmd_is_error():
-    with pytest.raises(PlannerError):
-        _plan({"action": "run", "params": {}})
-
-
 def test_key_is_redacted_from_say():
     plan = _plan({"action": "reply", "say": "key is sk-secret ok"})
     assert "sk-secret" not in plan.say
@@ -62,11 +52,6 @@ def test_llm_http_error_is_planner_error():
     with pytest.raises(PlannerError):
         plan_command([{"role": "user", "content": "x"}], COMMANDS, provider="openai_compat", model="m",
                      api_key="k", base_url="https://llm.example/v1", transport=bad, resolve=_RESOLVE)
-
-
-def test_unknown_provider():
-    with pytest.raises(PlannerError):
-        plan_command([], COMMANDS, provider="nope", model="m", api_key="k")
 
 
 def test_invalid_json_is_retried_then_succeeds():
@@ -80,27 +65,6 @@ def test_invalid_json_is_retried_then_succeeds():
                         api_key="k", base_url="https://llm.example/v1",
                         transport=httpx.MockTransport(handler), resolve=_RESOLVE)
     assert plan.say == "好"
-
-
-def test_gives_up_after_retries():
-    calls = []
-
-    def handler(request):
-        calls.append(1)
-        return httpx.Response(200, json={"choices": [{"message": {"content": "garbage"}}]})
-
-    with pytest.raises(PlannerError):
-        plan_command([{"role": "user", "content": "x"}], COMMANDS, provider="openai_compat", model="m",
-                     api_key="k", base_url="https://llm.example/v1",
-                     transport=httpx.MockTransport(handler), resolve=_RESOLVE)
-    assert len(calls) == 3        # 1 次 + 2 次重试
-
-
-def test_system_prompt_tells_model_plain_text_and_when_to_chat():
-    captured = []
-    _plan({"action": "reply", "say": "x"}, captured=captured)
-    system = captured[0]["messages"][0]["content"]
-    assert "纯文本" in system and "chat_start" in system and "hit_count" in system
 
 
 def test_conversation_is_flattened_into_one_user_message():

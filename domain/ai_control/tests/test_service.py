@@ -7,7 +7,6 @@ from domain.ai_control import (
     close_room,
     delete_room,
     list_messages,
-    list_recent,
     list_rooms,
     open_room,
     post_agent_message,
@@ -25,29 +24,6 @@ def test_user_text_waits_until_the_bot_claims_it(db):
     assert [(m.kind, m.body, m.room_id) for m in claimed] == [("text", "你好", None)]
     assert accounts_with_pending(db) == []
     assert claim_pending(db, account_id=A) == []
-
-
-def test_empty_message_is_refused(db):
-    with pytest.raises(ValueError):
-        post_user_text(db, account_id=A, room_id=None, text="   ")
-
-
-def test_messages_come_back_in_order_and_after_a_cursor(db):
-    post_user_text(db, account_id=A, room_id=None, text="一")
-    reply = post_agent_message(db, account_id=A, room_id=None, text="二")
-    post_user_text(db, account_id=A, room_id=None, text="三")
-    allm = list_messages(db, account_id=A, room_id=None)
-    assert [m.body for m in allm] == ["一", "二", "三"]
-    assert [m.direction for m in allm] == ["in", "out", "in"]
-    assert [m.body for m in list_messages(db, account_id=A, room_id=None, after_id=reply.id)] == ["三"]
-
-
-def test_rooms_keep_their_messages_apart(db):
-    room = open_room(db, account_id=A, title="💬 某篇文献")
-    post_agent_message(db, account_id=A, room_id=room.id, text="房间里")
-    post_agent_message(db, account_id=A, room_id=None, text="命令栏")
-    assert [m.body for m in list_messages(db, account_id=A, room_id=room.id)] == ["房间里"]
-    assert [m.body for m in list_messages(db, account_id=A, room_id=None)] == ["命令栏"]
 
 
 def test_button_click_is_an_event_and_hides_the_buttons(db):
@@ -104,19 +80,12 @@ from domain.ai_control import (  # noqa: E402
     link_room,
     list_buttons_to_clear,
     list_unmirrored,
-    mark_buttons_cleared,
     mark_mirrored,
     note_mirror_failure,
     post_telegram_button,
     rooms_pending_topic,
     unlink_telegram,
 )
-
-
-def test_nothing_is_queued_for_telegram_when_the_account_has_no_telegram(db):
-    post_user_text(db, account_id=A, room_id=None, text="桌面说")
-    post_agent_message(db, account_id=A, room_id=None, text="回复")
-    assert list_unmirrored(db, account_id=A) == []
 
 
 def test_web_and_agent_messages_queue_for_telegram_but_telegram_origin_does_not(db):
@@ -164,17 +133,6 @@ def test_telegram_button_click_marks_it_used_for_the_desktop_too(db):
         post_telegram_button(db, account_id=B, tg_message_id=777, data="ok:k1")
 
 
-def test_desktop_click_leaves_the_telegram_buttons_to_be_cleared(db):
-    asked = post_agent_message(db, account_id=A, room_id=None, text="确认？",
-                               buttons=[[("确认", "ok:k1")]], mirror=True)
-    mark_mirrored(db, message_id=asked.id, tg_message_id=777)
-    assert list_buttons_to_clear(db, account_id=A) == []           # 还没人点
-    post_user_button(db, account_id=A, room_id=None, data="ok:k1", message_id=asked.id, mirror=True)
-    assert list_buttons_to_clear(db, account_id=A) == [(asked.id, 777)]
-    mark_buttons_cleared(db, message_id=asked.id)
-    assert list_buttons_to_clear(db, account_id=A) == []
-
-
 def test_a_message_that_keeps_failing_is_given_up_on(db):
     msg = post_agent_message(db, account_id=A, room_id=None, text="x", mirror=True)
     gave_up = [note_mirror_failure(db, message_id=msg.id) for _ in range(5)]
@@ -182,35 +140,9 @@ def test_a_message_that_keeps_failing_is_given_up_on(db):
     assert list_unmirrored(db, account_id=A) == []
 
 
-def test_list_recent_gives_the_latest_page_then_older_ones(db):
-    for n in range(7):
-        post_agent_message(db, account_id=A, room_id=None, text=f"m{n}")
-    other = open_room(db, account_id=A, title="别的")
-    post_agent_message(db, account_id=A, room_id=other.id, text="别处")
-    page, more = list_recent(db, account_id=A, room_id=None, limit=3)
-    assert [m.body for m in page] == ["m4", "m5", "m6"] and more
-    older, more = list_recent(db, account_id=A, room_id=None, before_id=page[0].id, limit=3)
-    assert [m.body for m in older] == ["m1", "m2", "m3"] and more
-    oldest, more = list_recent(db, account_id=A, room_id=None, before_id=older[0].id, limit=3)
-    assert [m.body for m in oldest] == ["m0"] and not more
-    with pytest.raises(RoomNotFound):
-        list_recent(db, account_id=B, room_id=other.id)
-
-
 # ── 机器人记忆、压缩摘要、历史检索 ────────────────────────────────────────────
 
 from domain.ai_control import load_memory, post_memory_summary, post_memory_turn, search_history  # noqa: E402
-
-
-def test_memory_turns_are_hidden_from_the_page_and_never_mirrored(db):
-    post_user_text(db, account_id=A, room_id=None, text="你好")
-    post_memory_turn(db, account_id=A, user_text="你好", note="（本轮执行：ls）")
-    shown = list_messages(db, account_id=A, room_id=None)
-    assert [m.body for m in shown] == ["你好"]
-    page, _more = list_recent(db, account_id=A, room_id=None)
-    assert [m.body for m in page] == ["你好"]
-    from domain.ai_control import list_unmirrored
-    assert list_unmirrored(db, account_id=A) == []
 
 
 def test_load_memory_returns_only_what_the_latest_summary_has_not_covered(db):

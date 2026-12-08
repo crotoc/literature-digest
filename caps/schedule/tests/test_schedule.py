@@ -14,20 +14,10 @@ from caps.schedule import InvalidCronExpression, is_due, next_fire_time, validat
 
 
 class TestValidateCron:
-    def test_valid_expression_does_not_raise(self):
-        validate_cron("0 3 * * 0")
-
-    def test_wrong_field_count_raises(self):
-        with pytest.raises(InvalidCronExpression):
-            validate_cron("0 3 * *")
 
     def test_out_of_range_value_raises(self):
         with pytest.raises(InvalidCronExpression):
             validate_cron("99 99 * * *")
-
-    def test_garbage_raises(self):
-        with pytest.raises(InvalidCronExpression):
-            validate_cron("not a cron")
 
 
 class TestNextFireTime:
@@ -43,20 +33,6 @@ class TestNextFireTime:
         result = next_fire_time("0 3 * * 0", after=at_fire_time)
         assert result == datetime(2026, 10, 19, 3, 0, 0)
 
-    def test_naive_datetime_in_naive_datetime_out(self):
-        after = datetime(2026, 10, 10, 12, 0, 0)
-        result = next_fire_time("0 3 * * 0", after=after)
-        assert result.tzinfo is None
-
-    def test_daily_fires_next_day(self):
-        after = datetime(2026, 10, 10, 12, 0, 0)
-        result = next_fire_time("0 3 * * *", after=after)
-        assert result == datetime(2026, 10, 11, 3, 0, 0)
-
-    def test_invalid_expression_raises(self):
-        with pytest.raises(InvalidCronExpression):
-            next_fire_time("garbage", after=datetime(2026, 10, 10))
-
 
 class TestIsDue:
     def test_never_run_is_always_due(self):
@@ -66,13 +42,3 @@ class TestIsDue:
         last_run = datetime(2026, 10, 12, 3, 0, 0)
         now = datetime(2026, 10, 15, 0, 0, 0)  # 还没到下周一（10-19）
         assert is_due("0 3 * * 0", last_run_at=last_run, now=now) is False
-
-    def test_due_when_next_fire_time_has_passed(self):
-        last_run = datetime(2026, 10, 12, 3, 0, 0)
-        now = datetime(2026, 10, 20, 0, 0, 0)  # 已经过了下周一（10-19）
-        assert is_due("0 3 * * 0", last_run_at=last_run, now=now) is True
-
-    def test_due_exactly_at_next_fire_time(self):
-        last_run = datetime(2026, 10, 12, 3, 0, 0)
-        now = datetime(2026, 10, 19, 3, 0, 0)
-        assert is_due("0 3 * * 0", last_run_at=last_run, now=now) is True

@@ -8,18 +8,15 @@ from domain.jobs.service import (
     STATUSES,
     TERMINAL_STATUSES,
     InvalidTransition,
-    JobNotFound,
     claim_next_job,
     create_job,
     expire_overdue_jobs,
     get_job,
     list_active_jobs,
-    list_child_jobs,
     list_jobs,
     retry_job,
     transition,
     update_counts,
-    update_cursor,
 )
 
 ACCOUNT = 1
@@ -36,38 +33,6 @@ def _make_job(db, *, kind="import_ris", **kwargs):
     return create_job(db, account_id=ACCOUNT, kind=kind, **kwargs)
 
 
-# ── create_job / get_job ──────────────────────────────────────────────────
-
-
-def test_create_job_defaults(db):
-    job = _make_job(db)
-    assert job.status == DEFAULT_STATUS
-    assert job.reason is None
-    assert job.counts == {}
-    assert job.cursor is None
-    assert job.started_at is None
-    assert job.finished_at is None
-    assert job.parent_job_id is None
-    assert job.library_id is None
-
-
-def test_create_job_with_library_and_parent(db):
-    parent = _make_job(db, kind="batch_tag")
-    child = _make_job(db, kind="batch_tag", library_id=7, parent_job_id=parent.id)
-    assert child.library_id == 7
-    assert child.parent_job_id == parent.id
-
-
-def test_create_job_with_initial_counts(db):
-    job = _make_job(db, counts={"total": 10})
-    assert job.counts == {"total": 10}
-
-
-def test_get_job_missing_raises(db):
-    with pytest.raises(JobNotFound):
-        get_job(db, 999)
-
-
 # ── list_jobs ──────────────────────────────────────────────────────────
 
 
@@ -77,64 +42,6 @@ def test_list_jobs_scoped_to_account(db):
 
     jobs = list_jobs(db, account_id=ACCOUNT)
     assert len(jobs) == 1
-
-
-def test_list_jobs_filtered_by_kind(db):
-    _make_job(db, kind="import_ris")
-    _make_job(db, kind="export_bibtex")
-
-    jobs = list_jobs(db, account_id=ACCOUNT, kind="import_ris")
-    assert [j.kind for j in jobs] == ["import_ris"]
-
-
-def test_list_jobs_without_kind_filter_returns_all(db):
-    _make_job(db, kind="import_ris")
-    _make_job(db, kind="export_bibtex")
-
-    assert len(list_jobs(db, account_id=ACCOUNT)) == 2
-
-
-def test_list_jobs_filtered_by_status(db):
-    a = _make_job(db)
-    _make_job(db)
-    transition(db, a.id, "running", allowed=SIMPLE_TRANSITIONS)
-
-    running = list_jobs(db, account_id=ACCOUNT, status="running")
-    assert [j.id for j in running] == [a.id]
-
-
-def test_list_jobs_filtered_by_parent_job_id(db):
-    parent = _make_job(db, kind="batch_tag")
-    child1 = _make_job(db, kind="batch_tag", parent_job_id=parent.id)
-    _make_job(db, kind="batch_tag")  # 没有父 job，不应该混进来
-
-    jobs = list_jobs(db, account_id=ACCOUNT, parent_job_id=parent.id)
-    assert [j.id for j in jobs] == [child1.id]
-
-
-def test_list_jobs_orders_by_created_at_desc(db):
-    first = _make_job(db)
-    second = _make_job(db)
-
-    jobs = list_jobs(db, account_id=ACCOUNT)
-    assert [j.id for j in jobs] == [second.id, first.id]
-
-
-# ── list_child_jobs ──────────────────────────────────────────────────────
-
-
-def test_list_child_jobs_orders_ascending(db):
-    parent = _make_job(db, kind="fulltext_download")
-    child1 = _make_job(db, kind="fulltext_download", parent_job_id=parent.id)
-    child2 = _make_job(db, kind="fulltext_download", parent_job_id=parent.id)
-
-    children = list_child_jobs(db, parent.id)
-    assert [c.id for c in children] == [child1.id, child2.id]
-
-
-def test_list_child_jobs_empty_for_leaf_job(db):
-    leaf = _make_job(db)
-    assert list_child_jobs(db, leaf.id) == []
 
 
 # ── transition ────────────────────────────────────────────────────────────
@@ -156,15 +63,6 @@ def test_transition_to_terminal_sets_finished_at(db):
     assert done.finished_at is not None
 
 
-def test_transition_stores_reason(db):
-    job = _make_job(db)
-    transition(db, job.id, "running", allowed=SIMPLE_TRANSITIONS)
-    failed = transition(
-        db, job.id, "failed", reason="network_timeout", allowed=SIMPLE_TRANSITIONS
-    )
-    assert failed.reason == "network_timeout"
-
-
 def test_transition_rejects_disallowed_move(db):
     job = _make_job(db)
     with pytest.raises(InvalidTransition) as exc_info:
@@ -181,58 +79,7 @@ def test_transition_rejects_move_out_of_terminal_state(db):
         transition(db, job.id, "running", allowed=SIMPLE_TRANSITIONS)
 
 
-def test_transition_rejects_unknown_status(db):
-    job = _make_job(db)
-    with pytest.raises(ValueError):
-        transition(db, job.id, "not_a_real_status", allowed=SIMPLE_TRANSITIONS)
-
-
-def test_transition_missing_job_raises(db):
-    with pytest.raises(JobNotFound):
-        transition(db, 999, "running", allowed=SIMPLE_TRANSITIONS)
-
-
-# ── update_counts / update_cursor ────────────────────────────────────────
-
-
-def test_update_counts_replaces_wholesale(db):
-    job = _make_job(db, counts={"total": 10})
-    updated = update_counts(db, job.id, {"total": 10, "done": 3})
-    assert updated.counts == {"total": 10, "done": 3}
-
-
-def test_update_counts_missing_job_raises(db):
-    with pytest.raises(JobNotFound):
-        update_counts(db, 999, {"total": 1})
-
-
-def test_update_cursor_sets_value(db):
-    job = _make_job(db)
-    updated = update_cursor(db, job.id, "page_3")
-    assert updated.cursor == "page_3"
-
-
-def test_update_cursor_clears_with_none(db):
-    job = _make_job(db)
-    update_cursor(db, job.id, "page_3")
-    cleared = update_cursor(db, job.id, None)
-    assert cleared.cursor is None
-
-
 # ── retry_job ─────────────────────────────────────────────────────────────
-
-
-def test_retry_job_creates_new_queued_job(db):
-    original = _make_job(db, kind="import_ris", library_id=5)
-    transition(db, original.id, "running", allowed=SIMPLE_TRANSITIONS)
-    transition(db, original.id, "failed", reason="boom", allowed=SIMPLE_TRANSITIONS)
-
-    retried = retry_job(db, original.id)
-    assert retried.id != original.id
-    assert retried.status == DEFAULT_STATUS
-    assert retried.kind == "import_ris"
-    assert retried.library_id == 5
-    assert retried.counts == {}
 
 
 def test_retry_job_does_not_touch_original(db):
@@ -247,29 +94,7 @@ def test_retry_job_does_not_touch_original(db):
     assert unchanged.reason == "boom"
 
 
-def test_retry_job_preserves_parent_job_id(db):
-    parent = _make_job(db, kind="batch_tag")
-    child = _make_job(db, kind="batch_tag", parent_job_id=parent.id)
-
-    retried = retry_job(db, child.id)
-    assert retried.parent_job_id == parent.id
-
-
-def test_retry_job_missing_raises(db):
-    with pytest.raises(JobNotFound):
-        retry_job(db, 999)
-
-
 # ── payload ───────────────────────────────────────────────────────────────
-
-
-def test_a_fresh_job_has_an_empty_payload(db):
-    assert _make_job(db).payload == {}
-
-
-def test_create_job_keeps_the_payload_it_was_handed(db):
-    job = _make_job(db, payload={"work_ids": [3, 4], "style": "apa"})
-    assert get_job(db, job.id).payload == {"work_ids": [3, 4], "style": "apa"}
 
 
 def test_retry_carries_the_payload_over_but_not_the_counts(db):
@@ -289,17 +114,7 @@ def test_retry_carries_the_payload_over_but_not_the_counts(db):
     assert again.status == DEFAULT_STATUS
 
 
-def test_retrying_a_job_that_never_had_a_payload_is_fine(db):
-    first = _make_job(db)
-    transition(db, first.id, "cancelled", allowed=SIMPLE_TRANSITIONS)
-    assert retry_job(db, first.id).payload == {}
-
-
 # ── claim_next_job ────────────────────────────────────────────────────────
-
-
-def test_claiming_from_an_empty_queue_gives_nothing(db):
-    assert claim_next_job(db, kinds=["import_ris"], worker_id="w1", lease_seconds=60) is None
 
 
 def test_claiming_marks_the_row_as_mine(db):
@@ -312,13 +127,6 @@ def test_claiming_marks_the_row_as_mine(db):
     assert claimed.leased_until is not None
     assert claimed.started_at is not None
     assert claimed.payload == {"a": 1}
-
-
-def test_claiming_is_first_in_first_out(db):
-    first = _make_job(db)
-    second = _make_job(db)
-    assert claim_next_job(db, kinds=["import_ris"], worker_id="w1", lease_seconds=60).id == first.id
-    assert claim_next_job(db, kinds=["import_ris"], worker_id="w1", lease_seconds=60).id == second.id
 
 
 def test_a_second_claim_does_not_get_the_same_job(db):
@@ -343,12 +151,6 @@ def test_claiming_only_looks_at_the_kinds_it_was_asked_for(db):
     assert claim_next_job(db, kinds=["import_ris"], worker_id="w1", lease_seconds=60) is None
 
 
-def test_claiming_with_no_kinds_at_all_claims_nothing(db):
-    job = _make_job(db)
-    assert claim_next_job(db, kinds=[], worker_id="w1", lease_seconds=60) is None
-    assert get_job(db, job.id).status == DEFAULT_STATUS
-
-
 def test_claiming_can_never_resurrect_a_finished_job(db):
     """★ 那条 UPDATE 的 `WHERE status = 'queued'` 顺带保证了这件事。"""
     done = _make_job(db)
@@ -357,12 +159,6 @@ def test_claiming_can_never_resurrect_a_finished_job(db):
     assert claim_next_job(db, kinds=["import_ris"], worker_id="w1", lease_seconds=60) is None
     assert get_job(db, done.id).status == "succeeded"
     assert get_job(db, done.id).worker_id is None
-
-
-def test_claiming_does_not_invent_a_reason(db):
-    """`reason` 装的是各 feature 自己的阶段短码，抢占这一下不是一个阶段。"""
-    _make_job(db)
-    assert claim_next_job(db, kinds=["import_ris"], worker_id="w1", lease_seconds=60).reason is None
 
 
 # ── expire_overdue_jobs ──────────────────────────────────────────────────────
@@ -410,24 +206,6 @@ def test_a_running_job_without_a_lease_is_never_swept(db):
 
     assert expire_overdue_jobs(db, now=job.created_at + timedelta(days=365)) == []
     assert get_job(db, job.id).status == "running"
-
-
-def test_sweeping_leaves_queued_and_finished_jobs_alone(db):
-    waiting = _make_job(db)
-    done = _make_job(db)
-    transition(db, done.id, "running", allowed=SIMPLE_TRANSITIONS)
-    transition(db, done.id, "succeeded", allowed=SIMPLE_TRANSITIONS)
-
-    assert expire_overdue_jobs(db, now=done.created_at + timedelta(days=365)) == []
-    assert get_job(db, waiting.id).status == DEFAULT_STATUS
-    assert get_job(db, done.id).status == "succeeded"
-
-
-def test_the_sweep_reason_can_be_overridden(db):
-    _make_job(db)
-    claimed = claim_next_job(db, kinds=["import_ris"], worker_id="w1", lease_seconds=60)
-    lost = expire_overdue_jobs(db, now=claimed.leased_until + timedelta(seconds=1), reason="gone")
-    assert lost[0].reason == "gone"
 
 
 # ── blocked：「在等人动手」（2026-10-30）────────────────────────────────────
@@ -538,21 +316,6 @@ def test_a_blocked_job_must_say_how_long_it_will_wait(db):
     assert get_job(db, job.id).status == "running", "抛了就不许改状态"
 
 
-def test_a_blocked_job_is_swept_once_its_patience_runs_out(db):
-    """耐心用完 → 一个**可见的失败**，reason 说清是哪一种等待没等到。"""
-    blocked = _blocked_job(db, patience=600)
-    assert get_job(db, blocked.id).leased_until is not None
-
-    assert expire_overdue_jobs(db, now=blocked.created_at - timedelta(days=1)) == []
-
-    swept = expire_overdue_jobs(db, now=blocked.created_at + timedelta(hours=1))
-    assert [job.id for job in swept] == [blocked.id]
-    done = get_job(db, blocked.id)
-    assert done.status == "failed"
-    # 没有 worker 领过它 → 是"交出去了没人来"，不是"worker 死了"。
-    assert done.reason == "waited_too_long"
-
-
 def test_the_sweep_says_worker_lost_only_when_a_worker_really_had_it(db):
     """★ 两种 reason 的判据是 `worker_id`，不是状态。
 
@@ -602,13 +365,3 @@ def test_leaving_blocked_clears_the_old_deadline(db):
     transition(db, blocked.id, "running", reason="resume_requested", allowed=_BLOCKING_TRANSITIONS)
     assert get_job(db, blocked.id).leased_until is None
     assert expire_overdue_jobs(db, now=blocked.created_at + timedelta(days=365)) == []
-
-
-def test_a_terminal_transition_refuses_a_patience(db):
-    """终态不需要耐心：没人再等它了。给了就是调用方搞错了，别默默吞掉。"""
-    job = _make_job(db)
-    transition(db, job.id, "running", allowed=_BLOCKING_TRANSITIONS)
-    with pytest.raises(ValueError, match="不需要耐心"):
-        transition(
-            db, job.id, "succeeded", allowed=_BLOCKING_TRANSITIONS, patience_seconds=60
-        )

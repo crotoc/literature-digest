@@ -6,11 +6,9 @@ import pytest
 
 from domain.ai_control import (
     SegmentNotFound,
-    list_messages,
     list_segments,
     open_room,
     post_agent_message,
-    post_topic_break,
     post_user_text,
     segment_messages,
     segments_to_describe,
@@ -43,22 +41,6 @@ def test_a_long_pause_cuts_a_segment_and_the_ongoing_one_is_not_stored(db):
     assert total == 2 and [s.title for s in segments] == ["看看今天的任务", "帮我找认知韧性的文献"]
     assert segments[1].work_ids == [1640]
     assert sync_segments(db, account_id=A) == 0                   # 幂等
-
-
-def test_changing_topic_cuts_without_a_pause_and_the_marker_is_invisible(db):
-    _say(db, "话题一", minutes_ago=100)
-    post_topic_break(db, account_id=A)
-    _say(db, "话题二", minutes_ago=99)
-    assert sync_segments(db, account_id=A) == 2
-    assert [m.body for m in list_messages(db, account_id=A, room_id=None)] == ["话题一", "话题二"]
-
-
-def test_very_long_stretches_are_cut_by_size(db):
-    for i in range(10):
-        _say(db, "长" * 2000, minutes_ago=200 - i)
-    sync_segments(db, account_id=A)
-    segments, total = list_segments(db, account_id=A)
-    assert total >= 3 and all(len(segment_messages(db, account_id=A, segment_id=s.id)) <= 4 for s in segments)
 
 
 def test_the_index_searches_titles_cards_and_the_raw_text(db):

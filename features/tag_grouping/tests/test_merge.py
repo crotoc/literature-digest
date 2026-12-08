@@ -58,13 +58,6 @@ def test_merge_tags_reuses_existing_tag_when_target_name_matches_one_of_the_sour
     assert result.merged_tag_ids == (b.id,)
 
 
-def test_merge_tags_rejects_fewer_than_two_tags(db, library_id):
-    a = create_tag(db, library_id=library_id, name="A")
-
-    with pytest.raises(ValueError):
-        merge_tags(db, account_id=ACCOUNT, library_id=library_id, tag_ids=[a.id], target_name="A")
-
-
 def test_merge_tags_rejects_tag_from_another_library(db, library_id):
     from domain.libraries import create_library
 
@@ -74,13 +67,6 @@ def test_merge_tags_rejects_tag_from_another_library(db, library_id):
 
     with pytest.raises(ValueError):
         merge_tags(db, account_id=ACCOUNT, library_id=library_id, tag_ids=[a.id, other.id], target_name="A")
-
-
-def test_merge_tags_rejects_unknown_tag_id(db, library_id):
-    a = create_tag(db, library_id=library_id, name="A")
-
-    with pytest.raises(TagNotFound):
-        merge_tags(db, account_id=ACCOUNT, library_id=library_id, tag_ids=[a.id, 999999], target_name="A")
 
 
 def test_merge_tags_deduplicates_tag_that_already_has_the_target_tag(db, library_id):

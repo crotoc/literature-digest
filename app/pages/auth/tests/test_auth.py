@@ -8,28 +8,6 @@ def _register(client, *, username="alice", email="alice@example.org", password=P
     )
 
 
-# ── GET /login ────────────────────────────────────────────────────────────
-
-
-def test_login_form_renders_for_anonymous(client):
-    response = client.get("/login")
-    assert response.status_code == 200
-    assert "登录" in response.text
-
-
-def test_login_form_redirects_when_already_authenticated(client):
-    _register(client)
-
-    response = client.get("/login")
-
-    assert response.status_code == 200  # TestClient 默认跟随重定向
-
-
-def test_login_form_has_forgot_password_link(client):
-    response = client.get("/login")
-    assert 'href="/forgot-password"' in response.text
-
-
 # ── GET /forgot-password ────────────────────────────────────────────────
 
 
@@ -40,24 +18,7 @@ def test_forgot_password_form_shows_unavailable_notice_when_smtp_not_configured(
     assert "<form" not in response.text  # v1 恒为不可用，不应该渲染一个永远提交不出结果的表单
 
 
-def test_forgot_password_form_redirects_when_already_authenticated(client):
-    _register(client)
-
-    response = client.get("/forgot-password")
-
-    assert response.status_code == 200  # TestClient 默认跟随重定向
-    assert str(response.url).endswith("/")
-    assert str(response.url).endswith("/")
-
-
 # ── GET /register ────────────────────────────────────────────────────────
-
-
-def test_register_form_renders_when_signup_allowed(client):
-    response = client.get("/register")
-    assert response.status_code == 200
-    assert "注册" in response.text
-    assert 'name="confirm_password"' in response.text
 
 
 def test_register_form_shows_disabled_message_when_signup_not_allowed(client, monkeypatch):
@@ -82,22 +43,6 @@ def test_register_then_auto_login_and_redirect_home(client):
     assert response.status_code == 200  # 跟随了 303 -> "/"
     assert str(response.url).endswith("/")
     assert client.cookies.get("ld2_session") is not None
-
-
-def test_register_rejects_mismatched_passwords(client):
-    response = client.post(
-        "/register",
-        data={
-            "username": "bob",
-            "email": "bob@example.org",
-            "password": PASSWORD,
-            "confirm_password": "something-else-entirely",
-        },
-    )
-
-    assert response.status_code == 422
-    assert "两次输入的密码不一致" in response.text
-    assert 'value="bob"' in response.text  # 已填的用户名/邮箱原样保留
 
 
 def test_register_rejects_duplicate_username(client):

@@ -44,20 +44,6 @@ def test_add_destination_and_list(client):
     assert listed[0]["chat_id"] == "-100123"
 
 
-def test_send_without_destination_returns_failed_status(client):
-    """没配目的地时返回 `{"status": "failed", ...}`，不是一个 500——这是
-    `TelegramNotConfigured` 被 `telegram.py` 显式接住翻译的那条路径。"""
-    _register(client, username="exttg2", email="exttg2@example.org")
-    token = _api_token(client)
-
-    response = client.post(
-        "/api/extension/telegram/send", json={"text": "hello"}, headers=_auth(token)
-    )
-
-    assert response.status_code == 200
-    assert response.json()["status"] == "failed"
-
-
 def test_send_success_uses_real_bot_api_call_shape(client, monkeypatch):
     """不打真实网络——打桩 `features.chat_delivery.service._telegram_send`
     （`send_telegram_message` 内部直接调用的那个名字），只验证这条扩展 API

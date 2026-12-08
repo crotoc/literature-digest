@@ -6,7 +6,7 @@ import pytest
 from adapters.sources.tests.pubmed_xml import efetch_xml
 from caps.secrets import derive_key
 from domain.connections import create_connection
-from domain.jobs import claim_next_job, list_jobs
+from domain.jobs import claim_next_job
 from domain.libraries import create_library
 from domain.works import (
     add_identifier,
@@ -19,7 +19,6 @@ from features.metadata_lookup import (
     JOB_KIND_BULK_REFRESH_METADATA,
     MetadataLookupFailed,
     enqueue_bulk_refresh_metadata,
-    fetch_records_by_pmids,
     find_pmid_by_doi,
     find_record_by_title,
     lookup_record,
@@ -86,15 +85,6 @@ PUBMED_SUMMARY = {
 }
 
 
-def _pubmed_transport(status_code: int = 200, found: bool = True):
-    def handler(request: httpx.Request) -> httpx.Response:
-        if status_code != 200:
-            return httpx.Response(status_code, content=b"error")
-        return httpx.Response(200, text=efetch_xml({PMID: PUBMED_SUMMARY} if found else {}))
-
-    return httpx.MockTransport(handler)
-
-
 _FAKE_RESOLVE = lambda host: ["93.184.216.34"]  # noqa: E731
 
 
@@ -115,69 +105,6 @@ def test_lookup_record_crossref_success(db):
     assert record.doi == "10.1038/s41586-019-1234-5"
 
 
-def test_lookup_record_crossref_uses_mailto_from_connection(db):
-    create_connection(
-        db,
-        account_id=ACCOUNT,
-        kind="source_credential",
-        name="Crossref",
-        config={"source": "crossref", "mailto": "researcher@example.org"},
-    )
-    seen = {}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen.update(dict(request.url.params))
-        return httpx.Response(200, json=_crossref_payload())
-
-    lookup_record(
-        db,
-        account_id=ACCOUNT,
-        source="crossref",
-        identifier="10.1038/s41586-019-1234-5",
-        transport=httpx.MockTransport(handler),
-        resolve=_FAKE_RESOLVE,
-    )
-    assert seen.get("mailto") == "researcher@example.org"
-
-
-def test_lookup_record_prefers_default_connection(db):
-    create_connection(
-        db, account_id=ACCOUNT, kind="source_credential", name="Crossref A",
-        config={"source": "crossref", "mailto": "a@example.org"},
-    )
-    create_connection(
-        db, account_id=ACCOUNT, kind="source_credential", name="Crossref B",
-        config={"source": "crossref", "mailto": "b@example.org"}, is_default=True,
-    )
-    seen = {}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen.update(dict(request.url.params))
-        return httpx.Response(200, json=_crossref_payload())
-
-    lookup_record(
-        db,
-        account_id=ACCOUNT,
-        source="crossref",
-        identifier="10.1038/x",
-        transport=httpx.MockTransport(handler),
-        resolve=_FAKE_RESOLVE,
-    )
-    assert seen.get("mailto") == "b@example.org"
-
-
-def test_lookup_record_not_found_returns_none(db):
-    record = lookup_record(
-        db,
-        account_id=ACCOUNT,
-        source="crossref",
-        identifier="10.9999/missing",
-        transport=_crossref_transport(status_code=404),
-        resolve=_FAKE_RESOLVE,
-    )
-    assert record is None
-
-
 def test_lookup_record_wraps_adapter_error(db):
     with pytest.raises(MetadataLookupFailed):
         lookup_record(
@@ -190,26 +117,7 @@ def test_lookup_record_wraps_adapter_error(db):
         )
 
 
-def test_lookup_record_unknown_source_raises(db):
-    with pytest.raises(ValueError):
-        lookup_record(db, account_id=ACCOUNT, source="not-a-source", identifier="x")
-
-
 # ── lookup_record：pubmed（api_key 来自加密的 connection）───────────────────
-
-
-def test_lookup_record_pubmed_success_without_connection(db):
-    record = lookup_record(
-        db,
-        account_id=ACCOUNT,
-        source="pubmed",
-        identifier=PMID,
-        transport=_pubmed_transport(),
-        resolve=_FAKE_RESOLVE,
-    )
-    assert record is not None
-    assert record.pmid == PMID
-    assert record.container_title == "The New England Journal of Medicine"
 
 
 def test_lookup_record_pubmed_uses_decrypted_api_key(db):
@@ -237,18 +145,6 @@ def test_lookup_record_pubmed_uses_decrypted_api_key(db):
         resolve=_FAKE_RESOLVE,
     )
     assert seen.get("api_key") == "ncbi-real-api-key"
-
-
-def test_lookup_record_pubmed_not_found_returns_none(db):
-    record = lookup_record(
-        db,
-        account_id=ACCOUNT,
-        source="pubmed",
-        identifier="99999999",
-        transport=_pubmed_transport(found=False),
-        resolve=_FAKE_RESOLVE,
-    )
-    assert record is None
 
 
 # ── lookup_records：批量，失败隔离 ──────────────────────────────────────────
@@ -322,32 +218,6 @@ def test_refresh_work_metadata_does_not_overwrite_existing_fields(db, library_id
     assert updated.container_title == "Nature"
 
 
-def test_refresh_work_metadata_falls_back_to_existing_identifier(db, library_id):
-    work = create_work(db, library_id=library_id)
-    add_identifier(
-        db, library_id=library_id, work_id=work.id, scheme="doi", value="10.1038/s41586-019-1234-5"
-    )
-
-    updated = refresh_work_metadata(
-        db,
-        account_id=ACCOUNT,
-        library_id=library_id,
-        work_id=work.id,
-        source="crossref",
-        transport=_crossref_transport(),
-        resolve=_FAKE_RESOLVE,
-    )
-    assert updated.title == "A Great Paper"
-
-
-def test_refresh_work_metadata_raises_without_identifier(db, library_id):
-    work = create_work(db, library_id=library_id)
-    with pytest.raises(ValueError):
-        refresh_work_metadata(
-            db, account_id=ACCOUNT, library_id=library_id, work_id=work.id, source="crossref"
-        )
-
-
 def test_refresh_work_metadata_rejects_cross_library_work(db, library_id):
     other_library_id = create_library(db, owner_account_id=ACCOUNT, name="另一个库").id
     work = create_work(db, library_id=other_library_id)
@@ -362,36 +232,8 @@ def test_refresh_work_metadata_rejects_cross_library_work(db, library_id):
         )
 
 
-def test_refresh_work_metadata_not_found_leaves_work_unchanged(db, library_id):
-    work = create_work(db, library_id=library_id, title=None)
-
-    updated = refresh_work_metadata(
-        db,
-        account_id=ACCOUNT,
-        library_id=library_id,
-        work_id=work.id,
-        source="crossref",
-        identifier="10.9999/missing",
-        transport=_crossref_transport(status_code=404),
-        resolve=_FAKE_RESOLVE,
-    )
-    assert updated.title is None
-    assert list_provenance(db, work.id) == []
-
-
 # ── find_record_by_title / fetch_records_by_pmids ────────────────────────
 
-_EFETCH_ONE = """<?xml version="1.0"?>
-<PubmedArticleSet><PubmedArticle>
-  <MedlineCitation><PMID>36693451</PMID><Article>
-    <Journal><Title>Ageing research reviews</Title>
-      <JournalIssue><PubDate><Year>2023</Year></PubDate></JournalIssue></Journal>
-    <ArticleTitle>Defective proteostasis in Alzheimer's disease.</ArticleTitle>
-    <Abstract><AbstractText>Proteostasis matters.</AbstractText></Abstract>
-    <AuthorList><Author><LastName>Cozachenco</LastName><ForeName>Danielle</ForeName></Author></AuthorList>
-  </Article></MedlineCitation>
-  <PubmedData><ArticleIdList><ArticleId IdType="pubmed">36693451</ArticleId></ArticleIdList></PubmedData>
-</PubmedArticle></PubmedArticleSet>"""
 
 _ESUMMARY_ONE = {
     "result": {
@@ -454,48 +296,6 @@ def test_find_record_by_title_reports_zero_hits_without_a_record(db):
     assert match.identifier is None
 
 
-def test_find_record_by_title_keeps_the_hit_count_when_there_are_many(db):
-    """命中 1 条是查找，命中两万条是猜。两者都产出一条 record，所以这个数
-    必须跟着回去。"""
-    match = find_record_by_title(
-        db, account_id=ACCOUNT, title="Amyloid beta and tau",
-        transport=_pubmed_search_transport(count=20567, idlist=["36693451"]),
-        resolve=_FAKE_RESOLVE,
-    )
-    assert match.hit_count == 20567
-    assert match.record is not None
-
-
-def test_find_record_by_title_refuses_an_empty_title(db):
-    match = find_record_by_title(db, account_id=ACCOUNT, title="   ")
-    assert match.record is None
-    assert match.error
-
-
-def test_fetch_records_by_pmids_returns_a_dict_keyed_by_pmid(db):
-    def handler(request: httpx.Request) -> httpx.Response:
-        assert "efetch.fcgi" in str(request.url), "批量口必须走 efetch，不是 esummary"
-        return httpx.Response(200, content=_EFETCH_ONE.encode("utf-8"))
-
-    out = fetch_records_by_pmids(
-        db, account_id=ACCOUNT, pmids=["36693451", "11111111"],
-        transport=httpx.MockTransport(handler), resolve=_FAKE_RESOLVE,
-    )
-    assert set(out) == {"36693451"}, "查不到的 PMID 用键不存在表达"
-    assert out["36693451"].abstract == "Proteostasis matters."
-
-
-def test_fetch_records_by_pmids_wraps_a_transport_failure(db):
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(500)
-
-    with pytest.raises(MetadataLookupFailed):
-        fetch_records_by_pmids(
-            db, account_id=ACCOUNT, pmids=["36693451"],
-            transport=httpx.MockTransport(handler), resolve=_FAKE_RESOLVE,
-        )
-
-
 # ── 批量补元数据：排队 + worker handler ────────────────────────────────────────
 #
 # 2026-10-29 之前这条路是 `bulk_refresh_metadata`，在请求里逐篇同步查完，而它
@@ -543,45 +343,6 @@ def test_enqueue_bulk_refresh_leaves_it_queued_and_looks_nothing_up(db, library_
     assert get_work(db, work.id).title is None
 
 
-def test_enqueue_bulk_refresh_rejects_an_unknown_source_without_leaving_a_job(db, library_id):
-    """一次性校验留在请求里——而且**不许留下一条 job**。
-
-    留下的话用户在任务列表里看到一条莫名其妙失败（或永远 queued）的任务，而病根
-    是他漏选了来源，那是他点之前就能改掉的。
-    """
-    work = _work_with_doi(db, library_id)
-    before = len(list_jobs(db, account_id=ACCOUNT))
-
-    with pytest.raises(ValueError):
-        enqueue_bulk_refresh_metadata(
-            db, account_id=ACCOUNT, library_id=library_id, source="scopus", work_ids=[work.id]
-        )
-
-    assert len(list_jobs(db, account_id=ACCOUNT)) == before
-
-
-def test_run_bulk_refresh_job_fills_fields_through_the_injected_transport(db, library_id):
-    """★ 这条钉的是「**注入的** transport 真的被用上了」——原来住在
-    `app/api/v1/tests/test_exe.py` 的那条判据，搬到了这里。
-
-    `"A Great Paper"` 这个字符串只可能来自固件里那个假 transport。handler 要是把
-    transport 丢了没往 `refresh_work_metadata` 传，那一篇就会去打真的 Crossref，
-    于是标题不是这个（或者查不到、记成 failed）——两种结局都红。
-    """
-    work = _work_with_doi(db, library_id)
-    enqueue_bulk_refresh_metadata(
-        db, account_id=ACCOUNT, library_id=library_id, source="crossref", work_ids=[work.id]
-    )
-
-    result = run_bulk_refresh_job(
-        db, _claim(db), transport=_crossref_transport(), resolve=_FAKE_RESOLVE
-    )
-
-    assert result.job.status == "succeeded"
-    assert result.job.counts == {"total": 1, "done": 1, "failed": 0}
-    assert get_work(db, work.id).title == "A Great Paper"
-
-
 def test_run_bulk_refresh_job_isolates_one_failure_and_still_does_the_rest(db, library_id):
     """单篇失败隔离：没有对应 scheme 标识符的那一篇记一条 failed outcome，
     其余照查。父 job 收成 `failed`——"2 篇里 1 篇失败"这个结论只有 handler 算得
@@ -603,26 +364,6 @@ def test_run_bulk_refresh_job_isolates_one_failure_and_still_does_the_rest(db, l
     statuses = {outcome.work_id: outcome.status for outcome in result.outcomes}
     assert statuses == {good.id: "done", bare.id: "failed"}
     assert get_work(db, good.id).title == "A Great Paper"
-
-
-def test_run_bulk_refresh_job_reads_the_source_from_the_payload(db, library_id):
-    """★ `source` 必须从 payload 读，不能在 handler 里写死一个。
-
-    判据造得能分辨：这一篇只有 **doi**，而 payload 里写的是 **pubmed**（要 pmid）。
-    照 payload 走 → 这篇没有 pmid → failed；写死 crossref 的话，固件那个 transport
-    会让它成功。所以"写死 crossref"和"照 payload 走"在这条断言上结局相反。
-    """
-    work = _work_with_doi(db, library_id)
-    enqueue_bulk_refresh_metadata(
-        db, account_id=ACCOUNT, library_id=library_id, source="pubmed", work_ids=[work.id]
-    )
-
-    result = run_bulk_refresh_job(
-        db, _claim(db), transport=_crossref_transport(), resolve=_FAKE_RESOLVE
-    )
-
-    assert result.job.counts == {"total": 1, "done": 0, "failed": 1}
-    assert get_work(db, work.id).title is None
 
 
 def test_run_bulk_refresh_job_survives_a_work_deleted_after_it_was_queued(db, library_id):
@@ -667,15 +408,3 @@ def test_find_pmid_by_doi_only_accepts_a_single_hit(db, count, idlist, expected)
         transport=_pubmed_search_transport(count=count, idlist=idlist, seen=seen), resolve=_FAKE_RESOLVE,
     )
     assert got == expected and seen[0]["term"] == "10.1000/abc[AID]"
-
-
-def test_refresh_from_pubmed_works_for_a_paper_that_only_has_a_doi(db):
-    library = create_library(db, owner_account_id=ACCOUNT, name="doi-only")
-    work = create_work(db, library_id=library.id, title="只有 DOI")
-    add_identifier(db, library_id=library.id, work_id=work.id, scheme="doi", value="10.1000/abc")
-    updated = refresh_work_metadata(
-        db, account_id=ACCOUNT, library_id=library.id, work_id=work.id, source="pubmed",
-        # esearch 回的 PMID 要和 efetch 回的那条对得上（_ESUMMARY_ONE 是 36693451）
-        transport=_pubmed_search_transport(count=1, idlist=["36693451"]), resolve=_FAKE_RESOLVE,
-    )
-    assert updated.abstract

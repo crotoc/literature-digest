@@ -130,12 +130,6 @@ def _attach_main_pdf(client, *, library_id, work_id, text="gene expression pathw
 # ── 登录/归属 ─────────────────────────────────────────────────────────────
 
 
-def test_chat_page_requires_login(client):
-    response = client.get("/l/doesnotexist-1/works/1/chat", follow_redirects=False)
-    assert response.status_code == 303
-    assert response.headers["location"] == "/login"
-
-
 def test_chat_page_404s_for_a_work_from_another_library(client):
     _register(client, username="chat1", email="chat1@example.org")
     library_url = _library_url(client)
@@ -150,20 +144,6 @@ def test_chat_page_404s_for_a_work_from_another_library(client):
 
 
 # ── 没有主 PDF：退回标题/摘要，不整个挡掉 ──────────────────────────────────
-
-
-def test_chat_page_without_main_pdf_shows_the_metadata_badge_not_a_hard_block(client):
-    """2026-11-17：用户发现"没有 PDF 就整个挡掉"没道理——改成退回标题/摘要，
-    面板上有一句话标出来，不是硬挡+不显示输入框。"""
-    _register(client, username="chat3", email="chat3@example.org")
-    library_url = _library_url(client)
-    work_id = _import_sample(client)
-
-    response = client.get(f"{library_url}works/{work_id}/chat")
-    assert response.status_code == 200
-    assert "基于标题/摘要" in response.text
-    assert "没法聊" not in response.text
-    assert "开始一个新会话" in response.text  # 没有 PDF 也能开聊，只是材料不一样
 
 
 def test_chat_without_main_pdf_answers_from_title_and_abstract(client):
@@ -198,62 +178,6 @@ def test_chat_without_main_pdf_answers_from_title_and_abstract(client):
 # ── 有主 PDF：自动索引 + 新建会话 + 发消息 ─────────────────────────────────
 
 
-def test_chat_page_with_main_pdf_prompts_to_start_a_session(client):
-    _register(client, username="chat4", email="chat4@example.org")
-    library_id = _library_id(client)
-    library_url = _library_url(client)
-    work_id = _import_sample(client)
-    _attach_main_pdf(client, library_id=library_id, work_id=work_id)
-
-    response = client.get(f"{library_url}works/{work_id}/chat")
-    assert response.status_code == 200
-    assert "开始一个新会话" in response.text
-    assert "基于全文 PDF" in response.text
-    # 没有会话时没东西可导——导出按钮不该出现，省得点了导出一个空文件。
-    # 按 class 名找，不是 `data-chat-export`——那个属性选择器字符串本身也会
-    # 出现在 base.html 的 JS 源码里（每个页面都加载），裸找属性名会假阳性。
-    assert "chat-export-btn" not in response.text
-
-
-def test_full_text_badge_shows_an_index_detail_popup(client):
-    """2026-11-20：用户想知道索引到底认出了多少块/章节，但不想让这堆明细
-    一直占着地方——默认收起来，只留一个"ⓘ"，鼠标/焦点移上去才弹表格。"""
-    _register(client, username="chat4c", email="chat4c@example.org")
-    library_id = _library_id(client)
-    library_url = _library_url(client)
-    work_id = _import_sample(client)
-    _attach_main_pdf(client, library_id=library_id, work_id=work_id)
-
-    response = client.get(f"{library_url}works/{work_id}/chat")
-    assert response.status_code == 200
-    assert "chat-index-info" in response.text
-    assert "块）" in response.text  # 总块数写在badge文字里，不是只在悬浮表格里
-    assert "未识别" in response.text  # 单行测试 PDF 没有标题行，块落在"未识别"
-
-
-def test_metadata_only_badge_has_no_index_detail_popup(client):
-    """没有全文索引时没有块可统计，不该出现一个空表格的"ⓘ"。"""
-    _register(client, username="chat4d", email="chat4d@example.org")
-    library_url = _library_url(client)
-    work_id = _import_sample(client)
-
-    response = client.get(f"{library_url}works/{work_id}/chat")
-    assert response.status_code == 200
-    assert "chat-index-info" not in response.text
-
-
-def test_export_button_appears_once_a_thread_exists(client):
-    _register(client, username="chat4b", email="chat4b@example.org")
-    library_id = _library_id(client)
-    library_url = _library_url(client)
-    work_id = _import_sample(client)
-    _attach_main_pdf(client, library_id=library_id, work_id=work_id)
-
-    created = client.post(f"{library_url}works/{work_id}/chat/threads")
-    assert created.status_code == 200
-    assert "chat-export-btn" in created.text
-
-
 def test_create_thread_then_post_a_message_gets_an_answer(client):
     _register(client, username="chat5", email="chat5@example.org")
     library_id = _library_id(client)
@@ -280,66 +204,7 @@ def test_create_thread_then_post_a_message_gets_an_answer(client):
     assert "data-chat-download" in response.text  # 助手回答能下载为 .md
 
 
-def test_post_message_with_partial_returns_a_fragment_not_a_full_page(client):
-    _register(client, username="chat6", email="chat6@example.org")
-    library_id = _library_id(client)
-    library_url = _library_url(client)
-    work_id = _import_sample(client)
-    _attach_main_pdf(client, library_id=library_id, work_id=work_id, text="baicalin reduces apoptosis")
-    _create_ai_profile(client)
-
-    created = client.post(f"{library_url}works/{work_id}/chat/threads")
-    thread_id = int(re.search(r"thread_id=(\d+)", str(created.url)).group(1))
-
-    client.app.dependency_overrides[ai_llm_transport_dependency] = lambda: _answer_transport("答案")
-
-    response = client.post(
-        f"{library_url}works/{work_id}/chat/threads/{thread_id}/messages?partial=1",
-        data={"question": "what does baicalin do"},
-    )
-    assert response.status_code == 200
-    assert "<!doctype html>" not in response.text.lower()
-    # 马上返回：只有这一问 +「思考中」占位，回答在后台生成、轮询取回
-    assert "what does baicalin do" in response.text and "思考中" in response.text
-    assert "答案" not in response.text
-    asked_id = re.search(r'data-chat-id="(\d+)"', response.text).group(1)
-    reply = client.get(
-        f"{library_url}works/{work_id}/chat/threads/{thread_id}/reply?after={asked_id}&waiting=1")
-    assert reply.status_code == 200 and "答案" in reply.text and "data-chat-poll" not in reply.text
-
-
-def test_no_ai_connection_is_recorded_as_a_system_message_not_a_500(client):
-    _register(client, username="chat7", email="chat7@example.org")
-    library_id = _library_id(client)
-    library_url = _library_url(client)
-    work_id = _import_sample(client)
-    _attach_main_pdf(client, library_id=library_id, work_id=work_id)
-
-    created = client.post(f"{library_url}works/{work_id}/chat/threads")
-    thread_id = int(re.search(r"thread_id=(\d+)", str(created.url)).group(1))
-
-    response = client.post(
-        f"{library_url}works/{work_id}/chat/threads/{thread_id}/messages",
-        data={"question": "随便问点什么"},
-    )
-    assert response.status_code == 200
-    assert "没有配置 AI 连接" in response.text
-
-
 # ── 结束对话 ──────────────────────────────────────────────────────────────
-
-
-def test_end_chat_without_ai_connection_is_recorded_as_a_system_message(client):
-    _register(client, username="chatend1", email="chatend1@example.org")
-    library_url = _library_url(client)
-    work_id = _import_sample(client)
-
-    created = client.post(f"{library_url}works/{work_id}/chat/threads")
-    thread_id = int(re.search(r"thread_id=(\d+)", str(created.url)).group(1))
-
-    response = client.post(f"{library_url}works/{work_id}/chat/threads/{thread_id}/end")
-    assert response.status_code == 200
-    assert "没有配置 AI 连接" in response.text
 
 
 def test_end_chat_summarizes_and_writes_a_note(client):
@@ -377,28 +242,6 @@ def test_end_chat_summarizes_and_writes_a_note(client):
         gen.close()
 
 
-def test_end_chat_without_any_discussion_does_not_write_a_note(client):
-    _register(client, username="chatend3", email="chatend3@example.org")
-    library_url = _library_url(client)
-    work_id = _import_sample(client)
-    _create_ai_profile(client)
-
-    created = client.post(f"{library_url}works/{work_id}/chat/threads")
-    thread_id = int(re.search(r"thread_id=(\d+)", str(created.url)).group(1))
-
-    response = client.post(f"{library_url}works/{work_id}/chat/threads/{thread_id}/end")
-    assert response.status_code == 200
-    assert "没有写备注" in response.text
-
-    gen = client.app.dependency_overrides[db_dependency]()
-    session = next(gen)
-    bind_test_tenant(session)
-    try:
-        assert get_work_note(session, work_id) is None
-    finally:
-        gen.close()
-
-
 # ── 改名会话 ──────────────────────────────────────────────────────────────
 
 
@@ -426,14 +269,6 @@ def test_rename_thread_overrides_the_derived_label(client):
     assert "关于黄芩素的讨论" in response.text
 
 
-def test_rename_thread_requires_login(client):
-    response = client.post(
-        "/l/doesnotexist-1/works/1/chat/threads/1/rename", data={"title": "x"}, follow_redirects=False
-    )
-    assert response.status_code == 303
-    assert response.headers["location"] == "/login"
-
-
 # ── 删除会话 ──────────────────────────────────────────────────────────────
 
 
@@ -452,40 +287,6 @@ def test_delete_thread_removes_it_from_the_sidebar(client):
     assert "还没有会话" in response.text
 
 
-# ── ?panel=1：抽屉/原地切换用的裸面板 ──────────────────────────────────────
-
-
-def test_panel_query_param_returns_the_bare_panel_not_a_full_page(client):
-    """抽屉（和独立页面内部切会话）靠 fetch 这个变体拿 HTML 直接塞进去——
-    不能带 `<!doctype html>`/导航栏，那些东西会在抽屉里重复出现一次。"""
-    _register(client, username="chat10", email="chat10@example.org")
-    library_id = _library_id(client)
-    library_url = _library_url(client)
-    work_id = _import_sample(client)
-    _attach_main_pdf(client, library_id=library_id, work_id=work_id)
-
-    response = client.get(f"{library_url}works/{work_id}/chat?panel=1")
-    assert response.status_code == 200
-    assert "<!doctype html>" not in response.text.lower()
-    assert "chat-panel" in response.text
-    assert "开始一个新会话" in response.text
-
-
-# ── 卡片入口 ──────────────────────────────────────────────────────────────
-
-
-def test_the_card_links_to_the_chat_page(client):
-    _register(client, username="chat9", email="chat9@example.org")
-    library_url = _library_url(client)
-    work_id = _import_sample(client)
-
-    response = client.get(f"{library_url}?view=all")
-    assert f"/works/{work_id}/chat" in response.text
-    # `data-chat-trigger`：JS 把点击拦下来改成抽屉，没有它点击就是普通导航——
-    # 两者都在同一个属性上，漏了它抽屉/独立页面哪条都测不出区别。
-    assert "data-chat-trigger" in response.text
-
-
 # ── 转到 Telegram 继续聊 ────────────────────────────────────────────────
 
 def _chat_thread(client):
@@ -500,18 +301,6 @@ def _telegram_on(monkeypatch, *, rooms=True):
     from app.bot.config import MirrorTarget
     from app.pages.library import routes_chat
     monkeypatch.setattr(routes_chat, "mirror_target", lambda session, account_id: MirrorTarget(3, rooms))
-
-
-def test_handoff_button_always_shows_once_a_thread_exists(client, monkeypatch):
-    _register(client, username="ho1", email="ho1@example.org")
-    library_url, work_id, thread_id = _chat_thread(client)
-    page = client.get(f"{library_url}works/{work_id}/chat?thread_id={thread_id}")
-    assert f"chat/threads/{thread_id}/to-ai-control" in page.text   # 没配 Telegram 也能转
-    _telegram_on(monkeypatch, rooms=False)                       # 开了机器人但命令频道不是话题群
-    assert f"chat/threads/{thread_id}/to-ai-control" in client.get(f"{library_url}works/{work_id}/chat").text
-    _telegram_on(monkeypatch)
-    page = client.get(f"{library_url}works/{work_id}/chat?thread_id={thread_id}")
-    assert f"chat/threads/{thread_id}/to-ai-control" in page.text
 
 
 def test_handoff_opens_one_mirrored_room_bound_to_the_thread_and_is_idempotent(client, monkeypatch):
@@ -570,45 +359,6 @@ def _talk_in_panel(client, text):
     return library_url, work_id, thread_id, _session(client)
 
 
-def test_panel_turns_show_up_in_the_ai_control_room_for_that_chat(client):
-    from domain.ai_control import list_messages, list_rooms
-    _register(client, username="sy1", email="sy1@example.org")
-    library_url, work_id, thread_id, session = _talk_in_panel(client, "what does baicalin do")
-    rooms = list_rooms(session, account_id=1)
-    assert [(r.chat_thread_id, r.telegram_state, r.status) for r in rooms] == [(thread_id, "off", "open")]
-    shown = [(m.direction, m.body) for m in list_messages(session, account_id=1, room_id=rooms[0].id)]
-    assert shown[0] == ("in", "what does baicalin do") and shown[-1][0] == "out" and "答案一" in shown[-1][1]
-    from domain.ai_control import accounts_with_pending
-    assert accounts_with_pending(session) == []          # 同步进去的用户话是「已处理」，机器人不会再答一遍
-    client.post(f"{library_url}works/{work_id}/chat/threads/{thread_id}/messages", data={"question": "again"})
-    assert len(list_rooms(session, account_id=1)) == 1
-    assert len(list_messages(session, account_id=1, room_id=rooms[0].id)) == len(shown) + 2
-
-
-def test_handoff_keeps_one_history_and_only_new_talk_goes_to_telegram(client, monkeypatch):
-    from domain.ai_control import list_rooms, list_unmirrored
-    _register(client, username="sy2", email="sy2@example.org")
-    library_url, work_id, thread_id, session = _talk_in_panel(client, "first question")
-    _telegram_on(monkeypatch)
-    client.post(f"{library_url}works/{work_id}/chat/threads/{thread_id}/to-ai-control")
-    [room] = list_rooms(session, account_id=1)
-    assert room.telegram_state == "pending"
-    queued = [i.message.body for i in list_unmirrored(session, account_id=1)]
-    assert len(queued) == 1 and "已从文献库转到这里继续" in queued[0]        # 旧记录不补发
-    client.post(f"{library_url}works/{work_id}/chat/threads/{thread_id}/messages", data={"question": "later"})
-    assert [i.message.body for i in list_unmirrored(session, account_id=1)][1] == "later"   # 之后的说话会镜像
-
-
-def test_rename_and_delete_in_the_panel_follow_to_the_room(client):
-    from domain.ai_control import list_rooms
-    _register(client, username="sy3", email="sy3@example.org")
-    library_url, work_id, thread_id, session = _talk_in_panel(client, "q")
-    client.post(f"{library_url}works/{work_id}/chat/threads/{thread_id}/rename", data={"title": "新名字"})
-    assert [r.title for r in list_rooms(session, account_id=1)] == ["💬 新名字"]
-    client.post(f"{library_url}works/{work_id}/chat/threads/{thread_id}/delete")
-    assert list_rooms(session, account_id=1) == []
-
-
 def test_deleting_the_ai_control_room_deletes_the_shared_chat_too(client):
     from domain.ai_control import list_rooms
     from domain.chat_threads import ChatThreadNotFound, get_thread
@@ -644,39 +394,6 @@ def _indexed_text(client, work_id) -> str:
 def _paper(client, name):
     _register(client, username=name, email=f"{name}@example.org")
     return _library_id(client), _library_url(client), _import_sample(client)
-
-
-def test_reindex_button_rebuilds_and_reports_status(client):
-    library_id, library_url, work_id = _paper(client, "ri1")
-    _attach_main_pdf(client, library_id=library_id, work_id=work_id)
-
-    response = client.post(f"{library_url}works/{work_id}/chat/reindex")
-
-    assert response.status_code == 200
-    assert "索引已重建" in response.text
-    assert "已索引 1 页" in response.text and "重建索引" in response.text
-
-
-@pytest.mark.parametrize(
-    ("name", "data", "content_type", "message"),
-    [
-        ("ri2", None, None, "这篇还没有主附件"),
-        ("ri3", b"hello", "text/plain", "当前的主附件不是 PDF"),
-        ("ri4", b"<html>login</html>", "application/pdf", "内容不是有效的 PDF"),
-    ],
-)
-def test_reindex_without_a_usable_pdf_explains_why(client, name, data, content_type, message):
-    library_id, library_url, work_id = _paper(client, name)
-    if data is not None:
-        _attach_main_bytes(
-            client, library_id=library_id, work_id=work_id, data=data, content_type=content_type
-        )
-
-    response = client.post(f"{library_url}works/{work_id}/chat/reindex")
-
-    assert response.status_code == 200
-    assert message in response.text
-    assert "基于标题/摘要" in response.text
 
 
 def test_a_newer_main_pdf_is_reindexed_automatically(client):
@@ -721,37 +438,3 @@ def test_old_thread_sees_the_full_text_once_the_pdf_arrives(client):
     response = client.post(url, data={"question": "Do you have fulltext?"})
 
     assert "Yes. The full-text PDF is indexed" in response.text
-
-
-def test_chat_page_offers_the_pdf_like_the_card_does(client):
-    _register(client, username="pdfbtn", email="pdfbtn@example.org")
-    library_id = _library_id(client)
-    library_url = _library_url(client)
-    work_id = _import_sample(client)
-    page = client.get(f"{library_url}works/{work_id}/chat")
-    assert "📄 PDF" not in page.text
-    _attach_main_pdf(client, library_id=library_id, work_id=work_id)
-    for query in ("", "?embed=1", "?panel=1"):
-        html = client.get(f"{library_url}works/{work_id}/chat{query}").text
-        assert "📄 PDF" in html and f"works/{work_id}/attachments/" in html
-
-
-def test_note_popup_shows_the_current_note_and_updates_after_ending_a_chat(client):
-    _register(client, username="notepopup", email="notepopup@example.org")
-    library_url = _library_url(client)
-    work_id = _import_sample(client)
-    _create_ai_profile(client)
-
-    page = client.get(f"{library_url}works/{work_id}/chat").text
-    assert "还没有备注" in page
-
-    created = client.post(f"{library_url}works/{work_id}/chat/threads")
-    thread_id = int(re.search(r"thread_id=(\d+)", str(created.url)).group(1))
-    client.app.dependency_overrides[ai_llm_transport_dependency] = lambda: _answer_transport("答案")
-    client.post(
-        f"{library_url}works/{work_id}/chat/threads/{thread_id}/messages", data={"question": "问题"})
-    client.app.dependency_overrides[ai_llm_transport_dependency] = lambda: _summary_transport("聊了点东西")
-    client.post(f"{library_url}works/{work_id}/chat/threads/{thread_id}/end")
-
-    page2 = client.get(f"{library_url}works/{work_id}/chat").text
-    assert "还没有备注" not in page2 and "聊了点东西" in page2

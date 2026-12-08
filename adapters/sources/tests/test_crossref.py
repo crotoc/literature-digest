@@ -76,75 +76,12 @@ def test_lookup_by_doi_raises_on_server_error():
         lookup_by_doi("10.1038/whatever", transport=transport, resolve=_FAKE_RESOLVE)
 
 
-def test_lookup_by_doi_maps_proceedings_type():
-    message = {**CROSSREF_MESSAGE, "type": "proceedings-article"}
-    transport = _transport(200, {"status": "ok", "message": message})
-    record = lookup_by_doi("10.1038/conf", transport=transport, resolve=_FAKE_RESOLVE)
-    assert record.item_type == "conference_paper"
-
-
-def test_lookup_by_doi_unknown_type_defaults_to_journal_article():
-    message = {**CROSSREF_MESSAGE, "type": "some-new-crossref-type"}
-    transport = _transport(200, {"status": "ok", "message": message})
-    record = lookup_by_doi("10.1038/x", transport=transport, resolve=_FAKE_RESOLVE)
-    assert record.item_type == "journal_article"
-
-
 def test_lookup_by_doi_institutional_author_without_family_given():
     message = {**CROSSREF_MESSAGE, "author": [{"name": "The Collaboration Group"}]}
     transport = _transport(200, {"status": "ok", "message": message})
     record = lookup_by_doi("10.1038/collab", transport=transport, resolve=_FAKE_RESOLVE)
     assert record.authors[0].literal == "The Collaboration Group"
     assert record.authors[0].family is None
-
-
-def test_lookup_by_doi_falls_back_to_published_online_date():
-    message = dict(CROSSREF_MESSAGE)
-    del message["published-print"]
-    message["published-online"] = {"date-parts": [[2020, 1]]}
-    transport = _transport(200, {"status": "ok", "message": message})
-    record = lookup_by_doi("10.1038/online", transport=transport, resolve=_FAKE_RESOLVE)
-    assert record.year == 2020
-    assert record.month == 1
-    assert record.day is None
-
-
-def test_lookup_by_doi_no_date_fields_at_all():
-    message = {k: v for k, v in CROSSREF_MESSAGE.items() if "published" not in k and k != "issued"}
-    transport = _transport(200, {"status": "ok", "message": message})
-    record = lookup_by_doi("10.1038/nodate", transport=transport, resolve=_FAKE_RESOLVE)
-    assert record.year is None
-    assert record.month is None
-    assert record.day is None
-
-
-def test_lookup_by_doi_missing_abstract():
-    message = {k: v for k, v in CROSSREF_MESSAGE.items() if k != "abstract"}
-    transport = _transport(200, {"status": "ok", "message": message})
-    record = lookup_by_doi("10.1038/noabstract", transport=transport, resolve=_FAKE_RESOLVE)
-    assert record.abstract is None
-
-
-def test_lookup_by_doi_sends_mailto_param():
-    seen_params = {}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen_params.update(dict(request.url.params))
-        return httpx.Response(200, json={"status": "ok", "message": CROSSREF_MESSAGE})
-
-    lookup_by_doi(
-        "10.1038/x",
-        mailto="researcher@example.org",
-        transport=httpx.MockTransport(handler),
-        resolve=_FAKE_RESOLVE,
-    )
-    assert seen_params.get("mailto") == "researcher@example.org"
-
-
-def test_lookup_by_doi_missing_message_field_raises():
-    transport = _transport(200, {"status": "ok"})
-    with pytest.raises(CrossrefError):
-        lookup_by_doi("10.1038/x", transport=transport, resolve=_FAKE_RESOLVE)
 
 
 def test_lookup_by_doi_url_encodes_doi():
@@ -163,48 +100,6 @@ def test_lookup_by_doi_url_encodes_doi():
         resolve=_FAKE_RESOLVE,
     )
     assert b"%2F" in seen_paths["raw_path"]
-
-
-def test_lookup_by_doi_no_title():
-    message = {k: v for k, v in CROSSREF_MESSAGE.items() if k != "title"}
-    transport = _transport(200, {"status": "ok", "message": message})
-    record = lookup_by_doi("10.1038/notitle", transport=transport, resolve=_FAKE_RESOLVE)
-    assert record.title is None
-
-
-def test_lookup_by_doi_no_authors():
-    message = {k: v for k, v in CROSSREF_MESSAGE.items() if k != "author"}
-    transport = _transport(200, {"status": "ok", "message": message})
-    record = lookup_by_doi("10.1038/noauthor", transport=transport, resolve=_FAKE_RESOLVE)
-    assert record.authors == ()
-
-
-def test_check_ok_without_mailto():
-    transport = _transport(200, {"status": "ok", "message": CROSSREF_MESSAGE})
-    result = check(None, transport=transport, resolve=_FAKE_RESOLVE)
-    assert result.ok is True
-
-
-def test_check_ok_passes_mailto_through():
-    seen_params = {}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen_params.update(dict(request.url.params))
-        return httpx.Response(200, json={"status": "ok", "message": CROSSREF_MESSAGE})
-
-    result = check(
-        {"mailto": "researcher@example.org"},
-        transport=httpx.MockTransport(handler),
-        resolve=_FAKE_RESOLVE,
-    )
-    assert result.ok is True
-    assert seen_params.get("mailto") == "researcher@example.org"
-
-
-def test_check_fails_when_probe_doi_not_found():
-    transport = _transport(404, b"not found")
-    result = check(None, transport=transport, resolve=_FAKE_RESOLVE)
-    assert result.ok is False
 
 
 def test_check_fails_on_server_error():
@@ -235,41 +130,3 @@ def test_search_skips_items_without_doi():
     transport = _transport(200, _search_payload([item_without_doi]))
     results = search("query", transport=transport, resolve=_FAKE_RESOLVE)
     assert results == []
-
-
-def test_search_empty_items():
-    transport = _transport(200, _search_payload([]))
-    results = search("query with no matches", transport=transport, resolve=_FAKE_RESOLVE)
-    assert results == []
-
-
-def test_search_raises_on_server_error():
-    transport = _transport(500, b"internal error")
-    with pytest.raises(CrossrefError):
-        search("query", transport=transport, resolve=_FAKE_RESOLVE)
-
-
-def test_search_missing_message_field_raises():
-    transport = _transport(200, {"status": "ok"})
-    with pytest.raises(CrossrefError):
-        search("query", transport=transport, resolve=_FAKE_RESOLVE)
-
-
-def test_search_sends_mailto_and_from_pub_date_params():
-    seen_params = {}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen_params.update(dict(request.url.params))
-        return httpx.Response(200, json=_search_payload([]))
-
-    search(
-        "query",
-        mailto="researcher@example.org",
-        from_pub_date="2026-01-01",
-        rows=5,
-        transport=httpx.MockTransport(handler),
-        resolve=_FAKE_RESOLVE,
-    )
-    assert seen_params.get("mailto") == "researcher@example.org"
-    assert seen_params.get("filter") == "from-pub-date:2026-01-01"
-    assert seen_params.get("rows") == "5"

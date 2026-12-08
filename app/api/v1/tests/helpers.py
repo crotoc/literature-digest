@@ -61,12 +61,6 @@ def setup(client, monkeypatch, *, username, by_pmid=None, title_matches=None):
     )
     return token, url, library_id
 
-def work_ids_on(client, url, **params):
-    """那一页列出来的 work id。按 `work-select` 那个 checkbox 的 value 取——
-    `str(work_id) in page` 那种写法会撞上 HTML 里任何一个同样数字的子串，
-    于是断言永远成立（§39.J17）。"""
-    page = client.get(url, params={"view": "all", **params}).text
-    return {int(x) for x in re.findall(r'class="work-select[^"]*"[^>]*value="(\d+)"', page)}
 
 def make_folder(client, url, name, parent=""):
     data = {"name": name}

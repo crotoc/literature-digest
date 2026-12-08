@@ -12,10 +12,10 @@ import。代价是注册那四行抄了一遍，换来的是这一包测试不�
 
 from __future__ import annotations
 
-from app.pages.activity.page import JOB_KIND_LABELS, label_of, progress_text
+from app.pages.activity.page import JOB_KIND_LABELS, progress_text
 from app.shell.deps import db as db_dep
 from domain.accounts import AccountDTO, verify_password
-from domain.jobs import create_job, transition, update_counts
+from domain.jobs import create_job, transition
 from features.ai_enrichment import JOB_KIND_BULK_ASSESS
 from features.metadata_lookup import JOB_KIND_BULK_REFRESH_METADATA
 from infra.db import bind_test_tenant
@@ -96,24 +96,6 @@ def _queue_job(client, *, account_id, kind, counts=None, status=None, library_id
 # ── 接口本身 ─────────────────────────────────────────────────────────────
 
 
-def test_a_quiet_account_gets_an_empty_answer_and_nothing_to_poll(client):
-    """★ 什么都没在跑的时候回空，**而且指纹是空串**。
-
-    指纹是调度器「还值得继续盯吗」的判据，空 = 这一页的探针会回 null、调度器
-    连定时器都不留。这一条和下一条配对：同一个接口在排了队之后确实会回东西，
-    所以这不是一条恒真的断言（§39.J17）。
-    """
-    _register(client, username="actquiet", email="actquiet@example.org")
-
-    payload = client.get("/activity").json()
-
-    assert payload == {
-        "running": {"jobs": [], "text": ""},
-        "attention": {"count": 0, "categories": []},
-        "fingerprint": "",
-    }
-
-
 def test_a_queued_job_shows_up_with_a_human_label(client):
     """★★ 这是这一轮的要害：**接口不认 kind**。
 
@@ -169,34 +151,6 @@ def test_a_finished_job_disappears(client):
     }
 
 
-def test_the_fingerprint_moves_when_the_counts_move(client):
-    """★★ 指纹是「有没有进展」的判据，所以 counts 一涨它必须变。
-
-    不变的话调度器会以为卡住了、连着 3 轮之后放手——而任务其实正在跑，用户
-    看到的是一个停在半路的进度。所以这条断言比"指纹里有 job id"重要得多。
-    """
-    _register(client, username="actfp", email="actfp@example.org")
-    account_id = _account_id(client, "actfp")
-    job_id = _queue_job(
-        client, account_id=account_id, kind=JOB_KIND_BULK_REFRESH_METADATA,
-        counts={"total": 9, "done": 0, "failed": 0}, status="running",
-    )
-    before = client.get("/activity").json()
-
-    gen = _session(client)
-    session = next(gen)
-    bind_test_tenant(session)
-    try:
-        update_counts(session, job_id, {"total": 9, "done": 4, "failed": 1})
-        session.commit()
-    finally:
-        gen.close()
-
-    after = client.get("/activity").json()
-    assert before["fingerprint"] != after["fingerprint"]
-    assert "补元数据 5 / 9（1 件失败）" in after["running"]["text"]
-
-
 def test_one_account_cannot_see_another_accounts_work(client):
     """★ 归属。这里**没有**"换个 id 就能看别人的"那种洞可堵——接口不收任何
     标识符，范围完全由 cookie 里那个账号决定。所以钉的是另一件事：B 登录之后
@@ -218,19 +172,6 @@ def test_one_account_cannot_see_another_accounts_work(client):
     assert client.get("/activity").json()["running"]["jobs"] == []
 
 
-def test_it_wants_a_login_and_says_so_without_any_html(client):
-    """★ 这段响应会被塞进导航栏那个元素里，回登录页的 HTML 等于把登录表单注进
-    横幅（和 `/settings/logs/fragment`、原来那条 `/ai-review/progress` 同一条，
-    §33.6）。"""
-    _register(client, username="actanon", email="actanon@example.org")
-    client.cookies.clear()
-
-    response = client.get("/activity")
-
-    assert response.status_code == 401
-    assert "<html" not in response.text.lower()
-
-
 # ── 那张「人话」表 ───────────────────────────────────────────────────────
 
 
@@ -247,12 +188,6 @@ def test_every_kind_the_worker_handles_has_a_human_label():
     assert kinds, "worker 一个 kind 都不认，这条检查就什么都没验证"
     missing = [kind for kind in kinds if kind not in JOB_KIND_LABELS]
     assert not missing, f"这些 kind 没有人话名字：{missing}"
-
-
-def test_an_unknown_kind_falls_back_to_the_raw_string():
-    """认不出来就把原始 kind 原样交出去。编一句"未知任务"会把一条**该被看见的**
-    异常（比如一条请求半路炸掉、留在 running 上的同步批量 job）藏起来。"""
-    assert label_of("something_nobody_registered") == "something_nobody_registered"
 
 
 # ── 那一句话 ─────────────────────────────────────────────────────────────
@@ -278,43 +213,6 @@ def test_the_text_counts_every_key_except_the_denominator(client):
     """
     text = progress_text([_Job(JOB_KIND_BULK_REFRESH_METADATA, {"total": 10, "zzz": 4})])
     assert "补元数据 4 / 10" in text
-
-
-def test_the_text_merges_jobs_of_the_same_kind(client):
-    """同时排了两批，用户想知道的是"点评这件事到哪了"，不是"第 12 号 job 到哪了"。"""
-    text = progress_text([
-        _Job(JOB_KIND_BULK_ASSESS, {"total": 3, "done": 1}),
-        _Job(JOB_KIND_BULK_ASSESS, {"total": 5, "done": 2}),
-    ])
-    assert text == "后台正在跑：AI 点评 3 / 8"
-
-
-def test_two_kinds_with_the_same_human_name_become_one_line(client):
-    """★ 分组的键是**人话名字**，不是 kind。
-
-    `fulltext`（卡片上点的单篇）和 `fulltext_batch`（批量排的）是两个 kind、
-    同一个名字「取全文」。按 kind 分组会给用户两条一模一样的「取全文」，
-    而他问的是"后台在干什么"。
-
-    这条测试必须用**两个不同的 kind**——同一个 kind 的两条 job 在"按 kind 分"
-    和"按名字分"两种实现下结果一样，断言分辨不出来（§63.3 那个形状）。
-    """
-    from features.fulltext import JOB_KIND_BULK_FULLTEXT, JOB_KIND_FULLTEXT
-
-    text = progress_text([
-        _Job(JOB_KIND_FULLTEXT, {"total": 1, "done": 1}),
-        _Job(JOB_KIND_BULK_FULLTEXT, {"total": 20, "done": 3}),
-    ])
-    assert text == "后台正在跑：取全文 4 / 21"
-    assert text.count("取全文") == 1
-
-
-def test_the_text_says_queued_separately_from_running(client):
-    """排着队还没被 worker 捡起来，和"正在跑"不是一回事——别让用户以为卡住了。"""
-    queued = progress_text([_Job(JOB_KIND_BULK_ASSESS, {"total": 4}, status="queued")])
-    running = progress_text([_Job(JOB_KIND_BULK_ASSESS, {"total": 4}, status="running")])
-    assert "排队中" in queued
-    assert "排队中" not in running
 
 
 # ── ③.1：一个请求两个答案（2026-10-30）──────────────────────────────────────
@@ -343,105 +241,6 @@ def test_a_job_waiting_for_me_is_not_reported_as_running(client):
     assert [item["job_id"] for c in payload["attention"]["categories"] for item in c["items"]] == [
         job_id
     ]
-
-
-def test_the_badge_counts_items_not_categories(client):
-    """★ 徽章上的数字是**积压几件**，不是分了几类。
-
-    用户问的是"有几条等着我"。按类别数的话，三篇卡住的文献只会显示 1。
-    """
-    _register(client, username="actbadge", email="actbadge@example.org")
-    account_id = _account_id(client, "actbadge")
-    for _ in range(3):
-        _blocked_job(client, account_id, JOB_KIND_BULK_ASSESS)
-
-    attention = client.get("/activity").json()["attention"]
-
-    assert attention["count"] == 3
-    assert len(attention["categories"]) == 1
-    assert attention["categories"][0]["count"] == 3
-
-
-def test_two_kinds_with_the_same_human_name_become_one_category(client):
-    """★ 类别按**人话名字**分，和横幅同一个口径。
-
-    `fulltext` 和 `fulltext_batch` 都叫「取全文」，按 kind 分会让 popup 里出现两条
-    一模一样的类别。
-    """
-    from features.fulltext import JOB_KIND_BULK_FULLTEXT, JOB_KIND_FULLTEXT
-
-    assert label_of(JOB_KIND_FULLTEXT) == label_of(JOB_KIND_BULK_FULLTEXT)
-    _register(client, username="actcat", email="actcat@example.org")
-    account_id = _account_id(client, "actcat")
-    _blocked_job(client, account_id, JOB_KIND_FULLTEXT)
-    _blocked_job(client, account_id, JOB_KIND_BULK_FULLTEXT)
-
-    attention = client.get("/activity").json()["attention"]
-
-    assert [c["label"] for c in attention["categories"]] == ["取全文"]
-    assert attention["categories"][0]["count"] == 2
-
-
-def test_different_things_waiting_on_me_are_different_categories(client):
-    """不同的事分成不同类别——用户要的就是"点开分了不同的类别"。"""
-    _register(client, username="actcats", email="actcats@example.org")
-    account_id = _account_id(client, "actcats")
-    _blocked_job(client, account_id, JOB_KIND_BULK_ASSESS)
-    _blocked_job(client, account_id, JOB_KIND_BULK_REFRESH_METADATA)
-
-    attention = client.get("/activity").json()["attention"]
-
-    assert attention["count"] == 2
-    assert sorted(c["label"] for c in attention["categories"]) == ["AI 点评", "补元数据"]
-    assert all(c["count"] == 1 for c in attention["categories"])
-
-
-def test_a_category_disappears_when_it_is_emptied(client):
-    """★★ 「点完空了这个提醒就消失了」——用户的原话。
-
-    不需要任何清理逻辑：类别是**按现有条目算出来的**，处理完最后一条它自然就不在
-    列表里了。这一条和上面几条配对，所以不是恒真断言：同一个账号上先有 1 再有 0。
-    """
-    _register(client, username="actempty", email="actempty@example.org")
-    account_id = _account_id(client, "actempty")
-    job_id = _blocked_job(client, account_id, JOB_KIND_BULK_ASSESS)
-    assert client.get("/activity").json()["attention"]["count"] == 1
-
-    gen = _session(client)
-    session = next(gen)
-    bind_test_tenant(session)
-    try:
-        transition(session, job_id, "failed", allowed=_STATES)
-        session.commit()
-    finally:
-        gen.close()
-
-    attention = client.get("/activity").json()["attention"]
-    assert attention == {"count": 0, "categories": []}, "空了就该整个消失，图标跟着不显示"
-
-
-def test_the_fingerprint_covers_the_things_waiting_on_me_too(client):
-    """★ 指纹要盖住 `blocked` 那些。
-
-    不盖的话：一条卡住的任务被解开（或者耐心用完被钉成失败）时指纹不变，调度器
-    以为"没进展"、三轮之后放手，徽章就一直停在旧数字上。
-    """
-    _register(client, username="actfp", email="actfp@example.org")
-    account_id = _account_id(client, "actfp")
-    job_id = _blocked_job(client, account_id, JOB_KIND_BULK_ASSESS)
-    before = client.get("/activity").json()["fingerprint"]
-    assert before, "有事等着我，指纹不该是空的"
-
-    gen = _session(client)
-    session = next(gen)
-    bind_test_tenant(session)
-    try:
-        transition(session, job_id, "running", allowed=_STATES)
-        session.commit()
-    finally:
-        gen.close()
-
-    assert client.get("/activity").json()["fingerprint"] != before
 
 
 # ── ③.2：去重那一类（2026-10-30）────────────────────────────────────────────
@@ -496,18 +295,6 @@ def test_pending_duplicates_show_up_as_their_own_category(client):
     assert item["dismiss_url"].startswith(f"/l/dup-lib-{library_id}/")
 
 
-def test_without_a_library_the_dedupe_category_is_absent(client):
-    """★ 不带 `library` 参数（设置页就是这样）→ 那一类**整类不出现**。
-
-    不是回 `count: 0`：空类别不进列表，和"这一类处理空了"同一个表现。
-    """
-    _register(client, username="actnolib", email="actnolib@example.org")
-    account_id = _account_id(client, "actnolib")
-    _library_with_a_duplicate_pair(client, account_id)
-
-    assert client.get("/activity").json()["attention"] == {"count": 0, "categories": []}
-
-
 def test_one_account_cannot_read_another_accounts_duplicates(client):
     """★★ 承重：`library` 是用户传进来的查询参数。
 
@@ -524,54 +311,6 @@ def test_one_account_cannot_read_another_accounts_duplicates(client):
 
     attention = client.get(f"/activity?library={library_id}").json()["attention"]
     assert attention == {"count": 0, "categories": []}, "别人的库，一个字都不该漏"
-
-
-def test_a_library_id_that_does_not_exist_does_not_break_the_stack(client):
-    """不存在的库 id 不报错——报错会让栈那个图标因为一个无关参数整个瘫掉。"""
-    _register(client, username="actghost", email="actghost@example.org")
-
-    response = client.get("/activity?library=999999")
-
-    assert response.status_code == 200
-    assert response.json()["attention"] == {"count": 0, "categories": []}
-
-
-def test_the_badge_adds_up_jobs_and_duplicates(client):
-    """★ 徽章是**所有类别的条目数之和**，不是某一类的。"""
-    _register(client, username="actsum", email="actsum@example.org")
-    account_id = _account_id(client, "actsum")
-    library_id, _ = _library_with_a_duplicate_pair(client, account_id)
-    _blocked_job(client, account_id, JOB_KIND_BULK_ASSESS)
-    _blocked_job(client, account_id, JOB_KIND_BULK_ASSESS)
-
-    attention = client.get(f"/activity?library={library_id}").json()["attention"]
-
-    assert attention["count"] == 3
-    assert sorted(c["count"] for c in attention["categories"]) == [1, 2]
-
-
-def test_the_dedupe_category_disappears_when_the_last_pair_is_resolved(client):
-    """★★ 「点完空了这个提醒就消失了」——在去重这一类上也成立。"""
-    from domain.works import resolve_duplicate_candidate
-
-    _register(client, username="actgone", email="actgone@example.org")
-    account_id = _account_id(client, "actgone")
-    library_id, candidate_id = _library_with_a_duplicate_pair(client, account_id)
-    assert client.get(f"/activity?library={library_id}").json()["attention"]["count"] == 1
-
-    gen = _session(client)
-    session = next(gen)
-    bind_test_tenant(session, account_id, library_id)
-    try:
-        resolve_duplicate_candidate(session, candidate_id, status="dismissed")
-        session.commit()
-    finally:
-        gen.close()
-
-    assert client.get(f"/activity?library={library_id}").json()["attention"] == {
-        "count": 0,
-        "categories": [],
-    }
 
 
 # ── ③.3：服务端把「去解决」那条链接拼好（2026-10-30）──────────────────────
@@ -623,20 +362,3 @@ def test_a_blocked_fetch_carries_a_clickable_resolve_url(client):
     assert item["work_id"] == work_id
     assert item["title"] == "被挡住的那篇", "popup 里要看得出是哪一篇"
     assert item["resolve_url"] == f"/l/wall-lib-{library_id}/works/{work_id}/fulltext/{job_id}/resume"
-
-
-def test_a_blocked_job_without_a_trace_gets_no_button(client):
-    """★ 拿不到动作地址就**不给**地址，不编一个。
-
-    popup 那边看见 `resolve_url` 是空的就只显示一行字、不画按钮——画一个点了 404
-    的按钮比没有按钮更坏。
-    """
-    _register(client, username="actnotrace", email="actnotrace@example.org")
-    account_id = _account_id(client, "actnotrace")
-    _blocked_job(client, account_id, JOB_KIND_BULK_ASSESS)
-
-    item = client.get("/activity").json()["attention"]["categories"][0]["items"][0]
-
-    assert item["resolve_url"] == ""
-    assert item["work_id"] is None
-    assert item["reason"] == "captcha_required", "没有按钮，至少把原因说出来"

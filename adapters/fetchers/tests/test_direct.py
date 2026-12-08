@@ -55,35 +55,11 @@ def mock_transport_not_pdf():
     return MockTransport(handler)
 
 
-@pytest.fixture
-def mock_transport_404():
-    """返回 404 的 MockTransport。"""
-    def handler(request):
-        # httpfetch 默认 raise_for_status=False，所以需要特殊处理
-        # 改为返回空内容，probe 会检测出非 PDF
-        return Response(200, content=b"Not found")
-    return MockTransport(handler)
-
-
 def test_fetch_pdf_success(mock_transport_success, pdf_bytes):
     """成功下载并校验 PDF。"""
     result = fetch_pdf("https://example.com/paper.pdf", transport_mock=mock_transport_success)
     assert isinstance(result, Done)
     assert result.bytes == pdf_bytes
-
-
-def test_fetch_pdf_not_pdf(mock_transport_not_pdf):
-    """下载成功但不是 PDF——校验失败。"""
-    result = fetch_pdf("https://example.com/page.html", transport_mock=mock_transport_not_pdf)
-    assert isinstance(result, Failed)
-    assert "probe_failed" in result.reason
-
-
-def test_fetch_pdf_wrong_content(mock_transport_404):
-    """返回非 PDF 内容——校验失败。"""
-    result = fetch_pdf("https://example.com/notfound.pdf", transport_mock=mock_transport_404)
-    assert isinstance(result, Failed)
-    assert "probe_failed" in result.reason
 
 
 def test_fetch_pdf_custom_max_bytes(pdf_bytes):

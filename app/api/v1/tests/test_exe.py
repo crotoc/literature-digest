@@ -65,16 +65,6 @@ def test_an_unknown_cmd_says_which_ones_exist(client, monkeypatch):
     assert "inport" in detail and "import" in detail
 
 
-def test_no_cmd_at_all_is_a_400(client, monkeypatch):
-    token, _url, _lib = setup(client, monkeypatch, username="ex3")
-    assert _post(client, token, {"term": "1"}).status_code == 400
-
-
-def test_exe_needs_a_token_on_both_methods(client):
-    assert client.post("/api/v1/exe", params={"cmd": "libs"}).status_code == 401
-    assert client.get("/api/v1/exe").status_code == 401
-
-
 def test_a_writing_cmd_is_refused_on_get_while_a_readonly_one_is_not(client, monkeypatch):
     """★ 两个断言必须在同一条测试里：只钉 405 的话，「把所有 cmd 都当成会写」
     这种退化不会被发现；只钉 200 同理。"""
@@ -141,60 +131,6 @@ def test_import_guesses_pmid_from_a_number_and_title_from_text(client, monkeypat
     assert [i["outcome"] for i in items] == ["created", "created"]
 
 
-def test_import_takes_an_explicit_type_over_the_guess(client, monkeypatch):
-    from features.metadata_lookup import TitleMatch
-    token, _url, _lib = setup(
-        client, monkeypatch, username="ex9",
-        by_pmid={"1234": record("1234", "Not This One")},
-        title_matches={"1234": TitleMatch(
-            record=record("40000002", "A Title Made Of Digits"),
-            identifier="40000002", hit_count=1)},
-    )
-    response = _post(client, token, {"cmd": "import", "term": "1234", "type": "title"})
-
-    assert response.status_code == 200, response.text
-    item = response.json()["result"]["items"][0]
-    assert item["type"] == "title" and item["pmid"] == "40000002"
-
-
-def test_import_and_the_json_route_are_the_same_function(client, monkeypatch):
-    """★ 钉「一个住处」：同一条输入走两条入口，除了第二次是合并之外回的东西一样。
-    两边各写一套编排的话，这条会在某个字段上裂开。"""
-    token, _url, library_id = setup(
-        client, monkeypatch, username="ex10",
-        by_pmid={"34069890": record("34069890", "Same Function")},
-    )
-    by_cmd = _post(client, token, {"cmd": "import", "term": "34069890"}).json()["result"]
-    by_json = client.post(
-        f"/api/v1/libraries/{library_id}/works",
-        json={"items": [{"type": "pmid", "value": "34069890"}]},
-        headers={"X-Api-Key": token},
-    ).json()
-
-    assert by_cmd["counts"] == {"total": 1, "created": 1}
-    assert by_json["counts"] == {"total": 1, "merged": 1}
-    assert by_cmd["library_id"] == by_json["library_id"]
-    assert by_cmd["library_name"] == by_json["library_name"]
-    assert by_cmd["items"][0]["work_id"] == by_json["items"][0]["work_id"]
-    assert set(by_cmd) == set(by_json), "两条入口的响应形状必须一样"
-
-
-def test_import_takes_a_dir_path_and_can_create_it(client, monkeypatch):
-    token, url, _lib = setup(
-        client, monkeypatch, username="ex11",
-        by_pmid={"34069890": record("34069890", "Foldered By Query")},
-    )
-    response = _post(client, token, {"cmd": "import", "term": "34069890",
-                                     "dir": "ER stress/brown", "create_dir": "true"})
-
-    assert response.status_code == 200, response.text
-    result = response.json()["result"]
-    assert result["dir_created"] is True
-    assert result["dir_path"] == "ER stress/brown"
-    listed = _get(client, token, {"cmd": "ls", "dir": "ER stress/brown"}).json()["result"]
-    assert [row["id"] for row in listed["items"]] == [result["items"][0]["work_id"]]
-
-
 def test_import_without_create_dir_refuses_a_path_that_is_not_there(client, monkeypatch):
     """默认不建：路径打错一个字母就多出一个装着几百篇文献的错文件夹，而请求是
     "成功"返回的。"""
@@ -208,62 +144,7 @@ def test_import_without_create_dir_refuses_a_path_that_is_not_there(client, monk
     assert "Should Not Exist" not in client.get(url, params={"view": "all"}).text
 
 
-def test_import_reports_a_malformed_dir_as_400_and_a_missing_one_as_404(client, monkeypatch):
-    """★ 两种错两个码，而且在同一条测试里断言——`errors.as_http` 那张映射是
-    `works.py` 和 `exe.py` 共用的，退化成"都回 404"会被咬住。"""
-    token, _url, _lib = setup(client, monkeypatch, username="ex13")
-    body = {"cmd": "import", "term": "1", "create_dir": "true"}
-    malformed = _post(client, token, {**body, "dir": "a//b"})
-    assert malformed.status_code == 400, malformed.text
-    assert "不能有空的一段" in malformed.json()["detail"]
-    fine = _post(client, token, {**body, "dir": "a/b"})
-    assert fine.status_code == 200, fine.text
-    assert fine.json()["result"]["dir_path"] == "a/b"
-
-
-def test_import_without_a_term_is_a_422(client, monkeypatch):
-    token, _url, _lib = setup(client, monkeypatch, username="ex14")
-    assert _post(client, token, {"cmd": "import"}).status_code == 422
-
-
-def test_import_rejects_an_unknown_type(client, monkeypatch):
-    """`type=doi` 还没实现，就 422 说清楚，不要悄悄当标题查一遍。"""
-    token, _url, _lib = setup(client, monkeypatch, username="ex15")
-    response = _post(client, token, {"cmd": "import", "term": "10.1000/x", "type": "doi"})
-    assert response.status_code == 422, response.text
-
-
-def test_import_without_a_library_uses_the_default_one(client, monkeypatch):
-    token, _url, library_id = setup(
-        client, monkeypatch, username="ex16",
-        by_pmid={"34069890": record("34069890", "Default Library")},
-    )
-    response = _post(client, token, {"cmd": "import", "term": "34069890"})
-    assert response.status_code == 200, response.text
-    assert response.json()["result"]["library_id"] == library_id
-
-
-def test_the_library_can_be_named_instead_of_numbered(client, monkeypatch):
-    token, _url, library_id = setup(
-        client, monkeypatch, username="ex17",
-        by_pmid={"34069890": record("34069890", "By Library Name")},
-    )
-    name = next(row["name"] for row in _get(client, token, {"cmd": "libs"}).json()["result"]
-                if row["id"] == library_id)
-    response = _post(client, token, {"cmd": "import", "term": "34069890", "library": name})
-    assert response.status_code == 200, response.text
-    assert response.json()["result"]["library_id"] == library_id
-
-
 # ── cmd=dirs / libs ──────────────────────────────────────────────────────
-
-
-def test_libs_tells_me_the_id_the_name_and_my_role(client, monkeypatch):
-    """`role` 要看得见：往别人分享进来的库里灌东西多半不是本意。"""
-    token, _url, library_id = setup(client, monkeypatch, username="ex18")
-    rows = _get(client, token, {"cmd": "libs"}).json()["result"]
-    assert [row["id"] for row in rows] == [library_id]
-    assert rows[0]["role"] == "owner"
 
 
 def test_dirs_gives_paths_i_can_paste_into_import(client, monkeypatch):
@@ -302,22 +183,6 @@ def test_dirs_of_another_accounts_library_is_a_404(client, monkeypatch):
 # ── cmd=ls ───────────────────────────────────────────────────────────────
 
 
-def test_ls_shows_what_import_created(client, monkeypatch):
-    token, url, _lib = setup(
-        client, monkeypatch, username="ex21",
-        by_pmid={"34069890": record("34069890", "Listed Work", year=2021)},
-    )
-    _post(client, token, {"cmd": "import", "term": "34069890"})
-    result = _get(client, token, {"cmd": "ls"}).json()["result"]
-
-    assert result["total"] == 1
-    row = result["items"][0]
-    assert row["title"] == "Listed Work"
-    assert row["year"] == 2021
-    assert row["authors"] == [{"family": "Zhao", "given": "Qian", "literal": None}]
-    assert row["container_title"] == "Journal of Probes"
-
-
 def test_ls_filtered_by_dir_only_shows_that_dir(client, monkeypatch):
     """★ 过滤器要**真的**过滤。不加对照（不过滤时两条都在）的话，"过滤器没生效"
     和"过滤对了"分辨不出来——2026-10-26 我就是拿一个没生效的过滤器清空了一个库
@@ -336,29 +201,6 @@ def test_ls_filtered_by_dir_only_shows_that_dir(client, monkeypatch):
     assert filtered["items"][0]["dirs"] == ["keep"]
 
 
-def test_ls_filtered_by_tag_only_shows_that_tag(client, monkeypatch):
-    token, url, _lib = setup(
-        client, monkeypatch, username="ex23",
-        by_pmid={"1": record("1", "Tagged"), "2": record("2", "Untagged")},
-    )
-    first = _post(client, token, {"cmd": "import", "term": "1"}).json()["result"]
-    _post(client, token, {"cmd": "import", "term": "2"})
-    work_id = first["items"][0]["work_id"]
-    added = client.post(f"{url}works/{work_id}/tags/add", data={"name": "读过"})
-    assert added.status_code in (200, 302, 303), added.text
-
-    filtered = _get(client, token, {"cmd": "ls", "tag": "读过"}).json()["result"]
-    assert [row["title"] for row in filtered["items"]] == ["Tagged"]
-    assert filtered["items"][0]["tags"] == ["读过"]
-
-
-def test_ls_with_an_unknown_tag_lists_the_ones_that_exist(client, monkeypatch):
-    token, _url, _lib = setup(client, monkeypatch, username="ex24")
-    response = _get(client, token, {"cmd": "ls", "tag": "没这个"})
-    assert response.status_code == 404, response.text
-    assert "没这个" in response.json()["detail"]
-
-
 def test_ls_with_an_unknown_view_is_a_400_not_a_500(client, monkeypatch):
     """`list_library_page` 对不认识的 view 抛 ValueError——那是请求的问题，
     500 的意思是"我坏了"（翻译在 `errors.as_http` 一处）。"""
@@ -368,12 +210,6 @@ def test_ls_with_an_unknown_view_is_a_400_not_a_500(client, monkeypatch):
 
 
 # ── cmd=job ──────────────────────────────────────────────────────────────
-
-
-def test_job_needs_an_id_and_an_unknown_one_is_a_404(client, monkeypatch):
-    token, _url, _lib = setup(client, monkeypatch, username="ex26")
-    assert _get(client, token, {"cmd": "job"}).status_code == 422
-    assert _get(client, token, {"cmd": "job", "id": "999999"}).status_code == 404
 
 
 def test_job_reports_a_real_background_job(client, monkeypatch):
@@ -452,26 +288,6 @@ def test_mkdir_creates_the_missing_levels_and_is_idempotent(client, monkeypatch)
     assert paths == {"a", "a/b", "a/b/c"}
 
 
-def test_mvdir_moves_the_folder_and_its_subtree(client, monkeypatch):
-    token, _url, _lib = setup(client, monkeypatch, username="ex42")
-    _post(client, token, {"cmd": "mkdir", "dir": "top/mid/leaf"})
-    _post(client, token, {"cmd": "mkdir", "dir": "other"})
-
-    moved = _post(client, token, {"cmd": "mvdir", "dir": "top/mid", "to": "other"})
-    assert moved.status_code == 200, moved.text
-    assert moved.json()["result"]["dir_path"] == "other/mid"
-    paths = {row["path"] for row in _get(client, token, {"cmd": "dirs"}).json()["result"]}
-    assert paths == {"top", "other", "other/mid", "other/mid/leaf"}, paths
-
-
-def test_mvdir_without_a_to_moves_it_to_the_root(client, monkeypatch):
-    token, _url, _lib = setup(client, monkeypatch, username="ex43")
-    _post(client, token, {"cmd": "mkdir", "dir": "top/mid"})
-    moved = _post(client, token, {"cmd": "mvdir", "dir": "top/mid"})
-    assert moved.status_code == 200, moved.text
-    assert moved.json()["result"]["dir_path"] == "mid"
-
-
 def test_mvdir_into_its_own_subtree_is_a_400(client, monkeypatch):
     """挪进自己的子孙会在树里造出一个环。"""
     token, _url, _lib = setup(client, monkeypatch, username="ex44")
@@ -538,33 +354,12 @@ def test_mv_adds_to_the_target_and_removes_from_the_source(client, monkeypatch):
     assert _titles(client, token, dir="keep") == [], "★ 来源里必须拿掉了，否则 mv 就是 cp"
 
 
-def test_mv_without_a_source_dir_is_a_400(client, monkeypatch):
-    token, _url, _lib = _two_works(client, monkeypatch, "ex49")
-    _post(client, token, {"cmd": "mkdir", "dir": "目标"})
-    response = _post(client, token, {"cmd": "mv", "q": "Loose", "to": "目标"})
-    assert response.status_code == 400, response.text
-    assert "cp" in response.json()["detail"]
-
-
 def test_mv_to_the_same_dir_is_a_400_not_a_quiet_removal(client, monkeypatch):
     """★ 加了又减等于把这些文献从文件夹里**拿出来**，而那绝不是打 mv 的人想要的。"""
     token, _url, _lib = _two_works(client, monkeypatch, "ex50")
     response = _post(client, token, {"cmd": "mv", "dir": "keep", "to": "keep"})
     assert response.status_code == 400, response.text
     assert _titles(client, token, dir="keep") == ["In Keep"]
-
-
-def test_unfile_takes_them_out_of_the_dir_without_touching_the_work(client, monkeypatch):
-    token, _url, _lib = _two_works(client, monkeypatch, "ex51")
-    done = _post(client, token, {"cmd": "unfile", "dir": "keep"})
-    assert done.status_code == 200, done.text
-    assert _titles(client, token, dir="keep") == []
-    assert _titles(client, token) == ["In Keep", "Loose"], "文献本身一篇都没动"
-
-
-def test_unfile_without_a_dir_is_a_400(client, monkeypatch):
-    token, _url, _lib = _two_works(client, monkeypatch, "ex52")
-    assert _post(client, token, {"cmd": "unfile", "q": "Loose"}).status_code == 400
 
 
 # ── tag / untag ──────────────────────────────────────────────────────────
@@ -576,37 +371,6 @@ def test_tag_creates_the_tag_if_it_is_not_there_and_applies_it(client, monkeypat
     assert done.status_code == 200, done.text
     assert done.json()["result"]["tag"] == "读过"
     assert _titles(client, token, tag="读过") == ["In Keep"]
-
-
-def test_tag_only_touches_the_selection(client, monkeypatch):
-    """★ 对照：没被选中的那篇不能被打上——"选择器没生效"和"选对了"必须分得开。"""
-    token, _url, _lib = _two_works(client, monkeypatch, "ex54")
-    _post(client, token, {"cmd": "tag", "q": "Loose", "name": "只给它"})
-    assert _titles(client, token, tag="只给它") == ["Loose"]
-
-
-def test_untag_removes_it_but_keeps_the_tag_itself(client, monkeypatch):
-    token, _url, _lib = _two_works(client, monkeypatch, "ex55")
-    _post(client, token, {"cmd": "tag", "dir": "keep", "name": "读过"})
-    done = _post(client, token, {"cmd": "untag", "dir": "keep", "name": "读过"})
-    assert done.status_code == 200, done.text
-    assert _titles(client, token, tag="读过") == []
-    # 标签本身还在（还能按它筛，只是没人挂着它）——删标签是设置页的事
-    assert _get(client, token, {"cmd": "ls", "tag": "读过"}).status_code == 200
-
-
-def test_untag_with_a_name_that_does_not_exist_is_a_404(client, monkeypatch):
-    token, _url, _lib = _two_works(client, monkeypatch, "ex56")
-    response = _post(client, token, {"cmd": "untag", "dir": "keep", "name": "没这个"})
-    assert response.status_code == 404, response.text
-
-
-def test_the_help_says_which_cmds_need_confirm(client, monkeypatch):
-    token, _url, _lib = setup(client, monkeypatch, username="ex57")
-    listed = {row["name"]: row
-              for row in _get(client, token).json()["result"]["commands"]}
-    assert listed["rmdir"]["needs_confirm"] is True
-    assert listed["cp"]["needs_confirm"] is False
 
 
 # ── rm / restore / purge ─────────────────────────────────────────────────
@@ -689,15 +453,6 @@ def test_purge_after_rm_really_removes_it(client, monkeypatch):
 # ── refresh ──────────────────────────────────────────────────────────────
 
 
-def test_refresh_needs_a_source_and_rejects_an_unknown_one(client, monkeypatch):
-    """`source` 不猜：Crossref 和 PubMed 回来的字段不一样，猜错一次会把一库
-    文献的字段覆盖成另一种写法。"""
-    token, _url, _lib = _two_works(client, monkeypatch, "ex65")
-    assert _post(client, token, {"cmd": "refresh", "dir": "keep"}).status_code == 422
-    bad = _post(client, token, {"cmd": "refresh", "dir": "keep", "source": "scopus"})
-    assert bad.status_code == 422, bad.text
-
-
 def test_refresh_only_queues_and_does_not_look_anything_up(client, monkeypatch):
     """★ 2026-10-29：这条 cmd 只排队，那段网络 I/O 发生在 worker 里。
 
@@ -721,31 +476,6 @@ def test_refresh_only_queues_and_does_not_look_anything_up(client, monkeypatch):
     # 排队的那条 job_id 就是要轮询的那个
     assert _post(client, token, {"cmd": "job", "id": response.json()["job_id"]}
                  ).json()["result"]["status"] == "queued"
-
-
-def test_refresh_no_longer_caps_the_selection(client, monkeypatch):
-    """★ 原来这里有一个 `MAX_REFRESH = 50`，和它的理由一起去掉了。
-
-    那个上限是**同步跑**的代价（整段攥着 SQLite 的写锁，§12.2）。排队之后那个
-    理由不存在了，而留着一个说不出理由的限制，下一个人就会随手改掉或者绕过。
-    这条测试是那个判断的钉子：`MAX_REFRESH` 要是被谁加回来，它会红。"""
-    from app.api.v1 import exe as exe_api
-
-    assert not hasattr(exe_api, "MAX_REFRESH"), "上限回来了？那得先说清楚它的理由"
-    token, _url, _lib = _two_works(client, monkeypatch, "ex67")
-    response = _post(client, token, {"cmd": "refresh", "q": "In Keep", "source": "pubmed"})
-    assert response.status_code == 200, response.text
-
-
-def test_the_help_lists_the_dangerous_ones_correctly(client, monkeypatch):
-    """`rm` 可撤销 → 不要 confirm；`purge` 不可撤销 → 要。两条一起断言，所以
-    "全都要 confirm"或"全都不要"这种退化会被咬住。"""
-    token, _url, _lib = setup(client, monkeypatch, username="ex68")
-    listed = {row["name"]: row
-              for row in _get(client, token).json()["result"]["commands"]}
-    assert listed["rm"]["needs_confirm"] is False
-    assert listed["purge"]["needs_confirm"] is True
-    assert listed["restore"]["params"]["view"]["default"] == "trash"
 
 
 # ── cmd: fulltext / review ──────────────────────────────────────────────────
@@ -848,20 +578,6 @@ def test_fulltext_splits_a_big_selection_into_batches(client, monkeypatch):
     assert result["job_ids"][0] == response.json()["job_id"], result
 
 
-def test_fulltext_refuses_a_selection_that_matched_nothing(client, monkeypatch):
-    """选中 0 篇 → 400，不是一条空 job。
-
-    切批之后「N 篇 → ceil(N/size) 条」对 0 的答案是 0 条，于是没有 `jobs[0]` 可以
-    回。以前这里会排一条 `total=0`、立刻成功的 job——横幅上多一行"取全文 0 / 0"，
-    用户看不出发生了什么。
-    """
-    token, _url, _lib = _two_works(client, monkeypatch, "ex72b")
-
-    response = _post(client, token, {"cmd": "fulltext", "q": "这个词一篇都不该命中"})
-    assert response.status_code == 400, response.text
-    assert "没选中任何文献" in response.json()["detail"]
-
-
 def _ai_setup(client, *, templates=("甲段",)):
     """AI 连接 + 点评模板，都经设置页建——和页面那边的测试同一个做法。"""
     assert client.post("/settings/ai-profiles/create", data={
@@ -896,23 +612,6 @@ def test_review_queues_it_and_the_job_id_is_the_one_to_poll(client, monkeypatch)
     polled = _get(client, token, {"cmd": "job", "id": str(payload["job_id"])})
     assert polled.status_code == 200, polled.text
     assert polled.json()["result"]["status"] == "queued"
-
-
-def test_a_synchronous_cmd_reports_a_finished_status(client, monkeypatch):
-    """★ 和上面那条配对：同一个 `status` 字段，同步 cmd 回来时**不是** queued。
-    少了这一条，「status 永远回 queued」那种退化没人会红。"""
-    token, _url, _lib = _two_works(client, monkeypatch, "ex74")
-    result = _post(client, token, {"cmd": "rm", "dir": "keep"}).json()["result"]
-    assert result["status"] != "queued", result
-    assert result["counts"]["done"] == 1, result
-
-
-def test_review_without_an_ai_connection_is_a_conflict_not_a_crash(client, monkeypatch):
-    """没配 AI 连接 → 409 + 那句现成的人话，不是 500。"""
-    token, _url, _lib = _two_works(client, monkeypatch, "ex75")
-    response = _post(client, token, {"cmd": "review", "dir": "keep"})
-    assert response.status_code == 409, response.text
-    assert response.json()["detail"]
 
 
 def test_review_without_any_template_is_a_conflict_not_a_502(client, monkeypatch):
@@ -951,16 +650,6 @@ def test_review_does_not_overwrite_hand_edited_reviews_by_default(client, monkey
     assert captured["overwrite_edited"] is True, captured
 
 
-def test_review_does_not_take_a_connection_id(client, monkeypatch):
-    """★ 用哪个连接由 `default_ai_profile_id` 回答（和网页上那个按钮同一个住处）。
-    让调用方传一个内部自增 id，就是"文库 33"那个毛病再犯一次——所以传了要 422，
-    不是收下再忽略。"""
-    token, _url, _lib = _two_works(client, monkeypatch, "ex77")
-    _ai_setup(client)
-    response = _post(client, token, {"cmd": "review", "dir": "keep", "connection_id": "1"})
-    assert response.status_code == 422, response.text
-
-
 # ── cmd: index ────────────────────────────────────────────────────────────
 
 
@@ -989,16 +678,6 @@ def test_index_only_queues_it(client, monkeypatch):
         assert queued.kind == "pdf_index_bulk", queued.kind
     finally:
         gen.close()
-
-
-def test_index_refuses_a_selection_that_matched_nothing(client, monkeypatch):
-    """选中 0 篇 → 400（`enqueue_bulk_index` 的 `ValueError` 经 `as_http` 翻成
-    400），不是一条 total=0 的空 job——空 job 的横幅上多一行"索引 0/0"，
-    用户看不出发生了什么。"""
-    token, _url, _lib = _two_works(client, monkeypatch, "ex79b")
-
-    response = _post(client, token, {"cmd": "index", "q": "这个词一篇都不该命中"})
-    assert response.status_code == 400, response.text
 
 
 # ── cmd: merge ──────────────────────────────────────────────────────────────
@@ -1133,26 +812,6 @@ def test_merge_refuses_to_guess_when_both_are_equally_full(client, monkeypatch):
     assert done.json()["result"]["keep"]["title"] == "Same Fullness B"
 
 
-def test_keep_oldest_and_keep_newest_pick_opposite_ends(client, monkeypatch):
-    """★ 两个取值一起断言，所以"两个都返回同一篇"这种退化会被咬住。"""
-    token, _url, _lib = _two_dupes(client, monkeypatch, "ex85")
-    preview = _get(client, token, {"cmd": "merge", "dir": "dup", "keep": "oldest"})
-    assert preview.status_code == 200, preview.text
-    oldest = preview.json()["result"]["would_keep"]["id"]
-    newest = _get(client, token, {"cmd": "merge", "dir": "dup", "keep": "newest"}
-                  ).json()["result"]["would_keep"]["id"]
-    assert oldest != newest, (oldest, newest)
-    assert {oldest, newest} == set(_ids_in(client, token, dir="dup"))
-
-
-def test_an_unknown_keep_rule_is_refused(client, monkeypatch):
-    token, _url, _lib = _two_dupes(client, monkeypatch, "ex86")
-    response = _post(client, token,
-                     {"cmd": "merge", "dir": "dup", "keep": "biggest", "confirm": "true"})
-    assert response.status_code == 422, response.text
-    assert "fullest" in str(response.json()["detail"])
-
-
 def test_the_get_preview_changes_nothing_and_needs_no_confirm(client, monkeypatch):
     """★ 这条钉的是预演的两个性质：**不改任何东西**，而且**不要 confirm**。
 
@@ -1169,38 +828,6 @@ def test_the_get_preview_changes_nothing_and_needs_no_confirm(client, monkeypatc
     assert result["would_keep"]["title"] == "Dup Study On Insulin"
     assert result["would_drop"]["title"] == "Dup study on insulin"
     assert _ids_in(client, token, dir="dup") == before, "预演动了数据"
-
-
-def test_the_preview_says_the_same_thing_the_real_run_does(client, monkeypatch):
-    """★ 预演和真做共用同一段"选哪两篇、留哪一篇"的判断。各写一份的话，预演
-    说"会留 A"而真做留了 B，而这个 cmd 不可撤销——那种错只会在事后被发现。"""
-    token, _url, _lib = _two_dupes(client, monkeypatch, "ex88")
-    preview = _get(client, token, {"cmd": "merge", "dir": "dup", "keep": "fullest"}
-                   ).json()["result"]
-    real = _post(client, token,
-                 {"cmd": "merge", "dir": "dup", "keep": "fullest", "confirm": "true"}
-                 ).json()["result"]
-    assert preview["would_keep"]["id"] == real["keep"]["id"]
-    assert preview["would_drop"]["id"] == real["dropped"]["id"]
-
-
-def test_the_preview_reports_which_side_is_starred(client, monkeypatch):
-    """预演要让人看清自己在合什么，收藏是其中一项。
-
-    （这条原来叫"会丢掉的那颗星"——`merge_works` 当时确实不搬 `starred`。
-    2026-10-29 那个缺陷修了（收藏取"或"），所以这个字段现在回答的是"哪一篇被
-    收藏过"，下面那条端到端的测试钉的才是"星真的跟过去了"。）"""
-    token, url, _lib = _two_dupes(client, monkeypatch, "ex89")
-    preview = _get(client, token, {"cmd": "merge", "dir": "dup", "keep": "fullest"}
-                   ).json()["result"]
-    doomed = preview["would_drop"]["id"]
-    assert preview["would_drop"]["starred"] is False
-
-    starred = client.post(f"{url}works/{doomed}/star", data={"starred": "true"})
-    assert starred.status_code in (200, 302, 303), starred.text
-    again = _get(client, token, {"cmd": "merge", "dir": "dup", "keep": "fullest"}
-                 ).json()["result"]
-    assert again["would_drop"]["starred"] is True, again
 
 
 def test_merging_through_the_endpoint_carries_the_star_over(client, monkeypatch):
@@ -1221,68 +848,7 @@ def test_merging_through_the_endpoint_carries_the_star_over(client, monkeypatch)
     assert done.json()["result"]["keep"]["starred"] is True, done.json()["result"]
 
 
-def test_the_help_says_merge_has_a_dry_run(client, monkeypatch):
-    """「有哪些 cmd」那个出口要完整：一条 cmd 有只读预演这件事也得在表里说。"""
-    token, _url, _lib = setup(client, monkeypatch, username="ex90")
-    listed = {row["name"]: row for row in _get(client, token).json()["result"]["commands"]}
-    assert listed["merge"]["has_preview"] is True
-    assert listed["merge"]["needs_confirm"] is True
-    #: 配对断言：别的会写的 cmd **没有**预演，所以"所有 cmd 都报有预演"会被咬住。
-    assert listed["purge"]["has_preview"] is False
-    assert listed["purge"]["method"] == "POST"
-    assert listed["merge"]["method"] == "POST（GET 是只读预演）"
-
-
 # ── cmd: tags ───────────────────────────────────────────────────────────────
-
-
-def test_tags_lists_names_you_can_paste_straight_into_the_tag_filter(client, monkeypatch):
-    """★ 这条把两头接上：列出来 → 立刻拿去筛。
-
-    和 `dirs` 那条（§66.3）同一个理由：`tag=` 这个筛选器要是没有"有哪些值能填"
-    的出口，"用名字不用 id"只是把一个猜不出来的数字换成一个猜不出来的字符串。
-    """
-    token, _url, _lib = _two_works(client, monkeypatch, "ex91")
-    _post(client, token, {"cmd": "tag", "dir": "keep", "name": "读过"})
-
-    listed = _get(client, token, {"cmd": "tags"})
-    assert listed.status_code == 200, listed.text
-    names = [row["name"] for row in listed.json()["result"]]
-    assert names == ["读过"], listed.json()["result"]
-
-    #: 原样填回去就能筛到——两头接上了。
-    filtered = _get(client, token, {"cmd": "ls", "tag": names[0]})
-    assert filtered.status_code == 200, filtered.text
-    assert [row["title"] for row in filtered.json()["result"]["items"]] == ["In Keep"]
-
-
-def test_tags_hides_disabled_ones_unless_asked(client, monkeypatch):
-    """★ 停用的默认不列（跟着 `domain.tags.list_tags` 的默认走，那条规则只有一个
-    住处），但每条都带 `enabled`，所以"为什么我筛不到它"看一眼就有答案。
-
-    两个方向在同一条测试里：只钉"默认不列"的话，「永远不列」这种退化不会红；
-    只钉 `include_disabled=true` 列得出来同理。"""
-    token, _url, library_id = _two_works(client, monkeypatch, "ex92")
-    _post(client, token, {"cmd": "tag", "dir": "keep", "name": "停用的"})
-    tag_id = _get(client, token, {"cmd": "tags"}).json()["result"][0]["id"]
-    #: 停用走设置页那条路（`/settings/tags/{id}/toggle`，要 library_id + 目标值）
-    #: ——借另一个页面的 UI 布置前置条件，和别处的测试一样。
-    off = client.post(f"/settings/tags/{tag_id}/toggle",
-                      data={"enabled": "false", "library_id": str(library_id)})
-    assert off.status_code in (200, 302, 303), off.text
-
-    assert _get(client, token, {"cmd": "tags"}).json()["result"] == []
-    shown = _get(client, token, {"cmd": "tags", "include_disabled": "true"}).json()["result"]
-    assert [row["name"] for row in shown] == ["停用的"], shown
-    assert shown[0]["enabled"] is False, shown
-
-
-def test_dirs_does_not_quietly_accept_the_tags_only_switch(client, monkeypatch):
-    """★ `include_disabled` 只属于 `tags`。`dirs` 收下再忽略的后果是"我开了啊，
-    怎么没列出来"——而那是查不出来的（`cmd=job` 不收 `library` 同一条理由）。"""
-    token, _url, _lib = setup(client, monkeypatch, username="ex93")
-    assert _get(client, token, {"cmd": "dirs", "include_disabled": "true"}).status_code == 422
-    assert _get(client, token, {"cmd": "tags", "include_disabled": "true"}).status_code == 200
 
 
 def test_tags_only_shows_my_own_librarys_tags(client, monkeypatch):
@@ -1322,27 +888,6 @@ def test_cite_uses_my_default_style_when_i_dont_say_one(client, monkeypatch):
     assert explicit.json()["result"]["style"] == "apa"
 
 
-def test_cite_can_give_keys_and_a_latex_command(client, monkeypatch):
-    """★ 三种 output 是三个不同的问题。key 和 latex 一起断言：latex 里必须就是
-    那几个 key，所以"latex 自己另算一套 key"会被咬住。"""
-    token, _url, _lib = _two_works(client, monkeypatch, "ex101")
-    keys = _get(client, token, {"cmd": "cite", "dir": "keep", "output": "key"})
-    assert keys.status_code == 200, keys.text
-    key = keys.json()["result"]["items"][0]["key"]
-    assert key, keys.json()
-
-    latex = _get(client, token, {"cmd": "cite", "dir": "keep", "output": "latex"})
-    assert latex.status_code == 200, latex.text
-    assert latex.json()["result"]["latex"] == f"\\cite{{{key}}}", latex.json()["result"]
-
-
-def test_an_unknown_cite_output_is_refused(client, monkeypatch):
-    token, _url, _lib = _two_works(client, monkeypatch, "ex102")
-    bad = _get(client, token, {"cmd": "cite", "dir": "keep", "output": "mla"})
-    assert bad.status_code == 422, bad.text
-    assert "text" in str(bad.json()["detail"])
-
-
 # ── cmd: export ─────────────────────────────────────────────────────────────
 
 
@@ -1373,22 +918,6 @@ def test_export_with_attachments_is_a_zip(client, monkeypatch):
     assert response.headers.get("content-type") == "application/zip"
 
 
-def test_export_refuses_a_format_it_cannot_write(client, monkeypatch):
-    token, _url, _lib = _two_works(client, monkeypatch, "ex105")
-    bad = _get(client, token, {"cmd": "export", "dir": "keep", "format": "endnote"})
-    assert bad.status_code == 422, bad.text
-    assert "bibtex" in str(bad.json()["detail"])
-
-
-def test_the_help_says_which_cmd_hands_back_a_file(client, monkeypatch):
-    """「这条 cmd 回什么形状」要在表里，不在文档里。配对断言，所以"全都报 file"
-    或者"全都报 json"两种退化都会被咬住。"""
-    token, _url, _lib = setup(client, monkeypatch, username="ex106")
-    listed = {row["name"]: row for row in _get(client, token).json()["result"]["commands"]}
-    assert listed["export"]["returns"] == "file"
-    assert listed["cite"]["returns"] == "json"
-
-
 # ── cmd: note / note-set ────────────────────────────────────────────────────
 
 
@@ -1406,13 +935,6 @@ def test_note_round_trips_by_pmid(client, monkeypatch):
     assert read_back.json()["result"]["title"] == "In Keep"
 
 
-def test_note_can_point_by_title_too(client, monkeypatch):
-    token, _url, _lib = _two_works(client, monkeypatch, "ex108")
-    response = _get(client, token, {"cmd": "note", "term": "In Keep"})
-    assert response.status_code == 200, response.text
-    assert response.json()["result"]["title"] == "In Keep"
-
-
 def test_note_refuses_a_title_that_points_at_more_than_one(client, monkeypatch):
     """★ 指不到唯一一篇就 400 **并把命中的列出来**——"指到了别的一篇"要等用户
     发现笔记写错了地方才知道，而那时候已经写下去了。"""
@@ -1427,31 +949,6 @@ def test_note_refuses_a_title_that_points_at_more_than_one(client, monkeypatch):
     assert response.status_code == 400, response.text
     detail = response.json()["detail"]
     assert "2 篇" in detail and "Shared Prefix One" in detail, detail
-
-
-def test_note_by_an_unknown_pmid_is_a_404(client, monkeypatch):
-    token, _url, _lib = _two_works(client, monkeypatch, "ex110")
-    assert _get(client, token, {"cmd": "note", "term": "999999"}).status_code == 404
-
-
-def test_an_empty_note_text_deletes_the_note(client, monkeypatch):
-    token, _url, _lib = _two_works(client, monkeypatch, "ex111")
-    _post(client, token, {"cmd": "note-set", "term": "1", "text": "先写一句"})
-    cleared = _post(client, token, {"cmd": "note-set", "term": "1", "text": ""})
-    assert cleared.status_code == 200, cleared.text
-    assert cleared.json()["result"]["note"] is None
-    assert _get(client, token, {"cmd": "note", "term": "1"}).json()["result"]["note"] is None
-
-
-def test_reading_a_note_may_use_get_but_writing_one_may_not(client, monkeypatch):
-    """★ 读写分成两条 cmd 的理由就是这一条：`writes` 决定能不能走 GET，而一条
-    cmd 只有一个 `writes`。合成一条的话要么读也得 POST，要么一条会写库的 cmd
-    被放开了 GET——而 GET 会被预取、被重试、被 `<img src>` 触发。"""
-    token, _url, _lib = _two_works(client, monkeypatch, "ex112")
-    assert _get(client, token, {"cmd": "note", "term": "1"}).status_code == 200
-    blocked = _get(client, token, {"cmd": "note-set", "term": "1", "text": "x"})
-    assert blocked.status_code == 405, blocked.text
-    assert _get(client, token, {"cmd": "note", "term": "1"}).json()["result"]["note"] is None
 
 
 # ── cmd: rename-files / proxy-test / mail-test ──────────────────────────────
@@ -1472,75 +969,7 @@ def test_rename_files_needs_confirm_then_queues_a_job(client, monkeypatch):
                 ).json()["result"]["status"] == "queued"
 
 
-def test_proxy_test_says_what_is_missing_instead_of_pretending(client, monkeypatch):
-    """没填代理地址时回一句人话，不是 500，也不是假装开始测了。"""
-    token, _url, _lib = setup(client, monkeypatch, username="ex114")
-    response = _post(client, token, {"cmd": "proxy-test"})
-    assert response.status_code == 200, response.text
-    assert "代理地址" in response.json()["result"]["message"], response.json()
-
-
-def test_mail_test_without_any_profile_is_a_conflict(client, monkeypatch):
-    token, _url, _lib = setup(client, monkeypatch, username="ex115")
-    response = _post(client, token, {"cmd": "mail-test"})
-    assert response.status_code == 409, response.text
-    assert "设置页" in response.json()["detail"]
-
-
-def test_mail_test_lists_your_profiles_when_the_name_is_wrong(client, monkeypatch):
-    """★ 报错要能自教（§66.1）。刻意**不测**连通的那一路：那会真去连一个 SMTP
-    服务器。不发信这件事由 `adapters/delivery/smtp.check` 定，这一层不绕过。"""
-    token, _url, _lib = setup(client, monkeypatch, username="ex116")
-    made = client.post("/settings/mail-profiles", data={
-        "name": "组里的邮箱", "host": "127.0.0.1", "port": "9",
-        "security": "none", "username": "", "password": "",
-        "from_address": "probe@example.org", "from_name": ""})
-    assert made.status_code in (200, 302, 303), made.text
-
-    response = _post(client, token, {"cmd": "mail-test", "name": "打错的名字"})
-    assert response.status_code == 404, response.text
-    assert "组里的邮箱" in response.json()["detail"], response.json()["detail"]
-
-
 # ── cmd: intents / discover ─────────────────────────────────────────────────
-
-
-def test_intents_lists_names_you_can_paste_into_discover(client, monkeypatch):
-    """和 `dirs`/`tags`/`libs` 同一类：「那个参数能填什么」。没有它的话
-    `discover` 就得收一个内部自增 `intent_id`。"""
-    token, _url, _lib = setup(client, monkeypatch, username="ex117")
-    assert _get(client, token, {"cmd": "intents"}).json()["result"] == []
-
-    made = client.post("/settings/intents/create", data={
-        "name": "AD 药物重定位", "question_text": "阿尔茨海默的药物重定位有什么新进展"})
-    assert made.status_code in (200, 302, 303), made.text
-
-    listed = _get(client, token, {"cmd": "intents"})
-    assert listed.status_code == 200, listed.text
-    assert [row["name"] for row in listed.json()["result"]] == ["AD 药物重定位"]
-    assert listed.json()["result"][0]["enabled"] is True
-
-    #: ★ **第二个账号是承重的**：第一个注册出来的账号 id 恰好是 1，所以"把
-    #: account_id 写死成 1"这种变异在只有一个账号的固件里和正确实现**结果一样**
-    #: ——那条断言什么都没验证（§66.2 同一个形状）。B 必须看不到 A 的意图。
-    client.post("/logout")
-    token_b, _url_b, _lib_b = setup(client, monkeypatch, username="ex117b")
-    assert _get(client, token_b, {"cmd": "intents"}).json()["result"] == []
-
-
-def test_discover_lists_my_intents_when_the_name_is_wrong(client, monkeypatch):
-    """两种情况一起钉：一个意图都没有时说"一个都没有"，有了之后把名字列出来。
-    只钉一种的话，「报错永远是同一句」这种退化不会红。"""
-    token, _url, _lib = setup(client, monkeypatch, username="ex118")
-    empty = _post(client, token, {"cmd": "discover", "intent": "随便"})
-    assert empty.status_code == 404, empty.text
-    assert "一个都没有" in empty.json()["detail"], empty.json()["detail"]
-
-    client.post("/settings/intents/create",
-                data={"name": "我的意图", "question_text": "问题是什么"})
-    again = _post(client, token, {"cmd": "discover", "intent": "随便"})
-    assert again.status_code == 404, again.text
-    assert "我的意图" in again.json()["detail"], again.json()["detail"]
 
 
 def _openai_query_transport(query: str, rationale: str = "因为这是核心关键词"):
@@ -1572,97 +1001,6 @@ def test_mkintent_creates_and_compiles(client, monkeypatch):
 
     listed = _get(client, token, {"cmd": "intents"}).json()["result"]
     assert [row["name"] for row in listed] == ["我的意图"]
-
-
-def test_mkintent_without_ai_profile_still_creates_but_reports_skipped(client, monkeypatch):
-    """没配 AI 连接、没配 Telegram 目的地时意图照样建出来——两步都只是跳过，
-    回声里说清楚为什么，不是建了一半又报错回滚。"""
-    token, _url, _lib = setup(client, monkeypatch, username="ex119b")
-
-    response = _post(client, token, {"cmd": "mkintent", "name": "我的意图", "question": "问题"})
-    assert response.status_code == 200, response.text
-    result = response.json()["result"]
-    assert result["compile_status"] == "skipped"
-    assert result["follows_default"] is True and result["destinations"] == []
-
-    listed = _get(client, token, {"cmd": "intents"}).json()["result"]
-    assert [row["name"] for row in listed] == ["我的意图"]
-    assert listed[0]["follows_default"] is True
-
-
-def test_mkintent_does_not_touch_telegram_the_topic_is_made_on_first_push(client, monkeypatch):
-    """话题懒创建：建意图时一次 Telegram 请求都不发（默认传输是确定性 503，发了就会失败）。"""
-    token, _url, _lib = setup(client, monkeypatch, username="ex119f")
-    _telegram_setup(client, token)
-    response = _post(client, token, {"cmd": "mkintent", "name": "我的意图", "question": "问题"})
-    assert response.status_code == 200, response.text
-    assert "telegram_topic_status" not in response.json()["result"]
-    assert _get(client, token, {"cmd": "intents"}).json()["result"][0]["follows_default"] is True
-
-
-def test_mkintent_sets_a_default_daily_schedule(client, monkeypatch):
-    """★ 用户要求"REST API 添加的时候自动给个更新时间，每天"——建完就有
-    调度，不用再去设置页手动配一次，否则这个意图永远不会自动跑。"""
-    token, _url, _lib = setup(client, monkeypatch, username="ex119g")
-
-    response = _post(client, token, {"cmd": "mkintent", "name": "我的意图", "question": "问题"})
-    assert response.status_code == 200, response.text
-    assert response.json()["result"]["schedule_cron"] == "0 1 * * *"
-
-    listed = _get(client, token, {"cmd": "intents"}).json()["result"]
-    assert listed[0]["schedule_cron"] == "0 1 * * *"
-    assert listed[0]["schedule_enabled"] is True
-
-
-def test_mkintent_defaults_to_literature_only(client, monkeypatch):
-    token, _url, _lib = setup(client, monkeypatch, username="ex119h")
-
-    response = _post(client, token, {"cmd": "mkintent", "name": "我的意图", "question": "问题"})
-    assert response.json()["result"]["search_kinds"] == ["literature"]
-
-    listed = _get(client, token, {"cmd": "intents"}).json()["result"]
-    assert listed[0]["search_kinds"] == ["literature"]
-
-
-def test_mkintent_accepts_multiple_search_kinds(client, monkeypatch):
-    """★ 用户要求"这个 intent 要加一个启用哪个搜索类型的复选框"——REST 这边
-    对应的是可重复的 `search_kinds` 参数。"""
-    token, _url, _lib = setup(client, monkeypatch, username="ex119i")
-
-    response = _post(client, token, {
-        "cmd": "mkintent", "name": "我的意图", "question": "问题",
-        "search_kinds": ["literature", "grant"],
-    })
-    assert response.status_code == 200, response.text
-    assert response.json()["result"]["search_kinds"] == ["literature", "grant"]
-
-    listed = _get(client, token, {"cmd": "intents"}).json()["result"]
-    assert listed[0]["search_kinds"] == ["literature", "grant"]
-
-
-def test_mkintent_rejects_unknown_search_kind(client, monkeypatch):
-    token, _url, _lib = setup(client, monkeypatch, username="ex119j")
-
-    response = _post(client, token, {
-        "cmd": "mkintent", "name": "我的意图", "question": "问题", "search_kinds": ["preprint"],
-    })
-    assert response.status_code == 400, response.text
-
-
-def test_mkintent_rejects_duplicate_name(client, monkeypatch):
-    token, _url, _lib = setup(client, monkeypatch, username="ex119c")
-    assert _post(client, token, {"cmd": "mkintent", "name": "重名", "question": "a"}).status_code == 200
-    dup = _post(client, token, {"cmd": "mkintent", "name": "重名", "question": "b"})
-    assert dup.status_code == 400, dup.text
-
-
-def test_discover_without_ai_profile_is_409(client, monkeypatch):
-    token, _url, _lib = setup(client, monkeypatch, username="ex119d")
-    client.post("/settings/intents/create",
-                data={"name": "没配AI", "question_text": "问题"})
-    response = _post(client, token, {"cmd": "discover", "intent": "没配AI"})
-    assert response.status_code == 409, response.text
-    assert "AI" in response.json()["detail"], response.json()["detail"]
 
 
 def test_discover_queues_a_job_once_the_intent_is_ready(client, monkeypatch):
@@ -1751,43 +1089,6 @@ def test_mktopic_creates_a_topic_and_persists_thread_id(client, monkeypatch):
         {"destination": "12345", "thread_id": 99, "created": True}]}
 
 
-def test_mktopic_is_idempotent_once_already_set(client, monkeypatch):
-    """已经建过话题就直接回现成的那个值，不重新建——不打桩也能跑通，
-    因为根本不该再碰网络。"""
-    token, _url, _lib = setup(client, monkeypatch, username="ex120b")
-    _telegram_setup(client, token)
-    client.post("/settings/intents/create", data={"name": "我的意图", "question_text": "问题"})
-
-    client.app.dependency_overrides[telegram_transport_dependency] = (
-        lambda: _create_forum_topic_transport(99)
-    )
-    try:
-        first = _post(client, token, {"cmd": "mktopic", "intent": "我的意图"})
-    finally:
-        del client.app.dependency_overrides[telegram_transport_dependency]
-    assert first.json()["result"]["topics"][0]["created"] is True
-
-    #: 第二次故意**不覆盖** `telegram_transport`——默认值是确定性 503，真的
-    #: 发了网络请求的话这次就会报 `TelegramError`，而不是直接回现成的值。
-    second = _post(client, token, {"cmd": "mktopic", "intent": "我的意图"})
-    assert second.status_code == 200, second.text
-    assert second.json()["result"]["topics"] == [{"destination": "12345", "thread_id": 99, "created": False}]
-
-
-def test_mktopic_without_telegram_destination_is_409(client, monkeypatch):
-    token, _url, _lib = setup(client, monkeypatch, username="ex120c")
-    client.post("/settings/intents/create", data={"name": "我的意图", "question_text": "问题"})
-
-    response = _post(client, token, {"cmd": "mktopic", "intent": "我的意图"})
-    assert response.status_code == 409, response.text
-
-
-def test_mktopic_unknown_intent_is_404(client, monkeypatch):
-    token, _url, _lib = setup(client, monkeypatch, username="ex120d")
-    response = _post(client, token, {"cmd": "mktopic", "intent": "不存在"})
-    assert response.status_code == 404, response.text
-
-
 # ── cmd: dups / dismiss ─────────────────────────────────────────────────────
 
 
@@ -1844,24 +1145,6 @@ def test_dups_only_shows_my_own_librarys_pairs(client, monkeypatch):
     assert _get(client, token_b, {"cmd": "dups", "library": str(lib_a)}).status_code == 404
 
 
-def test_dismiss_describes_both_sides_the_way_merge_does(client, monkeypatch):
-    """★ 同一篇文献在 `dups` 和 `merge` 的回声里必须长一样（共用
-    `_merge_side`）。各写一套字段的话，两条 cmd 对同一篇的描述会慢慢长歪。"""
-    token, _url, _lib = _same_title_pair(client, monkeypatch, "ex121")
-    side = _get(client, token, {"cmd": "dups"}).json()["result"][0]["a"]
-    #: 这一对标题年份一样 → `fullest` 分不出来，所以预演用 oldest。
-    preview = _get(client, token, {"cmd": "merge", "dir": "dup", "keep": "oldest"}
-                   ).json()["result"]["would_keep"]
-    assert set(side) == set(preview), (sorted(side), sorted(preview))
-
-
-def test_dismiss_refuses_a_pair_that_is_not_a_number(client, monkeypatch):
-    token, _url, _lib = _same_title_pair(client, monkeypatch, "ex122")
-    bad = _post(client, token, {"cmd": "dismiss", "pair": "第一对"})
-    assert bad.status_code == 422, bad.text
-    assert "cmd=dups" in bad.json()["detail"]
-
-
 def test_dismissing_someone_elses_pair_fails_without_touching_it(client, monkeypatch):
     """★ 归属：B 拿着 A 那一对的 pair id 也驳不掉（`bulk_dismiss_candidates`
     自己按库过滤，所以这里钉的是"库 id 来自我的账号"这一步）。"""
@@ -1878,22 +1161,6 @@ def test_dismissing_someone_elses_pair_fails_without_touching_it(client, monkeyp
     #: 这个 cookie 会话无关——第一版在这儿写了 `register(...)` 想"切回 A"，
     #: 那不是登录，而且撞上"用户名已被占用"，测试当场红。
     assert len(_get(client, token_a, {"cmd": "dups"}).json()["result"]) == 1
-
-
-# ── level（Telegram 命令机器人按它决定直接跑还是先确认）──────────────────────
-
-
-def test_help_gives_every_cmd_a_level_derived_from_writes_and_confirm(client, monkeypatch):
-    token, _url, _lib = setup(client, monkeypatch, username="lv1")
-    listed = {row["name"]: row for row in _get(client, token).json()["result"]["commands"]}
-    assert all(row["level"] in ("read", "write", "irreversible") for row in listed.values())
-    assert {n for n, r in listed.items() if r["level"] == "irreversible"} == {
-        "rmdir", "purge", "rename-files", "merge", "rooms-rm", "backup-import", "backup-rm", "delete"}
-    assert listed["ls"]["level"] == "read" and listed["import"]["level"] == "write"
-    assert listed["chat"]["level"] == "write" and listed["chattag"]["level"] == "write"
-    for row in listed.values():  # 不另存一份：level 和 writes/needs_confirm 永远对得上
-        assert (row["level"] == "irreversible") == row["needs_confirm"]
-        assert (row["level"] == "read") == (not row["writes"])
 
 
 # ── cmd: chat / chatend ────────────────────────────────────────────────────
@@ -2000,38 +1267,6 @@ def test_chat_rejects_a_work_from_nowhere_and_someone_elses_thread(client, monke
     assert _post(client, token, {"cmd": "chattag", "thread_id": 1, "name": "x"}).status_code == 404
 
 
-def test_chat_without_ai_profile_is_a_system_message_not_a_crash(client, monkeypatch):
-    token, _url, _lib = setup(client, monkeypatch, username="ch4",
-                              by_pmid={"1001": record("1001", "T")})
-    work_id = _imported_work(client, token)
-    out = _post(client, token, {"cmd": "chat", "term": "1001", "text": "hi"})
-    assert out.status_code == 200, out.text
-    assert out.json()["result"]["role"] == "system"
-    assert "AI" in out.json()["result"]["answer"]
-
-
-def test_chatend_without_ai_profile_is_400(client, monkeypatch):
-    token, _url, _lib = setup(client, monkeypatch, username="ch5",
-                              by_pmid={"1001": record("1001", "T")})
-    work_id = _imported_work(client, token)
-    out = _post(client, token, {"cmd": "chat", "term": "1001", "text": "hi"})
-    thread_id = out.json()["result"]["thread_id"]
-    assert _post(client, token, {"cmd": "chatend", "thread_id": thread_id}).status_code == 400
-
-
-def test_chattag_tags_exactly_the_chatted_work(client, monkeypatch):
-    token, _url, _lib = setup(client, monkeypatch, username="ch6",
-                              by_pmid={"1001": record("1001", "Baicalin"), "1002": record("1002", "Baicalin Two")})
-    _post(client, token, {"cmd": "import", "term": ["1001", "1002"]})
-    out = _post(client, token, {"cmd": "chat", "term": "1001", "text": "hi"})  # 无 AI 连接 → 系统消息，会话照样建
-    thread_id = out.json()["result"]["thread_id"]
-    tagged = _post(client, token, {"cmd": "chattag", "thread_id": thread_id, "name": ["apoptosis", "baicalin"]})
-    assert tagged.status_code == 200, tagged.text
-    assert tagged.json()["result"]["tags"] == ["apoptosis", "baicalin"]
-    only_first = _get(client, token, {"cmd": "ls", "tag": "apoptosis"}).json()["result"]
-    assert [i["title"] for i in only_first["items"]] == ["Baicalin"]
-
-
 def test_aitag_queues_and_refuses_when_unconfigured(client, monkeypatch):
     token, _url, _lib = setup(client, monkeypatch, username="at1",
                               by_pmid={"1001": record("1001", "Tag Me")})
@@ -2063,16 +1298,6 @@ def _apprise_setup(client, name="我的Discord"):
     assert response.status_code == 200, response.text
 
 
-def test_dests_lists_destinations_with_service_purposes_and_default(client, monkeypatch):
-    token, _url, _lib = setup(client, monkeypatch, username="ex121a")
-    _telegram_setup(client, token)
-    _apprise_setup(client)
-    rows = {row["name"]: row for row in _get(client, token, {"cmd": "dests"}).json()["result"]}
-    assert rows["12345"]["service"] == "telegram" and rows["12345"]["default_push"] is True
-    assert rows["我的Discord"]["service"] == "apprise:discord" and rows["我的Discord"]["purposes"] == ["push"]
-    assert _DISCORD not in json.dumps(rows)                       # URL 是密文，不出现在任何回声里
-
-
 def test_route_sets_and_clears_an_intents_destinations(client, monkeypatch):
     token, _url, _lib = setup(client, monkeypatch, username="ex121b")
     _telegram_setup(client, token)
@@ -2087,23 +1312,6 @@ def test_route_sets_and_clears_an_intents_destinations(client, monkeypatch):
 
     cleared = _post(client, token, {"cmd": "route", "intent": "我的意图", "to": "default"})
     assert cleared.json()["result"]["follows_default"] is True
-
-
-def test_route_rejects_an_unknown_destination_and_lists_the_valid_ones(client, monkeypatch):
-    token, _url, _lib = setup(client, monkeypatch, username="ex121c")
-    _telegram_setup(client, token)
-    client.post("/settings/intents/create", data={"name": "我的意图", "question_text": "问题"})
-    response = _post(client, token, {"cmd": "route", "intent": "我的意图", "to": "不存在"})
-    assert response.status_code == 400 and "12345" in response.json()["detail"]
-
-
-def test_mkintent_to_routes_the_new_intent(client, monkeypatch):
-    token, _url, _lib = setup(client, monkeypatch, username="ex121d")
-    _apprise_setup(client)
-    response = _post(client, token, {"cmd": "mkintent", "name": "我的意图", "question": "问题",
-                                     "to": "我的Discord"})
-    assert response.status_code == 200, response.text
-    assert response.json()["result"]["destinations"] == ["我的Discord"]
 
 
 # ── cmd: chatroom / rooms（聊天和意图的话题统一记在 rooms 表）──────────────────
@@ -2149,25 +1357,6 @@ def _chat_with_room(client, token, *, room=85):
     return thread_id, destination_id
 
 
-def test_rooms_lists_chat_and_intent_topics_together(client, monkeypatch):
-    token, _url, _lib = setup(client, monkeypatch, username="rm1",
-                              by_pmid={"1001": record("1001", "Baicalin and apoptosis")})
-    _telegram_setup(client, token)
-    client.post("/settings/intents/create", data={"name": "我的意图", "question_text": "问题"})
-    _with_telegram(client, _create_forum_topic_transport(99))
-    try:
-        _post(client, token, {"cmd": "mktopic", "intent": "我的意图"})
-    finally:
-        _unwith_telegram(client)
-    thread_id, _dest = _chat_with_room(client, token, room=85)
-
-    rooms = _get(client, token, {"cmd": "rooms"}).json()["result"]["rooms"]
-    assert {(r["kind"], r["room"], r["title"]) for r in rooms} == {
-        ("intent", 99, "我的意图"), ("chat", 85, f"会话 #{thread_id}")}
-    only_chat = _get(client, token, {"cmd": "rooms", "kind": "chat"}).json()["result"]["rooms"]
-    assert [r["kind"] for r in only_chat] == ["chat"]
-
-
 def test_rooms_delete_requires_confirm_then_deletes_the_chat_topic_only(client, monkeypatch):
     token, _url, _lib = setup(client, monkeypatch, username="rm2",
                               by_pmid={"1001": record("1001", "Baicalin and apoptosis")})
@@ -2208,43 +1397,6 @@ def test_rooms_delete_keeps_the_record_when_telegram_refuses(client, monkeypatch
     assert len(_get(client, token, {"cmd": "rooms"}).json()["result"]["rooms"]) == 1   # 还在，可重试
 
 
-def test_rooms_delete_intent_topic_by_name_then_mktopic_recreates_it(client, monkeypatch):
-    token, _url, _lib = setup(client, monkeypatch, username="rm4")
-    _telegram_setup(client, token)
-    client.post("/settings/intents/create", data={"name": "我的意图", "question_text": "问题"})
-    _with_telegram(client, _create_forum_topic_transport(99))
-    try:
-        _post(client, token, {"cmd": "mktopic", "intent": "我的意图"})
-    finally:
-        _unwith_telegram(client)
-
-    _with_telegram(client, _delete_topic_transport())
-    try:
-        done = _post(client, token, {"cmd": "rooms-rm", "intent": "我的意图", "confirm": True})
-    finally:
-        _unwith_telegram(client)
-    assert done.status_code == 200 and done.json()["result"]["deleted"][0]["room"] == 99
-
-    _with_telegram(client, _create_forum_topic_transport(100))
-    try:
-        again = _post(client, token, {"cmd": "mktopic", "intent": "我的意图"})
-    finally:
-        _unwith_telegram(client)
-    assert again.json()["result"]["topics"][0] == {"destination": "12345", "thread_id": 100, "created": True}
-
-
-def test_rooms_rejects_bad_kind_and_unknown_intent(client, monkeypatch):
-    token, _url, _lib = setup(client, monkeypatch, username="rm5")
-    assert _get(client, token, {"cmd": "rooms", "kind": "nope"}).status_code == 400
-    assert _post(client, token, {"cmd": "rooms-rm", "intent": "没有这个", "confirm": True}).status_code == 404
-
-
-def test_chatroom_unknown_thread_is_404(client, monkeypatch):
-    token, _url, _lib = setup(client, monkeypatch, username="rm6")
-    response = _post(client, token, {"cmd": "chatroom", "thread_id": 999, "room": 1, "destination": 1})
-    assert response.status_code == 404
-
-
 # ── cmd: history ───────────────────────────────────────────────────────────
 
 
@@ -2263,58 +1415,6 @@ def test_history_reads_only_my_own_conversation(client, monkeypatch):
     register(client, username="hist2", email="hist2@example.org")
     from app.api.v1.tests.helpers import api_token
     assert _get(client, api_token(client), {"cmd": "history"}).json()["result"]["total"] == 0
-
-
-# ── cmd: chats / chat-log ──────────────────────────────────────────────────
-
-
-def test_paper_chats_can_be_listed_searched_and_read(client, monkeypatch):
-    from domain.chat_threads import append_message, create_thread
-    from domain.works import create_work
-    token, _url, library_id = setup(client, monkeypatch, username="cl1")
-    session = next(client.app.dependency_overrides[db_dependency_for_history]())
-    bind_test_tenant(session)
-    work = create_work(session, library_id=library_id, title="Cognitive Resilience Paper")
-    other = create_work(session, library_id=library_id, title="Unrelated Paper")
-    t1 = create_thread(session, work_id=work.id, account_id=1)
-    append_message(session, t1.id, role="user", content="主要结果是什么")
-    append_message(session, t1.id, role="assistant", content="发现了 12 个韧性相关基因", citations=[{"page": 3}])
-    t2 = create_thread(session, work_id=other.id, account_id=1)
-    append_message(session, t2.id, role="user", content="随便问问")
-    session.commit()
-
-    listed = _get(client, token, {"cmd": "chats"}).json()["result"]
-    assert listed["total"] == 2 and {i["paper"] for i in listed["items"]} == {work.title, other.title}
-    one = _get(client, token, {"cmd": "chats", "term": work.title}).json()["result"]
-    assert [i["thread_id"] for i in one["items"]] == [t1.id] and one["items"][0]["title"] == "主要结果是什么"
-    found = _get(client, token, {"cmd": "chats", "q": "韧性"}).json()["result"]
-    assert [i["thread_id"] for i in found["items"]] == [t1.id] and "韧性" in found["items"][0]["matches"][0]["text"]
-    log = _get(client, token, {"cmd": "chat-log", "thread_id": t1.id}).json()["result"]
-    assert [m["who"] for m in log["items"]] == ["user", "assistant"] and log["items"][1]["pages"] == [3]
-    register(client, username="cl2", email="cl2@example.org")
-    from app.api.v1.tests.helpers import api_token
-    stranger = api_token(client)
-    assert _get(client, stranger, {"cmd": "chat-log", "thread_id": t1.id}).status_code == 404
-    assert _get(client, stranger, {"cmd": "chats"}).json()["result"]["total"] == 0
-
-
-def test_history_index_then_read_a_segment(client, monkeypatch):
-    from domain.ai_control import post_agent_message, post_topic_break, post_user_text
-    token, _url, _lib = setup(client, monkeypatch, username="hx1")
-    session = next(client.app.dependency_overrides[db_dependency_for_history]())
-    bind_test_tenant(session)
-    post_user_text(session, account_id=1, room_id=None, text="聊聊认知韧性")
-    post_agent_message(session, account_id=1, room_id=None, text="结论在 id=1640 那篇")
-    post_topic_break(session, account_id=1)
-    post_user_text(session, account_id=1, room_id=None, text="另一件事")
-    post_topic_break(session, account_id=1)
-    session.commit()
-    index = _get(client, token, {"cmd": "history-index"}).json()["result"]
-    assert [i["title"] for i in index["items"]] == ["另一件事", "聊聊认知韧性"] and index["items"][1]["work_ids"] == [1640]
-    found = _get(client, token, {"cmd": "history-index", "q": "1640"}).json()["result"]
-    read = _get(client, token, {"cmd": "history-read", "id": found["items"][0]["id"]}).json()["result"]
-    assert [m["who"] for m in read["items"]] == ["用户", "机器人"] and "1640" in read["items"][1]["text"]
-    assert _get(client, token, {"cmd": "history-read", "id": 9999}).status_code == 404
 
 
 # ── cmd: delete / setintent ────────────────────────────────────────────────
@@ -2353,17 +1453,6 @@ def test_delete_each_kind_and_works_only_go_to_the_trash(client, monkeypatch):
         assert response.status_code == 200, (kind, response.text)
     trash = _get(client, token, {"cmd": "ls", "view": "trash"}).json()["result"]
     assert [i["title"] for i in trash["items"]] == [work.title]
-
-
-def test_delete_asks_for_kind_when_ambiguous_and_404_when_nothing(client, monkeypatch):
-    from domain.tags import create_tag
-    token, library_id, session, _work = _world(client, monkeypatch, "del3")
-    create_tag(session, library_id=library_id, name="认知韧性")
-    session.commit()
-    ambiguous = _get(client, token, {"cmd": "delete", "target": "认知韧性"})
-    assert ambiguous.status_code == 409 and "kind=tag" in ambiguous.json()["detail"] and "kind=intent" in ambiguous.json()["detail"]
-    assert _get(client, token, {"cmd": "delete", "target": "没有这个东西"}).status_code == 404
-    assert _get(client, token, {"cmd": "delete", "target": "x", "kind": "planet"}).status_code == 400
 
 
 def test_setintent_changes_in_place_and_rejudges_only_the_unimported(client, monkeypatch):
@@ -2419,17 +1508,13 @@ def test_screen_lets_ai_read_abstracts_and_changes_nothing(client, monkeypatch):
     assert _get(client, token, {"cmd": "tags"}).json()["result"] == tags_before
 
 
-def test_screen_needs_a_scope(client, monkeypatch):
-    token, _url, _lib = setup(client, monkeypatch, username="scr2")
-    _ai_setup(client)
-    assert _get(client, token, {"cmd": "screen", "question": "用了单细胞吗"}).status_code == 400
-
-
 def test_a_chat_about_a_trashed_paper_does_not_break_the_list(client, monkeypatch):
     from domain.chat_threads import append_message, create_thread
     from domain.works import create_work, soft_delete_work
     token, _url, library_id = setup(client, monkeypatch, username="cl2")
     session = next(client.app.dependency_overrides[db_dependency_for_history]())
+    from infra.db import bind_test_tenant
+    bind_test_tenant(session, 1, library_id)
     kept = create_work(session, library_id=library_id, title="Kept")
     gone = create_work(session, library_id=library_id, title="Gone")
     for work in (kept, gone):

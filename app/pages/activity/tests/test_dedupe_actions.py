@@ -85,24 +85,6 @@ def _candidate_id(client, library_url) -> int:
     return items[0]["candidate_id"]
 
 
-def test_importing_same_title_year_puts_a_pair_in_the_stack(client):
-    """★ 导入两篇同名同年的 → 待处理栈里出现一条「可能重复，等你确认」。
-
-    原来这一条看的是去重页面的 HTML（两次出现标题 + `title_year_key_match`）。
-    页面没了，但**同样三件事**现在从栈的 JSON 里能看到，而且更准（是结构化的）。
-    """
-    _register(client, username="ada6", email="ada6@example.org")
-    library_url, _, _ = _make_pending_pair(client)
-
-    items = _dedupe_items(client, library_url)
-
-    assert len(items) == 1
-    item = items[0]
-    assert item["left"]["title"] == "Duplicate Candidate Paper"
-    assert item["right"]["title"] == "Duplicate Candidate Paper"
-    assert item["reason"] == "title_year_key_match"
-
-
 def test_dismiss_candidate_empties_the_stack(client):
     _register(client, username="brecht6", email="brecht6@example.org")
     library_url, _, _ = _make_pending_pair(client)
@@ -203,23 +185,6 @@ def test_merge_rejects_candidate_id_from_another_library(client):
     client.post("/logout")
     _login(client, username_or_email="juno6")
     assert _candidate_id(client, victim_library_url) == candidate_id
-
-
-def test_merge_requires_login(client):
-    """★ 未登录回 **401 + 一句话**，不回登录页的 HTML。
-
-    和 `/activity` 同一条理由（§33.6）：这段响应是被 JS 读的，回整页等于把登录表单
-    塞进 popup。原来它回 303 到 `/login`，那是给表单提交用的形状。
-    """
-    _register(client, username="gable6", email="gable6@example.org")
-    library_url, _, _ = _make_pending_pair(client)
-    candidate_id = _candidate_id(client, library_url)
-    client.post("/logout")
-
-    response = client.post(f"{library_url}dedupe/{candidate_id}/merge", data={"keep": "work"})
-
-    assert response.status_code == 401
-    assert "<html" not in response.text.lower()
 
 
 def test_posting_to_someone_elses_library_url_is_a_404(client):

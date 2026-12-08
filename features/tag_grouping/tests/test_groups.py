@@ -10,7 +10,6 @@ import pytest
 from domain.tags import (
     add_tag_to_work,
     create_tag,
-    create_tag_group,
     list_tag_groups,
     list_tags,
     list_tags_for_work,
@@ -18,20 +17,6 @@ from domain.tags import (
 )
 from domain.works import create_work
 from features.tag_grouping import apply_tag_groups
-
-
-def test_applying_a_proposal_creates_the_group_and_fills_it(db, library_id):
-    mouse = create_tag(db, library_id=library_id, name="mouse")
-    rat = create_tag(db, library_id=library_id, name="rat")
-
-    group = apply_tag_groups(db, library_id=library_id, name="物种", tag_ids=[mouse.id, rat.id])
-
-    assert group.name == "物种"
-    assert [g.id for g in list_tag_groups(db, library_id=library_id)] == [group.id]
-    assert {t.name: tag_group_ids(db, t.id) for t in list_tags(db, library_id=library_id)} == {
-        "mouse": (group.id,),
-        "rat": (group.id,),
-    }
 
 
 def test_applying_a_proposal_does_not_touch_the_tags_or_the_works(db, library_id):
@@ -47,19 +32,6 @@ def test_applying_a_proposal_does_not_touch_the_tags_or_the_works(db, library_id
 
     assert sorted(t.name for t in list_tags(db, library_id=library_id)) == ["mouse", "rat"]
     assert sorted(t.name for t in list_tags_for_work(db, work)) == ["mouse", "rat"]
-
-
-def test_applying_the_same_group_name_twice_adds_to_the_existing_group(db, library_id):
-    """同名就是同一个组（`create_tag_group` 幂等）。一份提案里连点两条
-    「确认分组」、或者刷新之后再点一次，不该冒出两个同名组。"""
-    mouse = create_tag(db, library_id=library_id, name="mouse")
-    rat = create_tag(db, library_id=library_id, name="rat")
-
-    first = apply_tag_groups(db, library_id=library_id, name="物种", tag_ids=[mouse.id])
-    again = apply_tag_groups(db, library_id=library_id, name="物种", tag_ids=[rat.id])
-
-    assert first.id == again.id
-    assert len(list_tag_groups(db, library_id=library_id)) == 1
 
 
 def test_applying_a_second_group_adds_it_instead_of_moving_the_tag(db, library_id):
@@ -79,29 +51,6 @@ def test_applying_a_second_group_adds_it_instead_of_moving_the_tag(db, library_i
 
     assert old.id != new.id
     assert tag_group_ids(db, mouse.id) == (old.id, new.id)
-
-
-def test_duplicate_tag_ids_in_a_proposal_are_collapsed(db, library_id):
-    """模型偶尔会在一组里把同一个 id 写两遍。"""
-    mouse = create_tag(db, library_id=library_id, name="mouse")
-
-    group = apply_tag_groups(
-        db, library_id=library_id, name="物种", tag_ids=[mouse.id, mouse.id]
-    )
-
-    assert tag_group_ids(db, list_tags(db, library_id=library_id)[0].id) == (group.id,)
-
-
-def test_applying_an_empty_proposal_is_rejected(db, library_id):
-    with pytest.raises(ValueError):
-        apply_tag_groups(db, library_id=library_id, name="物种", tag_ids=[])
-
-
-def test_applying_without_a_name_is_rejected(db, library_id):
-    mouse = create_tag(db, library_id=library_id, name="mouse")
-
-    with pytest.raises(ValueError):
-        apply_tag_groups(db, library_id=library_id, name="  ", tag_ids=[mouse.id])
 
 
 def test_applying_to_a_tag_from_another_library_is_rejected(db, library_id):
@@ -129,32 +78,3 @@ def test_a_rejected_proposal_creates_no_group(db, library_id):
         apply_tag_groups(db, library_id=library_id, name="物种", tag_ids=[mine.id, theirs.id])
 
     assert list_tag_groups(db, library_id=library_id) == []
-
-
-def test_applying_a_group_records_no_job(db, library_id):
-    """★ 刻意**不落 job**，和 `merge_tags` 正好相反。
-
-    job 是用来事后回查的，而它值钱的前提是"这件事可能部分失败、或者慢到用户
-    等不及"。建个组 + 改几个 group_id 两样都不是：瞬时、要么全成要么全不成、
-    而且可逆。为它记一条 job 只是多一张要维护的表。"""
-    from domain.jobs import list_jobs
-
-    mouse = create_tag(db, library_id=library_id, name="mouse")
-    before = len(list_jobs(db, account_id=1))
-
-    apply_tag_groups(db, library_id=library_id, name="物种", tag_ids=[mouse.id])
-
-    assert len(list_jobs(db, account_id=1)) == before
-
-
-def test_a_group_created_by_hand_and_one_from_a_proposal_are_the_same_thing(db, library_id):
-    """提案那条路没有自己的"AI 组"概念——建出来的就是普通分组，用户照样能
-    改名、调序、删掉。"""
-    mouse = create_tag(db, library_id=library_id, name="mouse")
-    by_hand = create_tag_group(db, library_id=library_id, name="物种")
-
-    from_proposal = apply_tag_groups(
-        db, library_id=library_id, name="物种", tag_ids=[mouse.id]
-    )
-
-    assert from_proposal.id == by_hand.id

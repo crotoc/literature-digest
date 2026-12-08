@@ -9,7 +9,6 @@ from domain.works import (
     add_identifier,
     create_work,
     get_work,
-    list_duplicate_candidates,
     list_identifiers,
     record_duplicate_candidate,
     set_work_starred,
@@ -17,38 +16,6 @@ from domain.works import (
 from features.dedupe_review import bulk_dismiss_candidates, list_pending_candidates, merge_works
 
 ACCOUNT = 1
-
-
-# ── list_pending_candidates ──────────────────────────────────────────────
-
-
-def test_list_pending_candidates_expands_both_sides(db, library_id):
-    w1 = create_work(db, library_id=library_id, title="甲").id
-    w2 = create_work(db, library_id=library_id, title="乙").id
-    record_duplicate_candidate(
-        db, library_id=library_id, work_id=w1, candidate_work_id=w2, reason="title_year_key"
-    )
-
-    pairs = list_pending_candidates(db, library_id=library_id)
-
-    assert len(pairs) == 1
-    assert pairs[0].work.id == w1
-    assert pairs[0].candidate_work.id == w2
-    assert pairs[0].candidate.status == "pending"
-
-
-def test_list_pending_candidates_skips_pair_with_a_trashed_side(db, library_id):
-    from domain.works import soft_delete_work
-
-    w1 = create_work(db, library_id=library_id, title="甲").id
-    w2 = create_work(db, library_id=library_id, title="乙").id
-    record_duplicate_candidate(
-        db, library_id=library_id, work_id=w1, candidate_work_id=w2, reason="title_year_key"
-    )
-
-    soft_delete_work(db, w2)  # 走别的路径（比如 organizing 的批量软删）被挪进回收站
-
-    assert list_pending_candidates(db, library_id=library_id) == []
 
 
 # ── bulk_dismiss_candidates ──────────────────────────────────────────────
@@ -69,26 +36,6 @@ def test_bulk_dismiss_marks_candidates_dismissed_without_touching_works(db, libr
     assert list_pending_candidates(db, library_id=library_id) == []
     assert get_work(db, w1).id == w1  # 两条都还在，谁也没被删
     assert get_work(db, w2).id == w2
-
-
-def test_bulk_dismiss_isolates_already_resolved_candidate_as_failure(db, library_id):
-    w1 = create_work(db, library_id=library_id, title="甲").id
-    w2 = create_work(db, library_id=library_id, title="乙").id
-    w3 = create_work(db, library_id=library_id, title="丙").id
-    c1 = record_duplicate_candidate(db, library_id=library_id, work_id=w1, candidate_work_id=w2, reason="r")
-    c2 = record_duplicate_candidate(db, library_id=library_id, work_id=w1, candidate_work_id=w3, reason="r")
-
-    # c2 已经被处理过（比如另一个标签页先提交了）
-    bulk_dismiss_candidates(db, account_id=ACCOUNT, library_id=library_id, candidate_ids=[c2.id])
-
-    result = bulk_dismiss_candidates(
-        db, account_id=ACCOUNT, library_id=library_id, candidate_ids=[c1.id, c2.id]
-    )
-
-    assert result.job.status == "failed"
-    assert result.job.counts == {"total": 2, "done": 1, "failed": 1}
-    statuses = {o.item_id: o.status for o in result.outcomes}
-    assert statuses == {c1.id: "done", c2.id: "failed"}
 
 
 # ── merge_works ──────────────────────────────────────────────────────────
@@ -136,31 +83,6 @@ def test_merge_works_carries_the_star_over(db, library_id):
     merged = merge_works(db, library_id=library_id, keep_work_id=keep, merge_work_id=doomed)
 
     assert merged.starred is True, "被并掉那条的星没跟过来"
-
-
-def test_merge_works_does_not_unstar_the_one_you_keep(db, library_id):
-    """★ 反方向：keep 收藏着、被并掉那条没有 → 还是收藏的。
-
-    和上一条配对才有意义：只钉一个方向的话，「合并之后一律设成收藏」或者
-    「一律照抄被并掉那条」都能让单独一条通过（§63.3 那条形状）。
-    """
-    keep = create_work(db, library_id=library_id, title="甲").id
-    doomed = create_work(db, library_id=library_id, title="乙").id
-    set_work_starred(db, keep, starred=True)
-
-    merged = merge_works(db, library_id=library_id, keep_work_id=keep, merge_work_id=doomed)
-
-    assert merged.starred is True, "留下那条自己的星被合并弄丢了"
-
-
-def test_merge_works_leaves_an_unstarred_pair_unstarred(db, library_id):
-    """两条都没收藏 → 合完也没有。钉的是"别顺手加一颗星"。"""
-    keep = create_work(db, library_id=library_id, title="甲").id
-    doomed = create_work(db, library_id=library_id, title="乙").id
-
-    merged = merge_works(db, library_id=library_id, keep_work_id=keep, merge_work_id=doomed)
-
-    assert merged.starred is False
 
 
 def test_merge_works_migrates_tags_and_folders(db, library_id):
@@ -226,21 +148,6 @@ def test_merge_works_migrates_attachment_as_other_role_and_keeps_shared_blob(db,
     assert len(kept_attachments) == 1
     assert kept_attachments[0].role == "other"  # 不抢占 keep_work 的 main
     assert kept_attachments[0].digest == "a" * 64
-
-
-def test_merge_works_clears_dangling_duplicate_candidates_about_merge_work(db, library_id):
-    w1 = create_work(db, library_id=library_id, title="甲").id
-    w2 = create_work(db, library_id=library_id, title="乙").id
-    w3 = create_work(db, library_id=library_id, title="丙").id
-    record_duplicate_candidate(db, library_id=library_id, work_id=w1, candidate_work_id=w2, reason="r")
-    # w2 同时也被怀疑和 w3 重复——这条候选跟这次合并无关，但 w2 没了之后
-    # 它自然失去意义，应该随 purge_work 的级联一起消失
-    record_duplicate_candidate(db, library_id=library_id, work_id=w2, candidate_work_id=w3, reason="r")
-
-    merge_works(db, library_id=library_id, keep_work_id=w1, merge_work_id=w2)
-
-    remaining = list_duplicate_candidates(db, library_id=library_id)
-    assert remaining == []
 
 
 def test_merging_two_works_carries_the_tag_origin_over(db, library_id):

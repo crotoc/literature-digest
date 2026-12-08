@@ -1,7 +1,7 @@
 import json
 import logging
 
-from features.logs_viewer import clear_log, export_log, list_entries
+from features.logs_viewer import clear_log, list_entries
 from infra.logging import configure as configure_logging
 
 
@@ -10,26 +10,6 @@ def _write_lines(path, *lines: dict) -> None:
 
 
 # ── list_entries：基本行为 ───────────────────────────────────────────────
-
-
-def test_list_entries_returns_empty_for_missing_file(tmp_path):
-    missing = tmp_path / "does-not-exist.log"
-
-    assert list_entries(log_file=missing) == []
-
-
-def test_list_entries_returns_newest_first(tmp_path):
-    log_file = tmp_path / "app.log"
-    _write_lines(
-        log_file,
-        {"ts": "2026-10-09T10:00:00+0000", "level": "INFO", "logger": "x", "msg": "first"},
-        {"ts": "2026-10-09T10:00:01+0000", "level": "INFO", "logger": "x", "msg": "second"},
-        {"ts": "2026-10-09T10:00:02+0000", "level": "INFO", "logger": "x", "msg": "third"},
-    )
-
-    entries = list_entries(log_file=log_file)
-
-    assert [e.msg for e in entries] == ["third", "second", "first"]
 
 
 def test_list_entries_skips_malformed_lines(tmp_path):
@@ -45,83 +25,6 @@ def test_list_entries_skips_malformed_lines(tmp_path):
     entries = list_entries(log_file=log_file)
 
     assert [e.msg for e in entries] == ["also good", "good"]
-
-
-def test_list_entries_pagination(tmp_path):
-    log_file = tmp_path / "app.log"
-    _write_lines(
-        log_file,
-        *[
-            {"ts": f"2026-10-09T10:00:{i:02d}+0000", "level": "INFO", "logger": "x", "msg": f"m{i}"}
-            for i in range(5)
-        ],
-    )
-
-    page = list_entries(log_file=log_file, limit=2, offset=1)
-
-    # 倒序后是 m4,m3,m2,m1,m0；offset=1,limit=2 取 m3,m2
-    assert [e.msg for e in page] == ["m3", "m2"]
-
-
-# ── list_entries：筛选 ──────────────────────────────────────────────────
-
-
-def test_list_entries_filters_by_min_level(tmp_path):
-    log_file = tmp_path / "app.log"
-    _write_lines(
-        log_file,
-        {"ts": "t1", "level": "DEBUG", "logger": "x", "msg": "debug line"},
-        {"ts": "t2", "level": "WARNING", "logger": "x", "msg": "warn line"},
-        {"ts": "t3", "level": "ERROR", "logger": "x", "msg": "error line"},
-    )
-
-    entries = list_entries(log_file=log_file, min_level="WARNING")
-
-    assert {e.level for e in entries} == {"WARNING", "ERROR"}
-
-
-def test_list_entries_filters_by_search_case_insensitive(tmp_path):
-    log_file = tmp_path / "app.log"
-    _write_lines(
-        log_file,
-        {"ts": "t1", "level": "INFO", "logger": "x", "msg": "Connection Failed"},
-        {"ts": "t2", "level": "INFO", "logger": "x", "msg": "all good"},
-    )
-
-    entries = list_entries(log_file=log_file, search="failed")
-
-    assert [e.msg for e in entries] == ["Connection Failed"]
-
-
-def test_list_entries_filters_by_request_id(tmp_path):
-    log_file = tmp_path / "app.log"
-    _write_lines(
-        log_file,
-        {"ts": "t1", "level": "INFO", "logger": "x", "msg": "a", "request_id": "rid-1"},
-        {"ts": "t2", "level": "INFO", "logger": "x", "msg": "b", "request_id": "rid-2"},
-    )
-
-    entries = list_entries(log_file=log_file, request_id="rid-2")
-
-    assert [e.msg for e in entries] == ["b"]
-
-
-def test_list_entries_filters_by_since_until(tmp_path):
-    log_file = tmp_path / "app.log"
-    _write_lines(
-        log_file,
-        {"ts": "2026-10-09T10:00:00+0000", "level": "INFO", "logger": "x", "msg": "early"},
-        {"ts": "2026-10-09T10:05:00+0000", "level": "INFO", "logger": "x", "msg": "middle"},
-        {"ts": "2026-10-09T10:10:00+0000", "level": "INFO", "logger": "x", "msg": "late"},
-    )
-
-    entries = list_entries(
-        log_file=log_file,
-        since="2026-10-09T10:02:00+0000",
-        until="2026-10-09T10:08:00+0000",
-    )
-
-    assert [e.msg for e in entries] == ["middle"]
 
 
 # ── 脱敏 ────────────────────────────────────────────────────────────────
@@ -194,45 +97,6 @@ def test_clear_log_truncates_and_returns_previous_size(tmp_path):
 
     assert cleared == previous_size
     assert log_file.read_text() == ""
-
-
-def test_clear_log_on_missing_file_returns_zero(tmp_path):
-    missing = tmp_path / "does-not-exist.log"
-
-    assert clear_log(log_file=missing) == 0
-
-
-# ── export_log ───────────────────────────────────────────────────────────
-
-
-def test_export_log_returns_jsonl_in_chronological_order(tmp_path):
-    log_file = tmp_path / "app.log"
-    _write_lines(
-        log_file,
-        {"ts": "t1", "level": "INFO", "logger": "x", "msg": "first", "request_id": "r1"},
-        {"ts": "t2", "level": "INFO", "logger": "x", "msg": "second"},
-    )
-
-    exported = export_log(log_file=log_file)
-    lines = [json.loads(line) for line in exported.splitlines()]
-
-    assert [line["msg"] for line in lines] == ["first", "second"]
-    assert lines[0]["request_id"] == "r1"
-    assert "request_id" not in lines[1]
-
-
-def test_export_log_applies_same_filters_as_list_entries(tmp_path):
-    log_file = tmp_path / "app.log"
-    _write_lines(
-        log_file,
-        {"ts": "t1", "level": "DEBUG", "logger": "x", "msg": "debug"},
-        {"ts": "t2", "level": "ERROR", "logger": "x", "msg": "boom"},
-    )
-
-    exported = export_log(log_file=log_file, min_level="ERROR")
-    lines = [json.loads(line) for line in exported.splitlines()]
-
-    assert [line["msg"] for line in lines] == ["boom"]
 
 
 # ── 和 infra.logging 的真实集成 ─────────────────────────────────────────

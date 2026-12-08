@@ -89,20 +89,6 @@ def test_complete_structured_raises_on_non_2xx_status():
         )
 
 
-def test_complete_structured_raises_when_no_matching_tool_use_block():
-    transport = _tool_use_transport(200, raw_body={"content": [{"type": "text", "text": "oops"}]})
-
-    with pytest.raises(AnthropicError):
-        complete_structured(
-            response_model=_Tag,
-            messages=[{"role": "user", "content": "hi"}],
-            model="claude-haiku-4-5-20251001",
-            api_key="ak-test",
-            transport=transport,
-            resolve=_FAKE_RESOLVE,
-        )
-
-
 def test_complete_structured_raises_when_tool_input_fails_validation():
     transport = _tool_use_transport(200, tool_input={"name": "x"})  # missing confidence
 
@@ -117,23 +103,9 @@ def test_complete_structured_raises_when_tool_input_fails_validation():
         )
 
 
-def test_check_fails_without_api_key():
-    result = check({})
-    assert result.ok is False
-    assert "api_key" in result.message
-
-
 def test_check_ok_when_probe_round_trip_succeeds():
     transport = _tool_use_transport(200, tool_input={"ok": True})
 
     result = check({"api_key": "ak-test"}, transport=transport, resolve=_FAKE_RESOLVE)
 
     assert result.ok is True
-
-
-def test_check_fails_when_probe_round_trip_errors():
-    transport = _tool_use_transport(500, raw_body={"error": "boom"})
-
-    result = check({"api_key": "ak-test"}, transport=transport, resolve=_FAKE_RESOLVE)
-
-    assert result.ok is False

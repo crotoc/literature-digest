@@ -58,12 +58,4 @@ def epub_bytes() -> bytes:
 
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 40
-JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 40
-GIF = b"GIF89a" + b"\x00" * 40
-TIFF_LE = b"II*\x00" + b"\x00" * 40
-TIFF_BE = b"MM\x00*" + b"\x00" * 40
-BMP = b"BM" + b"\x00" * 40
-GZIP = b"\x1f\x8b\x08\x00" + b"\x00" * 40
-RTF = rb"{\rtf1\ansi hello}"
-POSTSCRIPT = b"%!PS-Adobe-3.0\n"
 OLE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 40

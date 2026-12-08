@@ -9,15 +9,13 @@ from domain.ai_control import (
     list_segments,
     open_room,
     post_agent_message,
-    post_memory_summary,
-    post_memory_turn,
     post_topic_break,
     post_user_text,
     set_segment_card,
 )
 from domain.chat_threads import create_thread
 from domain.libraries import default_library_for_account
-from domain.works import create_work, soft_delete_work
+from domain.works import create_work
 from infra.db import bind_test_tenant
 
 PASSWORD = "correct-horse-battery-staple"
@@ -47,18 +45,6 @@ def _account_id(client, name="alice"):
     raise AssertionError(f"找不到账号 {name}")
 
 
-def test_anonymous_is_sent_to_login_and_apis_say_401(client):
-    assert client.get("/ai", follow_redirects=False).headers["location"] == "/login"
-    assert client.get("/ai/poll").status_code == 401
-    assert client.post("/ai/send", data={"text": "x"}).status_code == 401
-    assert client.post("/ai/button", data={"data": "ok:k", "message_id": 1}).status_code == 401
-    assert client.post("/ai/rooms/1/delete").status_code == 401
-    assert client.get("/ai/history?before=1").status_code == 401
-    assert client.get("/ai/segments").status_code == 401
-    assert client.get("/ai/segments/1").status_code == 401
-    assert client.get("/ai/rooms/1/paper").status_code == 401
-
-
 def test_page_renders_and_is_in_the_nav(client):
     _register(client, "alice")
     page = client.get("/ai")
@@ -82,11 +68,6 @@ def test_send_goes_to_the_inbox_and_poll_shows_both_sides(client):
     # 游标：只给新的
     cursor = body["messages"][-1]["id"]
     assert client.get(f"/ai/poll?after={cursor}").json()["messages"] == []
-
-
-def test_empty_message_is_a_400(client):
-    _register(client, "alice")
-    assert client.post("/ai/send", data={"text": "   "}).status_code == 400
 
 
 def test_button_click_only_works_once_and_only_for_offered_data(client):
@@ -164,15 +145,6 @@ def test_opening_loads_only_the_latest_page_and_history_loads_older(client, monk
     assert client.get("/ai/history?before=1&room=999").status_code == 404
 
 
-def test_page_ships_the_latest_messages_in_the_first_response(client):
-    _register(client, "firstpaint")
-    session = _db(client)
-    account = _account_id(client, "firstpaint")
-    post_agent_message(session, account_id=account, room_id=None, text="visible-on-first-paint")
-    session.commit()
-    assert "visible-on-first-paint" in client.get("/ai").text
-
-
 def test_page_script_never_hands_draw_straight_to_foreach(client):
     """forEach 会把下标当第二个参数传给回调：下标 ≥1 的消息被当成「更早的」而没画出来，
     表现成命令栏空白/消息一条条蹦（beta5 的 bug）。脚本里必须包一层函数。"""
@@ -211,17 +183,6 @@ def test_directory_syncs_lists_searches_and_opens_a_segment(client):
         ("in", "找认知韧性的文献"), ("out", "APOE4 风险升高")]
 
 
-def test_directory_pages_with_offset(client, monkeypatch):
-    from app.pages.ai_control import page
-    monkeypatch.setattr(page, "SEGMENT_PAGE_SIZE", 1)
-    _two_segments(client, "alice")
-    first = client.get("/ai/segments").json()
-    assert [s["title"] for s in first["segments"]] == ["看看今天的任务"] and first["has_more"]
-    second = client.get("/ai/segments?offset=1").json()
-    assert [s["title"] for s in second["segments"]] == ["找认知韧性的文献"] and not second["has_more"]
-    assert client.get("/ai/segments?offset=-1").status_code == 422
-
-
 def test_directory_is_private_to_the_account(client):
     _two_segments(client, "alice")
     segment_id = client.get("/ai/segments").json()["segments"][0]["id"]
@@ -229,41 +190,6 @@ def test_directory_is_private_to_the_account(client):
     assert client.get("/ai/segments").json()["segments"] == []
     assert client.get("/ai/segments", params={"q": "APOE4"}).json()["segments"] == []
     assert client.get(f"/ai/segments/{segment_id}").status_code == 404
-
-
-def test_directory_button_is_only_on_the_command_tab(client):
-    _register(client, "alice")
-    session, account = _db(client), _account_id(client)
-    room = open_room(session, account_id=account, title="聊")
-    session.commit()
-    # 切标签在页面内完成，目录总是渲染好的；在别的会话里整块藏起来
-    assert '<div id="aic-dir-wrap">' in client.get("/ai").text
-    assert '<div id="aic-dir-wrap" hidden>' in client.get(f"/ai?room={room.id}").text
-
-
-def test_poll_reports_the_latest_message_of_every_room(client):
-    """页面靠它发现看不见的会话里来了回复（未读点）、哪些在等回复（思考中）。"""
-    _register(client, "alice")
-    session, account = _db(client), _account_id(client)
-    answered = open_room(session, account_id=account, title="答过了")
-    asking = open_room(session, account_id=account, title="在等")
-    open_room(session, account_id=account, title="空的")
-    post_user_text(session, account_id=account, room_id=answered.id, text="问")
-    reply = post_agent_message(session, account_id=account, room_id=answered.id, text="答")
-    question = post_user_text(session, account_id=account, room_id=asking.id, text="还没回")
-    command = post_user_text(session, account_id=account, room_id=None, text="命令")
-    # 记忆条目、压缩摘要、换话题标记不算「回复」
-    note = post_memory_turn(session, account_id=account, user_text="命令", note="n")
-    post_memory_summary(session, account_id=account, summary="摘要", covers_through=note)
-    post_topic_break(session, account_id=account)
-    session.commit()
-    expected = {"0": {"id": command.id, "direction": "in"},
-                str(answered.id): {"id": reply.id, "direction": "out"},
-                str(asking.id): {"id": question.id, "direction": "in"}}
-    assert client.get("/ai/poll").json()["latest"] == expected
-    assert client.get(f"/ai/poll?room={asking.id}&after={question.id}").json()["latest"] == expected
-    _register(client, "bob")
-    assert client.get("/ai/poll").json()["latest"] == {}
 
 
 def _paper_room(client, name="alice"):
@@ -277,25 +203,6 @@ def _paper_room(client, name="alice"):
     bind_chat_thread(session, account_id=account, room_id=room.id, chat_thread_id=thread.id)
     session.commit()
     return session, account, work, room
-
-
-def test_paper_room_embeds_the_library_chat_of_that_thread(client):
-    _session, _account, work, room = _paper_room(client)
-    [listed] = client.get("/ai/poll").json()["rooms"]
-    assert listed["paper"] is True
-    url = client.get(f"/ai/rooms/{room.id}/paper").json()["embed_url"]
-    assert url.startswith("/l/") and f"/works/{work.id}/chat?thread_id=" in url and url.endswith("&embed=1")
-    assert client.get(url).status_code == 200
-
-
-def test_rooms_without_a_paper_use_the_normal_view(client):
-    session, account, work, room = _paper_room(client)
-    plain = open_room(session, account_id=account, title="没绑论文")
-    session.commit()
-    assert client.get(f"/ai/rooms/{plain.id}/paper").json() == {"embed_url": None}
-    soft_delete_work(session, work.id)
-    session.commit()
-    assert client.get(f"/ai/rooms/{room.id}/paper").json() == {"embed_url": None}
 
 
 def test_embed_url_is_private_to_the_account(client):

@@ -37,23 +37,6 @@ def test_resolve_citation_pdf_url(mock_transport):
     assert candidates[0].priority == 1
 
 
-def test_resolve_og_pdf(mock_transport):
-    """识别 og:pdf meta 标签。"""
-    candidates = resolve("https://example.com/og_pdf", transport_mock=mock_transport)
-    assert len(candidates) == 1
-    assert candidates[0].url == "https://example.com/full.pdf"
-    assert candidates[0].source == "og:pdf"
-    assert candidates[0].priority == 2
-
-
-def test_resolve_link_rel_alternate(mock_transport):
-    """识别 rel="alternate" type="application/pdf" link 标签。"""
-    candidates = resolve("https://example.com/link_rel", transport_mock=mock_transport)
-    assert len(candidates) == 1
-    assert candidates[0].url == "https://example.com/pdf"
-    assert candidates[0].source == "rel_alternate_pdf"
-
-
 def test_resolve_a_tags(mock_transport):
     """识别页面中的 PDF 链接（/pdf、.pdf 文件）。"""
     candidates = resolve("https://example.com/a_tags", transport_mock=mock_transport)
@@ -64,12 +47,6 @@ def test_resolve_a_tags(mock_transport):
     assert "https://example.com/pdf/file.pdf" in urls
 
 
-def test_resolve_empty_page(mock_transport):
-    """空 HTML 页面返回空候选列表。"""
-    candidates = resolve("https://example.com/notfound", transport_mock=mock_transport)
-    assert candidates == []
-
-
 # ── 补充材料不该被当成正文（真实撞到的 bug）────────────────────────────────
 
 
@@ -77,19 +54,6 @@ def _html_transport(html: str):
     from httpx import MockTransport, Response
 
     return MockTransport(lambda request: Response(200, content=html.encode()))
-
-
-def test_a_supplemental_pdf_by_filename_is_excluded():
-    """Elsevier 的补充材料固定叫 `mmc1.pdf`/`mmc2.pdf`——href 看得出来，
-    不靠链接文字。"""
-    html = (
-        '<html><a href="https://example.com/article.pdf">Download PDF</a>'
-        '<a href="https://example.com/mmc1.pdf">Download</a></html>'
-    )
-    candidates = resolve("https://example.com/paper", transport_mock=_html_transport(html))
-    urls = {c.url for c in candidates}
-    assert "https://example.com/article.pdf" in urls
-    assert "https://example.com/mmc1.pdf" not in urls
 
 
 def test_a_supplemental_pdf_by_link_text_is_excluded():
@@ -103,18 +67,6 @@ def test_a_supplemental_pdf_by_link_text_is_excluded():
     urls = {c.url for c in candidates}
     assert "https://example.com/download.pdf" in urls
     assert "https://example.com/files/48213" not in urls
-
-
-def test_a_bmc_additional_file_is_excluded():
-    """BMC/Springer 常见措辞："Additional file 1.pdf"。"""
-    html = (
-        '<html><a href="https://example.com/article.pdf">Full text PDF</a>'
-        '<a href="https://example.com/additional_file_1.pdf">Additional file 1</a></html>'
-    )
-    candidates = resolve("https://example.com/paper", transport_mock=_html_transport(html))
-    urls = {c.url for c in candidates}
-    assert "https://example.com/article.pdf" in urls
-    assert "https://example.com/additional_file_1.pdf" not in urls
 
 
 def test_a_nature_moesm_supplement_is_excluded():

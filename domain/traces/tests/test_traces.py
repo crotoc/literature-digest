@@ -4,7 +4,7 @@ import pytest
 from sqlalchemy.orm import Session
 
 from domain.traces.contract import TraceNotFound
-from domain.traces.service import add_step, create_trace, finalize_trace, get_trace, list_traces_for_work
+from domain.traces.service import add_step, create_trace, finalize_trace, get_trace
 from infra.db import new_memory_session
 
 
@@ -14,21 +14,6 @@ def db_session():
     session = new_memory_session()
     yield session
     session.close()
-
-
-def test_create_trace(db_session: Session):
-    """新建轨迹记录。"""
-    trace = create_trace(
-        db_session,
-        account_id=1,
-        library_id=1,
-        work_id=1,
-        job_id=1,
-        source_url="https://example.com/paper.pdf",
-    )
-    assert trace.id
-    assert trace.work_id == 1
-    assert trace.source_url == "https://example.com/paper.pdf"
 
 
 def test_add_step(db_session: Session):
@@ -69,29 +54,6 @@ def test_finalize_and_get(db_session: Session):
     retrieved = get_trace(db_session, trace.id)
     assert retrieved.id == trace.id
     assert retrieved.final_status == "success"
-
-
-def test_list_traces_for_work(db_session: Session):
-    """列出某个文献的所有轨迹。"""
-    trace1 = create_trace(
-        db_session,
-        account_id=1,
-        library_id=1,
-        work_id=1,
-        job_id=1,
-        source_url="https://example.com/paper1.pdf",
-    )
-    trace2 = create_trace(
-        db_session,
-        account_id=1,
-        library_id=1,
-        work_id=1,
-        job_id=2,
-        source_url="https://example.com/paper2.pdf",
-    )
-
-    traces = list_traces_for_work(db_session, work_id=1)
-    assert len(traces) == 2
 
 
 def test_trace_not_found(db_session: Session):

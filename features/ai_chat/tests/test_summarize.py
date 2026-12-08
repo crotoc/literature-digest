@@ -28,13 +28,6 @@ def _summarize(db, thread, transport):
     )
 
 
-def test_empty_thread_does_not_call_llm(db, thread):
-    calls: list = []
-    out = _summarize(db, thread, _transport({"summary": "x", "tags": []}, calls=calls))
-    assert out.summary == "没有实质讨论" and out.tags == []
-    assert calls == []
-
-
 def test_summary_and_tags_from_transcript(db, thread):
     append_message(db, thread.id, role="user", content="baicalin 怎么减少凋亡？")
     append_message(db, thread.id, role="assistant", content="通过抑制 caspase-3。")

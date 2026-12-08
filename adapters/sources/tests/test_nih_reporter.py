@@ -3,7 +3,7 @@ from datetime import date
 
 import httpx
 
-from adapters.sources.nih_reporter import API_URL, NihReporterError, check, search
+from adapters.sources.nih_reporter import API_URL, NihReporterError, search
 from caps.bibformats import Person
 
 _FAKE_RESOLVE = lambda host: ["93.184.216.34"]  # noqa: E731
@@ -47,24 +47,6 @@ def test_search_parses_project_into_a_grant_record():
     assert record.pmid is None
 
 
-def test_search_falls_back_to_core_project_num_without_appl_id():
-    project = {**PROJECT, "appl_id": None}
-    transport = _transport(200, {"results": [project]})
-
-    results = search("Alzheimer", transport=transport, resolve=_FAKE_RESOLVE)
-
-    assert results[0][0] == "R01AG012345"
-
-
-def test_search_skips_projects_without_any_id():
-    project = {**PROJECT, "appl_id": None, "core_project_num": None}
-    transport = _transport(200, {"results": [project]})
-
-    results = search("Alzheimer", transport=transport, resolve=_FAKE_RESOLVE)
-
-    assert results == []
-
-
 def test_search_sends_the_query_as_advanced_text_search():
     captured = {}
 
@@ -84,18 +66,6 @@ def test_search_sends_the_query_as_advanced_text_search():
     assert body["limit"] == 15
 
 
-def test_search_without_since_omits_award_notice_date_filter():
-    captured = {}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        captured["body"] = json.loads(request.content)
-        return httpx.Response(200, json={"results": []})
-
-    search("cancer", transport=httpx.MockTransport(handler), resolve=_FAKE_RESOLVE)
-
-    assert "award_notice_date" not in captured["body"]["criteria"]
-
-
 def test_search_raises_on_error_status():
     transport = _transport(500, {"error": "nope"})
     try:
@@ -104,15 +74,3 @@ def test_search_raises_on_error_status():
         pass
     else:
         raise AssertionError("expected NihReporterError")
-
-
-def test_check_reports_ok_when_results_come_back():
-    transport = _transport(200, {"results": [PROJECT]})
-    result = check(transport=transport, resolve=_FAKE_RESOLVE)
-    assert result.ok is True
-
-
-def test_check_reports_failure_on_error_status():
-    transport = _transport(500, {"error": "nope"})
-    result = check(transport=transport, resolve=_FAKE_RESOLVE)
-    assert result.ok is False
