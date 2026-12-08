@@ -443,7 +443,7 @@ def test_upload_attachment_applies_account_naming_template(client):
     _register(client, username="ursula4", email="ursula4@example.org")
     client.post(
         "/settings/naming-templates",
-        data={"name": "按作者年份", "pattern": "[firstauthor]_[year]"},
+        data={"name": "按作者年份", "pattern": "[firstauthor]_[year]", "other_pattern": "[firstauthor]_[year]"},
     )
     work_id = _import_sample(client)
     lib_response = client.get("/library")

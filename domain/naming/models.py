@@ -59,6 +59,9 @@ class NamingTemplate(Base):
     #: 分工。
     pattern: Mapped[str] = mapped_column(Text)
 
+    #: `pattern` 给正文 PDF，这一条给其他附件（补充材料等）。空 = 其他附件保留原始文件名。
+    other_pattern: Mapped[str] = mapped_column(Text, default="", server_default="")
+
     #: 生效的那一条。**一个账号最多一行是 True**（`set_active` 会把别的降下来）。
     #: 全是 False 是合法且有意义的状态 = 保留原始文件名。
     is_active: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")

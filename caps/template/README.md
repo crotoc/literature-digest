@@ -45,7 +45,7 @@ jinja_variables(template)                  # 列出模板引用的顶层变量
 |---|---|---|
 | `[year]` 全小写 | 强制小写 | `smith` |
 | `[YEAR]` 全大写 | 强制大写 | `SMITH` |
-| `[Title]` 首字母大写 | `.title()` | `A Paper` |
+| `[Title]` 首字母大写 | 只大写第一个字母，其余保留原文 | `APOE and mRNA` |
 | `[firstAuthor]` 混写 | **不动**，当作显式的"别碰大小写" | `SmITh` 原样 |
 
 ### `:N` 的含义按值的类型走，各自是该类型最自然的读法

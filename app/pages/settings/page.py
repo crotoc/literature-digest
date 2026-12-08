@@ -751,8 +751,11 @@ def _naming_tab(session, account: AccountDTO, opts: dict) -> dict:
         # 生效的那一条。0 = 保留原始文件名。
         "active_naming_id": next((row.id for row in rows if row.is_active), 0),
         "naming_previews": {row.id: preview_naming(row.pattern) for row in rows},
+        "naming_other_previews": {
+            row.id: preview_naming(row.other_pattern, original_filename="mmc1.xlsx") if row.other_pattern
+            else "保留原始文件名" for row in rows},
         # 占位清单只有一处定义（`caps/bibformats`）。
-        "naming_key_hints": NAMING_KEY_HINTS,
+        "naming_key_hints": {**NAMING_KEY_HINTS, "filename": "附件上传时的原名（不含后缀），给其他附件用"},
         "naming_rename": _naming_rename_status(session, account.id),
     }
 
@@ -912,6 +915,7 @@ def save_citation_style_route(
 def create_naming_template_route(
     name: str = Form(""),
     pattern: str = Form(""),
+    other_pattern: str = Form(""),
     account: AccountDTO | None = Depends(current_account),
     session=Depends(db),
 ):
@@ -926,7 +930,7 @@ def create_naming_template_route(
     if account is None:
         return RedirectResponse("/login", status_code=303)
     try:
-        add_naming_template(session, account_id=account.id, name=name, pattern=pattern)
+        add_naming_template(session, account_id=account.id, name=name, pattern=pattern, other_pattern=other_pattern)
     except (TemplateError, ValueError) as error:
         # 带着 edit= 回来，让新建那一块**继续开着**，否则用户填的全没了（§39.D6）
         return _back_to_settings(str(error), edit_panel="naming-new", anchor="naming")
@@ -1007,6 +1011,7 @@ def update_naming_template_route(
     template_id: int,
     name: str = Form(""),
     pattern: str = Form(""),
+    other_pattern: str = Form(""),
     account: AccountDTO | None = Depends(current_account),
     session=Depends(db),
 ):
@@ -1015,7 +1020,8 @@ def update_naming_template_route(
         return RedirectResponse("/login", status_code=303)
     _require_own_naming_template(session, account.id, template_id)
     try:
-        edit_naming_template(session, template_id=template_id, name=name, pattern=pattern)
+        edit_naming_template(session, template_id=template_id, name=name, pattern=pattern,
+                             other_pattern=other_pattern)
     except (TemplateError, ValueError) as error:
         return _back_to_settings(
             str(error), edit_panel=f"naming-edit-{template_id}", anchor="naming"

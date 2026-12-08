@@ -18,6 +18,7 @@ settings}`。本模块不开表。
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import BinaryIO
@@ -150,20 +151,88 @@ def _naming_record(work: WorkDTO) -> Record:
     )
 
 
-def _resolve_filename(*, work: WorkDTO, original_filename: str, naming_template: str | None) -> str:
-    """按模板算出最终文件名。后缀始终跟着原始文件名。
+#: 文件名占位 = 文献字段 + 附件自己的原名（给补充材料用）
+FILENAME_KEY = "filename"
+TEMPLATE_KEYS = (*NAMING_KEYS, FILENAME_KEY)
+#: 文件名主体的字节上限（文件系统一般 255，给后缀和撞名编号留余量）
+MAX_STEM_BYTES = 200
+_UNSAFE = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
+
+
+@dataclass(frozen=True)
+class NamingPatterns:
+    """一条命名模板的两半：正文 PDF 和其他附件。`other` 空 = 其他附件保留原名。"""
+
+    main: str
+    other: str = ""
+
+
+def _as_patterns(naming_template) -> NamingPatterns | None:
+    """旧调用和排队中的旧任务给的是一个字符串：正文和其他附件同一条。"""
+    if naming_template is None or isinstance(naming_template, NamingPatterns):
+        return naming_template
+    if isinstance(naming_template, str):
+        return NamingPatterns(naming_template, naming_template)
+    return NamingPatterns(naming_template["main"], naming_template.get("other", ""))
+
+
+def _safe_value(value):
+    """字段值里的 `/`、`:` 等换掉：它们不能进文件名，`/` 还会被当成文件夹分隔。"""
+    if isinstance(value, str):
+        return _UNSAFE.sub(" ", value).strip()
+    if isinstance(value, list | tuple):
+        return [_safe_value(v) for v in value]
+    return value
+
+
+def _fit(stem: str, limit: int = MAX_STEM_BYTES) -> str:
+    """超长的在单词边界截断。"""
+    if len(stem.encode("utf-8")) <= limit:
+        return stem
+    cut = stem.encode("utf-8")[:limit].decode("utf-8", "ignore")
+    head, space, _tail = cut.rpartition(" ")
+    return (head if space and len(head) > len(cut) // 2 else cut).rstrip(" -_.,")
+
+
+def render_path(pattern: str, record: Record, original_filename: str) -> str:
+    """模板渲染出的相对路径（不含后缀）。`/` 分出的前面几段是文件夹；取不到值的文件夹段记成 `_`。
+    整个文件名部分渲染为空时返回空串。"""
+    values = {key: _safe_value(value) for key, value in naming_values(record).items()}
+    values[FILENAME_KEY] = _safe_value(os.path.splitext(original_filename)[0])
+    # 原名一字不改：`[filename]` / `[Filename]` 都按混写处理（不套大小写规则）
+    pattern = re.sub(r"\[(?:filename|Filename)(:\d+)?\]", r"[fileName\1]", pattern)
+    segments = []
+    for part in pattern.split("/"):
+        text = tidy_separators(render_bracket(part, values, on_missing=ON_MISSING_EMPTY))
+        segments.append(_fit(text.strip(" .")))
+    if not segments[-1]:
+        return ""
+    return "/".join([s or "_" for s in segments[:-1]] + [segments[-1]])
+
+
+def _main_id(attachments) -> int | None:
+    """哪个附件算正文：标了 main 的；没标过就是最早的那个 PDF（手动上传的默认不标）。"""
+    for attachment in attachments:
+        if attachment.role == "main":
+            return attachment.id
+    pdfs = [a for a in attachments if a.original_filename.lower().endswith(".pdf")]
+    return min(a.id for a in pdfs) if pdfs else None
+
+
+def _resolve_filename(*, work: WorkDTO, original_filename: str, naming_template, is_main: bool) -> str:
+    """按模板算出最终文件名（模板里的文件夹部分不进文件名）。后缀始终跟着原始文件名。
 
     **整条渲染结果为空时退回用原始文件名**：模板里的占位全都取不到值（刚导
     进来、还没补元数据的文献常常如此），不这么做的话这个附件会叫 `.pdf`
     ——一个看不见名字、下载下来也认不出是什么的文件。
     """
-    if naming_template is None:
+    patterns = _as_patterns(naming_template)
+    pattern = None if patterns is None else (patterns.main if is_main else patterns.other)
+    if not pattern:
         return original_filename
     ext = os.path.splitext(original_filename)[1]
-    rendered = tidy_separators(
-        render_bracket(naming_template, naming_values(_naming_record(work)), on_missing=ON_MISSING_EMPTY)
-    )
-    return f"{rendered}{ext}" if rendered else original_filename
+    stem = render_path(pattern, _naming_record(work), original_filename).rsplit("/", 1)[-1]
+    return f"{stem}{ext}" if stem else original_filename
 
 
 def _dedupe_filename(filename: str, existing_names: set[str]) -> str:
@@ -213,35 +282,35 @@ def validate_naming_pattern(pattern: str) -> str:
     text = pattern.strip()
     if not text:
         raise ValueError("命名模板不能为空")
-    validate_bracket_template(text, allowed_keys=NAMING_KEYS)
+    validate_bracket_template(text, allowed_keys=TEMPLATE_KEYS)
+    if any(part.strip() in ("", ".", "..") for part in text.split("/")):
+        raise ValueError("模板里的 / 用来分文件夹：不能放在开头或结尾，也不能连用")
     return text
 
 
-def preview_naming(pattern: str) -> str:
+def preview_naming(pattern: str, *, original_filename: str = "paper.pdf") -> str:
     """拿一条**假**记录渲染一遍，给设置页显示"长出来大概是什么样"。
 
     用假数据是因为用户填模板的时候手上没有文献；而且一条固定的示例让几条模板
     的效果可以横着比。pattern 不合法时照实抛，调用方决定怎么说。
     """
-    rendered = tidy_separators(
-        render_bracket(validate_naming_pattern(pattern), naming_values(_PREVIEW_RECORD),
-                       on_missing=ON_MISSING_EMPTY)
-    )
-    return f"{rendered}.pdf" if rendered else "（这个模板在示例上渲染出来是空的）"
+    rendered = render_path(validate_naming_pattern(pattern), _PREVIEW_RECORD, original_filename)
+    ext = os.path.splitext(original_filename)[1]
+    return f"{rendered}{ext}" if rendered else "（这个模板在示例上渲染出来是空的）"
 
 
-def resolve_naming_template(db, *, account_id: int) -> str | None:
-    """上传时该用哪条 pattern。`None` = 保留用户上传时的原始文件名。
+def resolve_naming_template(db, *, account_id: int) -> NamingPatterns | None:
+    """上传时该用哪套模板。`None` = 保留用户上传时的原始文件名。
 
     签名和 2026-10-23 之前**一模一样**，所以
     `app/pages/library/routes_attachments.py` 那两个调用点一个字都没改——
     "命名模板存在哪"换了，"上传时按哪条 pattern 改名"这个问题没换。
     """
     active = active_naming_template(db, account_id=account_id)
-    return active.pattern if active else None
+    return NamingPatterns(active.pattern, active.other_pattern) if active else None
 
 
-def add_naming_template(db, *, account_id: int, name: str, pattern: str):
+def add_naming_template(db, *, account_id: int, name: str, pattern: str, other_pattern: str = ""):
     """加一条。**账号的第一条直接生效。**
 
     不这么做的话，用户加完第一条模板之后上传附件仍然保留原始文件名，而他压根
@@ -249,16 +318,18 @@ def add_naming_template(db, *, account_id: int, name: str, pattern: str):
     和 `features/fulltext.add_proxy` 同一条。
     """
     clean = validate_naming_pattern(pattern)
+    other = validate_naming_pattern(other_pattern) if other_pattern.strip() else ""
     first = not list_naming_templates(db, account_id=account_id)
     return create_naming_template(
-        db, account_id=account_id, name=name, pattern=clean, is_active=first
+        db, account_id=account_id, name=name, pattern=clean, other_pattern=other, is_active=first
     )
 
 
-def edit_naming_template(db, *, template_id: int, name: str, pattern: str):
+def edit_naming_template(db, *, template_id: int, name: str, pattern: str, other_pattern: str = ""):
     """改名字 + 改 pattern。`is_active` 不在这里（它有自己的按钮，§39.G2）。"""
     return _update_naming_template(
-        db, template_id, name=name, pattern=validate_naming_pattern(pattern)
+        db, template_id, name=name, pattern=validate_naming_pattern(pattern),
+        other_pattern=validate_naming_pattern(other_pattern) if other_pattern.strip() else ""
     )
 
 
@@ -299,9 +370,10 @@ def upload_file(
         raise UploadRejected(str(exc)) from exc
     _reset(content)
 
-    final_filename = _resolve_filename(work=work, original_filename=filename, naming_template=naming_template)
-
     existing = list_attachments_for_work(db, work_id)
+    is_main = role == "main" or (_main_id(existing) is None and filename.lower().endswith(".pdf"))
+    final_filename = _resolve_filename(
+        work=work, original_filename=filename, naming_template=naming_template, is_main=is_main)
     existing_names = {a.filename for a in existing}
     conflicting = next((a for a in existing if a.filename == final_filename), None)
     if conflicting is not None:
@@ -420,11 +492,13 @@ def _rename_targets_for_work(
     """
     used: set[str] = set()
     targets: dict[int, str] = {}
+    main_id = _main_id(attachments)
     for attachment in attachments:
         wanted = _resolve_filename(
             work=work,
             original_filename=attachment.original_filename,
             naming_template=naming_template,
+            is_main=attachment.id == main_id,
         )
         final = _dedupe_filename(wanted, used)
         used.add(final)
@@ -474,6 +548,7 @@ def rename_attachment_to_template(
         work=get_work(db, attachment.work_id),
         original_filename=attachment.original_filename,
         naming_template=naming_template,
+        is_main=attachment.id == _main_id(list_attachments_for_work(db, attachment.work_id)),
     )
     siblings = {
         other.filename
@@ -484,6 +559,10 @@ def rename_attachment_to_template(
     if final == attachment.filename:
         return attachment
     return rename_attachment(db, attachment_id, filename=final)
+
+
+def _payload_of(patterns: NamingPatterns | None) -> dict | None:
+    return None if patterns is None else {"main": patterns.main, "other": patterns.other}
 
 
 def enqueue_rename_to_template(db, *, account_id: int) -> JobDTO:
@@ -504,7 +583,7 @@ def enqueue_rename_to_template(db, *, account_id: int) -> JobDTO:
         account_id=account_id,
         kind=JOB_KIND_RENAME,
         counts={"total": 0, "renamed": 0, "unchanged": 0, "failed": 0},
-        payload={"naming_template": resolve_naming_template(db, account_id=account_id)},
+        payload={"naming_template": _payload_of(resolve_naming_template(db, account_id=account_id))},
     )
     db.commit()
     wake_worker()

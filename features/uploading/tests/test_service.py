@@ -4,7 +4,7 @@ from caps.bibformats import Person
 from domain.attachments import list_attachments_for_work
 from domain.jobs import list_child_jobs
 from domain.libraries import create_library
-from domain.works import create_work
+from domain.works import create_work, get_work
 from features.uploading import (
     FilenameConflict,
     UploadInput,
@@ -14,10 +14,13 @@ from features.uploading import (
     enqueue_rename_to_template,
     remove_attachment,
     rename_attachment_to_template,
+    render_path,
+    resolve_naming_template,
     run_rename_job,
     upload_batch,
     upload_file,
 )
+from features.uploading.service import _naming_record
 
 ACCOUNT = 1
 
@@ -261,7 +264,8 @@ def test_two_attachments_on_one_work_that_render_the_same_name_get_deduped(
     _attach(db, blob_store, library_id=library_id, work_id=work.id, filename="a.pdf")
     _attach(db, blob_store, library_id=library_id, work_id=work.id, filename="b.pdf",
             content=PDF_BYTES + b"different")
-    add_naming_template(db, account_id=ACCOUNT, name="A", pattern="[firstauthor:1]_[year]")
+    add_naming_template(db, account_id=ACCOUNT, name="A", pattern="[firstauthor:1]_[year]",
+                        other_pattern="[firstauthor:1]_[year]")
 
     job = _run(db, enqueue_rename_to_template(db, account_id=ACCOUNT))
 
@@ -361,3 +365,48 @@ def test_one_accounts_template_does_not_rename_another_accounts_attachment(
     unchanged = rename_attachment_to_template(db, attachment.id, account_id=ACCOUNT)
 
     assert unchanged.filename == "scan001.pdf"
+
+
+# ── 正文和其他附件两条模板 ───────────────────────────────────────────────
+
+MAIN_PATTERN = "[FIRSTAUTHOR:1]/[Authors:1] [year] - [Title]"
+OTHER_PATTERN = "[FIRSTAUTHOR:1]/[Authors:1] [year] - [Filename]"
+
+
+def _paper(db, library_id, title="APOE and mRNA: a single-cell/atlas view"):
+    return create_work(db, library_id=library_id, title=title, year=2026, authors=(Person(family="McDonald"),))
+
+
+def test_main_pdf_and_other_attachments_use_their_own_pattern(db, library_id, blob_store):
+    work = _paper(db, library_id)
+    add_naming_template(db, account_id=ACCOUNT, name="A", pattern=MAIN_PATTERN, other_pattern=OTHER_PATTERN)
+    template = resolve_naming_template(db, account_id=ACCOUNT)
+    first = upload_file(db, library_id=library_id, work_id=work.id, filename="download.pdf",
+                        content=PDF_BYTES, blob_store=blob_store, naming_template=template)
+    supplement = upload_file(db, library_id=library_id, work_id=work.id, filename="mmc1.txt",
+                             content=TEXT_BYTES, blob_store=blob_store, naming_template=template)
+    # 没标 main 的第一个 PDF 算正文；文件夹部分不进文件名；`/`、`:` 不会漏进名字
+    assert first.filename == "McDonald 2026 - APOE and mRNA a single-cell atlas view.pdf"
+    assert supplement.filename == "McDonald 2026 - mmc1.txt"
+    assert render_path(MAIN_PATTERN, _naming_record(get_work(db, work.id)), "x.pdf").startswith("M/McDonald 2026 - ")
+    job = _run(db, enqueue_rename_to_template(db, account_id=ACCOUNT))
+    assert job.counts["renamed"] == 0 and job.counts["failed"] == 0
+
+
+def test_empty_other_pattern_keeps_the_original_name_and_long_titles_are_cut(db, library_id, blob_store):
+    work = _paper(db, library_id, title="very long words " * 30)
+    add_naming_template(db, account_id=ACCOUNT, name="A", pattern=MAIN_PATTERN)
+    _attach(db, blob_store, library_id=library_id, work_id=work.id, filename="a.pdf")
+    _attach(db, blob_store, library_id=library_id, work_id=work.id, filename="b.pdf",
+            content=PDF_BYTES + b"different")
+    _run(db, enqueue_rename_to_template(db, account_id=ACCOUNT))
+    main, other = sorted(list_attachments_for_work(db, work.id), key=lambda a: a.id)
+    assert other.filename == "b.pdf"
+    stem = main.filename.removesuffix(".pdf")
+    assert len(stem.encode()) <= 200 and stem.endswith(("very", "long", "words"))
+
+
+@pytest.mark.parametrize("pattern", ["/[year]", "[year]/", "a//[year]", "../[year]"])
+def test_folder_separators_must_make_sense(db, pattern):
+    with pytest.raises(ValueError):
+        add_naming_template(db, account_id=ACCOUNT, name="A", pattern=pattern)

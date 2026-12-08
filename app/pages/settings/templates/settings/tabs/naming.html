@@ -1,13 +1,18 @@
-  {%- macro naming_fields(tid, name, pattern) -%}
+  {%- macro naming_fields(tid, name, pattern, other_pattern) -%}
           <label class="settings-field-label muted" for="naming-name-{{ tid }}">名字</label>
           <input type="text" class="form-control form-control-sm" name="name"
                  id="naming-name-{{ tid }}" value="{{ name }}"
                  placeholder="给自己看的，比如「按作者年份」" aria-label="模板名字" required>
-          <label class="settings-field-label muted" for="naming-pattern-{{ tid }}">命名模板</label>
+          <label class="settings-field-label muted" for="naming-pattern-{{ tid }}">正文 PDF</label>
           <input type="text" class="form-control form-control-sm" name="pattern"
                  id="naming-pattern-{{ tid }}" value="{{ pattern }}"
-                 placeholder="[firstauthor]_[year]_[title:30]"
-                 aria-label="命名模板" required>
+                 placeholder="[FIRSTAUTHOR:1]/[Authors:1] [year] - [Title]"
+                 aria-label="正文 PDF 命名模板" required>
+          <label class="settings-field-label muted" for="naming-other-{{ tid }}">其他附件</label>
+          <input type="text" class="form-control form-control-sm" name="other_pattern"
+                 id="naming-other-{{ tid }}" value="{{ other_pattern }}"
+                 placeholder="[FIRSTAUTHOR:1]/[Authors:1] [year] - [Filename]（留空 = 保留原名）"
+                 aria-label="其他附件命名模板">
           <span class="muted" style="font-size:.85rem">占位有哪些、长出来什么样，看标题栏那个 <code>?</code>。后缀不用写，始终跟着原始文件名。</span>
   {%- endmacro -%}
 
@@ -41,7 +46,15 @@
             一条都没生效（或者一条都没有）就<strong>保留你上传时的原始文件名</strong>。
           </p>
           <p>
+            每条模板分两栏：<strong>正文 PDF</strong> 和<strong>其他附件</strong>（补充材料等；留空就保留原名）。
+            没有标过正文的文献，最早的那个 PDF 算正文。
+          </p>
+          <p>
             <strong>后缀不用写进模板</strong>，它始终跟着原始文件名走。
+          </p>
+          <p>
+            <code>/</code> 用来分文件夹，例如 <code>[FIRSTAUTHOR:1]/…</code> 按第一作者首字母分。
+            现在下载和显示只用最后一段文件名，文件夹部分留给网盘存附件时用。
           </p>
           <p class="mb-1">可用的占位：</p>
           <ul class="mb-2">
@@ -58,7 +71,7 @@
           <p>
             <strong>占位的写法决定输出的大小写</strong>：<code>[firstauthor]</code>
             全小写、<code>[FIRSTAUTHOR]</code> 全大写、<code>[Firstauthor]</code>
-            首字母大写。
+            只把第一个字母大写、其余保留原文。
           </p>
           <p>
             几个例子：<code>[firstauthor]_[year]_[title:30]</code> ·
@@ -96,8 +109,10 @@
               <span class="fw-bold">{{ row.name }}</span>
             </div>
             <div class="settings-panels">
-              <div class="settings-panel" data-panel="pattern" hidden>模板：{{ row.pattern }}
-示例文献上长出来：{{ naming_previews[row.id] }}</div>
+              <div class="settings-panel" data-panel="pattern" hidden>正文 PDF：{{ row.pattern }}
+示例：{{ naming_previews[row.id] }}
+其他附件：{{ row.other_pattern or "（留空）" }}
+示例：{{ naming_other_previews[row.id] }}</div>
             </div>
           </div>
           <div class="d-flex gap-2 align-items-center settings-row-actions">
@@ -148,7 +163,7 @@
         <form method="post" action="/settings/naming-templates/{{ row.id }}/update"
               class="settings-edit" id="naming-edit-{{ row.id }}"
               {% if not open_edit %}hidden{% endif %}>
-          {{ naming_fields(row.id, row.name, row.pattern) }}
+          {{ naming_fields(row.id, row.name, row.pattern, row.other_pattern) }}
           <div class="settings-edit-actions">
             <button type="button" class="btn btn-sm"
                     onclick="__cancelSettingsEdit(this)">取消</button>
@@ -204,7 +219,7 @@
       </form>
       <form method="post" action="/settings/naming-templates" class="settings-edit" id="naming-new"
             {% if edit_panel != "naming-new" %}hidden{% endif %}>
-        {{ naming_fields(0, "", "") }}
+        {{ naming_fields(0, "", "", "") }}
         <div class="settings-edit-actions">
           <button type="button" class="btn btn-sm"
                   onclick="__cancelSettingsEdit(this)">取消</button>

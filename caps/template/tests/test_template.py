@@ -32,10 +32,10 @@ class TestBracketBasic:
 
 class TestBracketCase:
 
-    def test_title_case_key_title_output(self):
-        assert render_bracket("[Title]", {"title": "attention is all you need"}) == (
-            "Attention Is All You Need"
-        )
+    def test_title_case_key_only_capitalizes_the_first_letter(self):
+        """逐词大写会把 `APOE`、`McDonald`、`Alzheimer's` 改坏。"""
+        assert render_bracket("[Title]", {"title": "mRNA of APOE in Alzheimer's"}) == "MRNA of APOE in Alzheimer's"
+        assert render_bracket("[Authors:1]", {"authors": ("McDonald", "Li")}) == "McDonald"
 
     def test_mixed_case_key_untouched(self):
         """混写当作显式的"别碰大小写"。"""

@@ -36,6 +36,7 @@ class NamingTemplateDTO:
     account_id: int
     name: str
     pattern: str
+    other_pattern: str
     is_active: bool
     created_at: datetime
     updated_at: datetime
@@ -47,6 +48,7 @@ def _to_dto(row: NamingTemplate) -> NamingTemplateDTO:
         account_id=row.account_id,
         name=row.name,
         pattern=row.pattern,
+        other_pattern=row.other_pattern,
         is_active=bool(row.is_active),
         created_at=row.created_at,
         updated_at=row.updated_at,
@@ -107,7 +109,7 @@ def active_naming_template(db: Session, *, account_id: int) -> NamingTemplateDTO
 
 
 def create_naming_template(
-    db: Session, *, account_id: int, name: str, pattern: str, is_active: bool = False
+    db: Session, *, account_id: int, name: str, pattern: str, other_pattern: str = "", is_active: bool = False
 ) -> NamingTemplateDTO:
     """加一条。
 
@@ -122,7 +124,8 @@ def create_naming_template(
     if is_active:
         _demote_all(db, account_id=account_id)
     row = NamingTemplate(
-        account_id=account_id, name=clean_name, pattern=clean_pattern, is_active=is_active
+        account_id=account_id, name=clean_name, pattern=clean_pattern, other_pattern=other_pattern.strip(),
+        is_active=is_active
     )
     db.add(row)
     db.flush()
@@ -130,7 +133,8 @@ def create_naming_template(
 
 
 def update_naming_template(
-    db: Session, template_id: int, *, name: str | object = _UNSET, pattern: str | object = _UNSET
+    db: Session, template_id: int, *, name: str | object = _UNSET, pattern: str | object = _UNSET,
+    other_pattern: str | object = _UNSET,
 ) -> NamingTemplateDTO:
     """改名字 / 改 pattern。**不传的不动**（部分更新）。
 
@@ -146,6 +150,8 @@ def update_naming_template(
         row.name = clean_name
     if pattern is not _UNSET:
         row.pattern = _clean(str(pattern), what="命名模板")
+    if other_pattern is not _UNSET:
+        row.other_pattern = str(other_pattern).strip()
     db.flush()
     return _to_dto(row)
 

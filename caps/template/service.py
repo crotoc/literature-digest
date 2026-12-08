@@ -96,7 +96,8 @@ class Placeholder:
 def _case_transform(written: str) -> str:
     """占位名的写法决定输出的大小写。
 
-    `[year]` → 原样小写、`[Title]` → 词首大写、`[FIRSTAUTHOR]` → 全大写、
+    `[year]` → 原样小写、`[Title]` → 只把第一个字母大写（其余保留原文，`APOE`、`McDonald` 不被改坏）、
+    `[FIRSTAUTHOR]` → 全大写、
     `[firstAuthor]`（混写）→ **不动**，当作显式的"别碰大小写"。
     """
     if written.isupper():
@@ -114,7 +115,7 @@ def _apply_case(value: str, mode: str) -> str:
     if mode == "lower":
         return value.lower()
     if mode == "title":
-        return value.title()
+        return value[:1].upper() + value[1:]
     return value
 
 
@@ -233,6 +234,11 @@ SEPARATOR_CHARS = " _-"
 _SEPARATOR_RUN = re.compile(r"([\s_-])[\s_-]+")
 
 
+def _keep_one(run: re.Match) -> str:
+    """一串分隔符留一个；写成 ` - ` 的（`Wang 2026 - Title`）整个保住。"""
+    return " - " if " - " in run.group(0) else run.group(1)
+
+
 def tidy_separators(text: str) -> str:
     """把连续的分隔符折叠成一个、首尾的去掉。
 
@@ -248,7 +254,7 @@ def tidy_separators(text: str) -> str:
     >>> tidy_separators("_2026_")
     '2026'
     """
-    return _SEPARATOR_RUN.sub(r"\1", text).strip(SEPARATOR_CHARS)
+    return _SEPARATOR_RUN.sub(_keep_one, text).strip(SEPARATOR_CHARS)
 
 
 # ── Jinja（给 prompt）─────────────────────────────────────────────────────
