@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 
 from app.shell import backups as service
 from app.shell.deps import current_account, db
@@ -113,15 +113,34 @@ def delete_route(record_id: int, account: AccountDTO | None = Depends(current_ac
     return RedirectResponse("/backups", status_code=303)
 
 
+@router.post("/backups/import/chunk")
+def import_chunk_route(
+    chunk: UploadFile = File(...), token: str = Form(""), offset: int = Form(0),
+    account: AccountDTO | None = Depends(current_account),
+):
+    if account is None:
+        return JSONResponse({"error": "登录已失效，请刷新页面重新登录"}, status_code=401)
+    try:
+        token, received = service.append_chunk(account.id, token, offset, chunk.file)
+    except service.ChunkOutOfOrder as exc:
+        return JSONResponse({"error": str(exc), "received": exc.received}, status_code=409)
+    except service.BackupError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    return JSONResponse({"token": token, "received": received})
+
+
 @router.post("/backups/import/preview", response_class=HTMLResponse)
 def import_preview_route(
-    request: Request, file: UploadFile = File(...), passphrase: str = Form(""),
+    request: Request, file: UploadFile | None = File(None), token: str = Form(""), passphrase: str = Form(""),
     account: AccountDTO | None = Depends(current_account), session=Depends(db),
 ):
     if account is None:
         return RedirectResponse("/login", status_code=303)
     try:
-        token = service.stage_upload(account.id, file.file)
+        if not token:                       # 浏览器没开脚本时整个文件直接传
+            if file is None:
+                raise service.BackupError("请选择备份文件")
+            token = service.stage_upload(account.id, file.file)
         report = service.import_staged(session, account.id, token, passphrase, dry_run=True)
     except Exception as exc:  # noqa: BLE001
         session.rollback()

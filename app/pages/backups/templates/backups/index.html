@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block title %}备份与迁移 · ScholarMind{% endblock %}
 {% block content %}
-<div class="row g-3">
+<div class="row g-3" id="bk-root">
   <div class="col-12">
     <h2 class="mb-1">备份与迁移</h2>
     <p class="text-muted mb-0">把你这个账号的数据打成一个口令加密的 <code>.smb</code> 文件，可以下载保存，也可以导入到别的 ScholarMind（别的服务器、别的账号）。导入<strong>永远不会覆盖</strong>已有内容：文献库会作为新文库加进来，设置按名字合并。</p>
@@ -60,7 +60,7 @@
       <h4 class="card-title">导入备份</h4>
       {% if preview %}
         <div class="alert alert-info">
-          {% if preview.token %}<strong>预览（还没有写入任何东西）：</strong>{% else %}<strong>导入结果：</strong>{% endif %}
+          {% if preview.token %}<strong>文件已上传并校验通过。下面只是预览，还没有写入——点「确认导入」才会导入：</strong>{% else %}<strong>✅ 导入成功：</strong>{% endif %}
           <ul class="mb-0">
             {% for table, counts in preview.report.summary().items() %}
               <li><code>{{ table }}</code>：新增 {{ counts['新增'] }}{% if counts['已存在'] %}，已存在 {{ counts['已存在'] }}（保留原样）{% endif %}{% if counts['跳过'] %}，跳过 {{ counts['跳过'] }}{% endif %}</li>
@@ -87,6 +87,10 @@
         <label class="form-label">口令</label>
         <input class="form-control mb-2" type="password" name="passphrase" autocomplete="off" required>
         <button class="btn btn-outline-primary" type="submit">上传并预览</button>
+        <div class="d-none my-2" id="bk-progress">
+          <div class="progress"><div class="progress-bar" role="progressbar" style="width:0%"></div></div>
+          <div class="small mt-1" role="status"></div>
+        </div>
         <div class="form-text">先预览会新增什么，确认后才真正导入。整台服务器的迁移包（命令行导出的）不能在这里导入。</div>
       </form>
       {% endif %}
@@ -134,16 +138,101 @@
 </div>
 <script>
 (function () {
-  var form = document.getElementById('bk-import');
-  if (!form) { return; }
+  var CHUNK = 5 * 1048576;           // 每块够小，慢网速下也不会撞反向代理的 60 秒请求超时
   var gb = function (n) { return (n / 1073741824).toFixed(1) + ' GB'; };
-  form.addEventListener('submit', function (event) {
+  var mb = function (n) { return (n / 1048576).toFixed(1) + ' MB'; };
+
+  function sendChunk(file, token, offset, onBytes) {
+    return new Promise(function (resolve, reject) {
+      var data = new FormData();
+      data.append('token', token);
+      data.append('offset', offset);
+      data.append('chunk', file.slice(offset, offset + CHUNK), 'chunk');
+      var xhr = new XMLHttpRequest();
+      xhr.open('POST', '/backups/import/chunk');
+      xhr.upload.onprogress = function (e) { onBytes(offset + Math.min(e.loaded, file.size - offset)); };
+      xhr.onload = function () {
+        var reply = {};
+        try { reply = JSON.parse(xhr.responseText); } catch (err) { /* 非 JSON：按状态码处理 */ }
+        if (xhr.status === 200) { resolve(reply); return; }
+        if (xhr.status === 409) { resolve({ token: token, received: reply.received }); return; }
+        reject({ message: reply.error || ('服务器返回 ' + xhr.status), fatal: xhr.status < 500 });
+      };
+      xhr.onerror = function () { reject({ message: '连接中断' }); };
+      xhr.send(data);
+    });
+  }
+
+  async function upload(form) {
     var file = form.querySelector('input[type=file]').files[0];
-    if (!file || file.size <= Number(form.dataset.largeBytes)) { return; }
-    var free = Number(form.dataset.freeBytes), need = file.size * 3;   // 上传缓存 + 暂存包 + 解出的文件
-    var text = '这个备份非常大：' + gb(file.size) + '。\n导入大约需要 ' + gb(need) + ' 磁盘空间，服务器现在剩 ' + gb(free) + '。\n'
-      + (need > free ? '⚠️ 空间很可能不够。\n' : '') + '确认继续上传吗？';
-    if (!window.confirm(text)) { event.preventDefault(); }
+    var button = form.querySelector('button[type=submit]');
+    var box = form.querySelector('#bk-progress');
+    var bar = box.querySelector('.progress-bar');
+    var status = box.querySelector('[role=status]');
+    var show = function (sent) {
+      var percent = file.size ? Math.floor(sent * 100 / file.size) : 100;
+      bar.style.width = percent + '%';
+      status.textContent = '正在上传 ' + percent + '%（' + mb(sent) + ' / ' + mb(file.size) + '），请不要关闭页面';
+    };
+    button.disabled = true;
+    box.classList.remove('d-none');
+    status.classList.remove('text-danger');
+    try {
+      var token = '', sent = 0, failures = 0;
+      show(0);
+      while (sent < file.size) {
+        try {
+          var reply = await sendChunk(file, token, sent, show);
+          token = reply.token; sent = reply.received; failures = 0;
+          show(sent);
+        } catch (err) {
+          if (err.fatal || ++failures > 5) { throw err; }
+          status.textContent = err.message + '，' + failures + ' 秒后重试…';
+          await new Promise(function (r) { setTimeout(r, failures * 1000); });
+        }
+      }
+      bar.classList.add('progress-bar-striped', 'progress-bar-animated');
+      status.textContent = '上传完成，服务器正在解密校验（大文件要几分钟）…';
+      var data = new FormData();
+      data.append('token', token);
+      data.append('passphrase', form.querySelector('input[name=passphrase]').value);
+      var response = await fetch('/backups/import/preview', { method: 'POST', body: data });
+      if (!response.ok) { throw { message: '服务器返回 ' + response.status }; }
+      var fresh = new DOMParser().parseFromString(await response.text(), 'text/html').getElementById('bk-root');
+      if (!fresh) { window.location.reload(); return; }
+      document.getElementById('bk-root').replaceWith(fresh);
+      var alertBox = fresh.querySelector('.alert');
+      if (alertBox) { alertBox.scrollIntoView({ block: 'center' }); }
+    } catch (err) {
+      button.disabled = false;
+      bar.classList.remove('progress-bar-animated');
+      status.classList.add('text-danger');
+      status.textContent = '失败：' + (err.message || err);
+    }
+  }
+
+  document.addEventListener('submit', function (event) {
+    var form = event.target;
+    if (form.id !== 'bk-import') {
+      // 导入确认、生成备份都要跑一阵：把按钮换成进行中，免得以为没反应、重复点
+      var action = form.getAttribute('action');
+      if (action === '/backups/import/confirm' || action === '/backups/create') {
+        var button = form.querySelector('button[type=submit]');
+        button.disabled = true;
+        button.textContent = '处理中，请不要关闭页面…';
+      }
+      return;
+    }
+    event.preventDefault();
+    var file = form.querySelector('input[type=file]').files[0];
+    if (!file) { return; }
+    if (file.size > Number(form.dataset.largeBytes)) {
+      var free = Number(form.dataset.freeBytes), need = file.size * 2;   // 暂存的包 + 解出的文件
+      var text = '这个备份非常大：' + gb(file.size) + '。\n导入大约需要 ' + gb(need) + ' 磁盘空间，服务器现在剩 ' + gb(free) + '。\n'
+        + (need > free ? '⚠️ 空间很可能不够。\n' : '') + '确认继续上传吗？';
+      if (!window.confirm(text)) { return; }
+    }
+    upload(form);
   });
 })();
 (function () {

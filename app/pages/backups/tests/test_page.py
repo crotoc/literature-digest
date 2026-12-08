@@ -103,3 +103,26 @@ def test_import_refuses_garbage_and_wrong_passphrase(client):
     bad = client.post("/backups/import/preview", files={"file": ("x.smb", b"not a bundle")},
                       data={"passphrase": "whatever passphrase"})
     assert "不是 ScholarMind 加密文件" in bad.text
+
+
+def test_chunked_upload_reassembles_the_file_and_previews_it(client):
+    _register(client, "chunker")
+    created = client.post("/backups/create", data={"tier_settings": "1", "tier_library": "1"})
+    passphrase = _passphrase_from(created.text)
+    record_id = re.search(r"/backups/(\d+)/download", created.text).group(1)
+    data = client.get(f"/backups/{record_id}/download").content
+    middle = len(data) // 2
+
+    first = client.post("/backups/import/chunk", data={"offset": "0"}, files={"chunk": data[:middle]}).json()
+    wrong = client.post("/backups/import/chunk", data={"token": first["token"], "offset": "0"},
+                        files={"chunk": data[:middle]})
+    assert wrong.status_code == 409 and wrong.json()["received"] == middle          # 重发的块不会写两遍
+    rest = client.post("/backups/import/chunk", data={"token": first["token"], "offset": str(middle)},
+                       files={"chunk": data[middle:]}).json()
+    assert rest["received"] == len(data)
+    preview = client.post("/backups/import/preview", data={"token": first["token"], "passphrase": passphrase})
+    assert "点「确认导入」才会导入" in preview.text
+
+    client.cookies.clear()
+    assert client.post("/backups/import/chunk", data={"offset": "0"}, files={"chunk": b"x"}).status_code == 401
+

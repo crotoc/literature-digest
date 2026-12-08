@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import io
 import os
 import re
 import secrets
@@ -213,6 +214,35 @@ def stage_upload(account_id: int, source: BinaryIO, *, paths: Paths | None = Non
     return token
 
 
+class ChunkOutOfOrder(BackupError):
+    """这一块接不上已经收到的部分；`received` 告诉浏览器从哪里续。"""
+
+    def __init__(self, received: int) -> None:
+        super().__init__("上传的分块接不上，从已收到的位置续传")
+        self.received = received
+
+
+def append_chunk(
+    account_id: int, token: str, offset: int, source: BinaryIO, *, paths: Paths | None = None,
+) -> tuple[str, int]:
+    """分块上传：每个请求很小，不会被反向代理的请求超时掐断。`token` 为空表示第一块。返回 (token, 已收字节)。"""
+    paths = paths or default_paths()
+    if not token:
+        token = stage_upload(account_id, io.BytesIO(), paths=paths)
+    path = _staged(account_id, token, paths)
+    received = path.stat().st_size
+    if offset != received:
+        raise ChunkOutOfOrder(received)
+    try:
+        with path.open("ab") as out:
+            while chunk := source.read(1 << 20):
+                out.write(chunk)
+    except OSError as exc:
+        path.unlink(missing_ok=True)
+        raise BackupError(f"保存上传文件失败（磁盘空间可能不够）：{exc.strerror or exc}") from exc
+    return token, path.stat().st_size
+
+
 def _clean_incoming(folder: Path) -> None:
     for old in folder.glob("*.smb"):
         if time.time() - old.stat().st_mtime > _INCOMING_TTL:
@@ -264,7 +294,7 @@ def describe_upload(account_id: int, token: str, passphrase: str, *, paths: Path
 
 
 __all__ = [
-    "KEEP_LOCAL", "LARGE_UPLOAD_BYTES",
+    "KEEP_LOCAL", "LARGE_UPLOAD_BYTES", "ChunkOutOfOrder", "append_chunk",
     "free_bytes", "BackupError", "BadPassword", "CreatedBackup", "Paths", "RevealLocked", "create_backup",
     "default_paths", "delete_backup", "describe_upload", "generate_passphrase", "import_record", "import_staged",
     "local_file", "reveal", "stage_upload",
