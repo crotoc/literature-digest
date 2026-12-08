@@ -43,6 +43,7 @@ from domain.backups import (
     note_reveal_failure,
     reveal_passphrase,
     stored_passphrase,
+    update_summary,
 )
 from infra.config import settings
 
@@ -141,7 +142,9 @@ def create_backup(
 
 
 def _prune(db: Session, account_id: int, paths: Paths) -> None:
-    for old in list_records(db, account_id=account_id)[KEEP_LOCAL:]:
+    # 只轮换自己导出的；导入进来的文件由用户自己删，不占这 10 个名额
+    exports = [r for r in list_records(db, account_id=account_id) if r.summary.get("origin") != "import"]
+    for old in exports[KEEP_LOCAL:]:
         if old.storage == "local":
             (paths.backups_dir / old.location).unlink(missing_ok=True)
         delete_record(db, account_id=account_id, record_id=old.id)
@@ -292,24 +295,51 @@ def _staged(account_id: int, token: str, paths: Paths) -> Path:
 
 def import_staged(
     db: Session, account_id: int, token: str, passphrase: str, *, dry_run: bool, only: set[str] | None = None,
-    paths: Paths | None = None,
+    new_names: dict[int, str] | None = None, paths: Paths | None = None,
 ) -> AccountImportReport:
-    """预览（dry_run）或正式导入暂存的包。正式导入成功后删掉暂存文件。"""
+    """预览（dry_run）或正式导入暂存的包。正式导入成功后，这个文件移进备份记录（可再导入、可删）。"""
     paths = paths or default_paths()
     path = _staged(account_id, token, paths)
     with path.open("rb") as src:
         report = import_account_bundle(db, account_id=account_id, src=src, passphrase=passphrase,
                                        secret_key=paths.secret_key, blob_root=paths.blob_root, dry_run=dry_run,
-                                       only=only)
+                                       only=only, new_names=new_names)
     if not dry_run:
-        _remove_upload(path)
+        _file_into_records(db, account_id, path, report, only, new_names, paths)
     return report
 
 
+def _history_entry(report: AccountImportReport, only: set[str] | None, new_names: dict[int, str] | None) -> dict:
+    chosen = [p for p in report.parts if only is None or p["key"] in only]
+    libraries = []
+    if only is None or "library" in only:
+        libraries = [(new_names or {}).get(lib["id"]) or lib["suggested"] for lib in report.libraries]
+    return {"at": datetime.now(UTC).strftime("%Y-%m-%d %H:%M"), "libraries": libraries,
+            "parts": [f"{p['label'].split('（')[0].split('——')[0]}：{p['detail']}" for p in chosen]}
+
+
+def _file_into_records(db, account_id: int, path: Path, report, only, new_names, paths: Paths) -> None:
+    note = path.with_suffix(".name")
+    original = note.read_text(encoding="utf-8") if note.is_file() else ""
+    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+    filename = f"imported-{stamp}-{path.stem[:6]}.smb"
+    folder = paths.backups_dir / str(account_id)
+    folder.mkdir(parents=True, exist_ok=True)
+    path.rename(folder / filename)
+    note.unlink(missing_ok=True)
+    manifest = report.manifest
+    create_record(
+        db, account_id=account_id, filename=original or filename, size_bytes=(folder / filename).stat().st_size,
+        location=f"{account_id}/{filename}", tiers=list(manifest.tiers), include_secrets=bool(manifest.secrets_count),
+        summary={"origin": "import", "imports": [_history_entry(report, only, new_names)]},
+        passphrase_ciphertext=None)
+
+
 def import_record(
-    db: Session, account_id: int, record_id: int, passphrase: str, *, dry_run: bool, paths: Paths | None = None,
+    db: Session, account_id: int, record_id: int, passphrase: str, *, dry_run: bool, only: set[str] | None = None,
+    new_names: dict[int, str] | None = None, paths: Paths | None = None,
 ) -> AccountImportReport:
-    """导入一份本机已有的备份记录（REST/AI 控制用）。"""
+    """导入一份记录里的备份（页面、REST、AI 控制共用）。"""
     paths = paths or default_paths()
     record = get_record(db, account_id=account_id, record_id=record_id)
     if not passphrase:                                  # 没给口令：用系统替这份备份存的那个
@@ -317,8 +347,14 @@ def import_record(
         if not passphrase:
             raise BackupError("这份备份的口令是你自己保管的，请把口令一起给出来")
     with local_file(record, paths=paths).open("rb") as src:
-        return import_account_bundle(db, account_id=account_id, src=src, passphrase=passphrase,
-                                     secret_key=paths.secret_key, blob_root=paths.blob_root, dry_run=dry_run)
+        report = import_account_bundle(db, account_id=account_id, src=src, passphrase=passphrase,
+                                       secret_key=paths.secret_key, blob_root=paths.blob_root, dry_run=dry_run,
+                                       only=only, new_names=new_names)
+    if not dry_run:
+        summary = dict(record.summary)
+        summary["imports"] = [*summary.get("imports", []), _history_entry(report, only, new_names)][-20:]
+        update_summary(db, account_id=account_id, record_id=record_id, summary=summary)
+    return report
 
 
 def describe_upload(account_id: int, token: str, passphrase: str, *, paths: Paths | None = None):

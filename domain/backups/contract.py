@@ -15,6 +15,7 @@ from domain.backups.service import (
     note_reveal_failure,
     reveal_passphrase,
     stored_passphrase,
+    update_summary,
 )
 
 __all__ = [
@@ -31,5 +32,5 @@ __all__ = [
     "note_download",
     "note_reveal_failure",
     "reveal_passphrase",
-    "stored_passphrase",
+    "stored_passphrase", "update_summary",
 ]

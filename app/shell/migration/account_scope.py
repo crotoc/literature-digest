@@ -161,6 +161,8 @@ class TableReport:
     exported_or_added: int = 0
     already_present: int = 0
     skipped: int = 0
+    #: 因为同名而保留现有、没导入的那些名字
+    kept_names: list[str] = field(default_factory=list)
 
 
 def selected_specs(tiers: set[str]) -> list[Spec]:
@@ -250,7 +252,7 @@ def _revive(table, row: dict) -> dict:
 
 def import_rows(
     db: Session, account_id: int, rows_by_table: dict[str, list[dict]], *,
-    unwrap: Callable[[str], str] | None = None,
+    unwrap: Callable[[str], str] | None = None, new_names: dict[int, str] | None = None,
 ) -> dict[str, TableReport]:
     """把 `export_rows` 的数据加进 `account_id`。不提交；调用方决定 commit（正式）或 rollback（预览）。"""
     tables = Base.metadata.tables
@@ -258,7 +260,7 @@ def import_rows(
     merged: dict[str, set[int]] = {}               # 因「已存在」被合并掉的行（旧 id）
     reports: dict[str, TableReport] = {}
     home: dict[str, dict[int, int]] = {}           # 表 → 旧 id → 它落进了哪个新文库（分库时要先指对库）
-    library_names = _existing_library_names(db, account_id)
+    library_names = existing_library_names(db, account_id)
 
     for spec in SPECS:
         rows = rows_by_table.get(spec.table)
@@ -281,7 +283,8 @@ def import_rows(
                 continue
 
             if spec.table == "libraries":
-                row["name"] = _unique_name(row.get("name") or "文献库", library_names)
+                wanted = ((new_names or {}).get(old_id) or "").strip()[:200]
+                row["name"] = unique_name(wanted or row.get("name") or "文献库", library_names)
                 library_names.add(row["name"])
             elif spec.table == "library_members":
                 row["role"] = "owner"
@@ -303,6 +306,7 @@ def import_rows(
                     idmap[spec.table][old_id] = existing
                     merged[spec.table].add(old_id)
                     report.already_present += 1
+                    report.kept_names.append(str(row.get("name") or f"{row.get('module')}.{row.get('key')}"))
                     continue
 
             library_id = None
@@ -346,14 +350,14 @@ def _find_existing(db: Session, table, account_id: int, merge: tuple[str, ...], 
     return db.execute(stmt).scalar()
 
 
-def _existing_library_names(db: Session, account_id: int) -> set[str]:
+def existing_library_names(db: Session, account_id: int) -> set[str]:
     libraries, members = Base.metadata.tables["libraries"], Base.metadata.tables["library_members"]
     stmt = select(libraries.c.name).join(members, members.c.library_id == libraries.c.id).where(
         members.c.account_id == account_id)
     return {r[0] for r in db.execute(stmt)}
 
 
-def _unique_name(name: str, taken: set[str]) -> str:
+def unique_name(name: str, taken: set[str]) -> str:
     if name not in taken:
         return name
     n = 1
@@ -365,4 +369,5 @@ def _unique_name(name: str, taken: set[str]) -> str:
 
 
 __all__ = ["SPECS", "TIERS", "AccountScopeError", "Spec", "TableReport", "export_rows", "import_rows",
-           "selected_specs", "PARTS", "choose_parts", "describe_parts"]
+           "selected_specs", "PARTS", "choose_parts", "describe_parts",
+           "existing_library_names", "unique_name"]

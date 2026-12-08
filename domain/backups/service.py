@@ -94,6 +94,12 @@ def get_record(db: Session, *, account_id: int, record_id: int) -> BackupDTO:
     return _dto(_own(db, account_id, record_id))
 
 
+def update_summary(db: Session, *, account_id: int, record_id: int, summary: dict) -> None:
+    """整个换掉给人看的摘要（导入历史记在这里面）。"""
+    _own(db, account_id, record_id).summary_json = dict(summary)
+    db.flush()
+
+
 def delete_record(db: Session, *, account_id: int, record_id: int) -> None:
     db.delete(_own(db, account_id, record_id))
     db.flush()

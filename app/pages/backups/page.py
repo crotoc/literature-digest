@@ -162,22 +162,54 @@ def import_preview_route(
         session.rollback()
         # 文件已经传上来了：留着凭据，改口令重试，不用重传
         return _render(request, session, account, error=_message_for(exc), retry_token=token)
-    return _render(request, session, account, preview={"token": token, "report": report})
+    return _render(request, session, account, preview={
+        "pending": True, "token": token, "record_id": 0, "report": report, "need_passphrase": True})
+
+
+@router.post("/backups/{record_id}/import/preview", response_class=HTMLResponse)
+def record_preview_route(
+    request: Request, record_id: int, passphrase: str = Form(""),
+    account: AccountDTO | None = Depends(current_account), session=Depends(db),
+):
+    """记录里的备份再导入：系统存着口令的不用输。"""
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+    try:
+        report = service.import_record(session, account.id, record_id, passphrase.strip(), dry_run=True)
+        record = get_record(session, account_id=account.id, record_id=record_id)
+    except BackupNotFound:
+        return _render(request, session, account, error="找不到这份备份")
+    except Exception as exc:  # noqa: BLE001
+        session.rollback()
+        return _render(request, session, account, error=_message_for(exc))
+    return _render(request, session, account, preview={
+        "pending": True, "record_id": record_id, "token": "", "report": report,
+        "need_passphrase": not record.has_stored_passphrase})
 
 
 @router.post("/backups/import/confirm", response_class=HTMLResponse)
 def import_confirm_route(
     request: Request, token: str = Form(""), passphrase: str = Form(""), parts: list[str] = Form([]),
+    record_id: int = Form(0), library_ids: list[int] = Form([]), library_names: list[str] = Form([]),
     account: AccountDTO | None = Depends(current_account), session=Depends(db),
 ):
     if account is None:
         return RedirectResponse("/login", status_code=303)
+    new_names = dict(zip(library_ids, library_names, strict=False))
     try:
         if not parts:
             raise service.BackupError("请至少勾选一项要导入的内容")
-        report = service.import_staged(session, account.id, token, passphrase.strip(), dry_run=False, only=set(parts))
+        if record_id:
+            report = service.import_record(session, account.id, record_id, passphrase.strip(), dry_run=False,
+                                           only=set(parts), new_names=new_names)
+        else:
+            report = service.import_staged(session, account.id, token, passphrase.strip(), dry_run=False,
+                                           only=set(parts), new_names=new_names)
+        session.commit()
+    except BackupNotFound:
+        return _render(request, session, account, error="找不到这份备份")
     except Exception as exc:  # noqa: BLE001
         session.rollback()
         return _render(request, session, account, error=_message_for(exc), retry_token=token)
-    return _render(request, session, account, message="导入完成。", preview={"token": None, "report": report},
-                   imported_parts=set(parts))
+    return _render(request, session, account, message="导入完成。",
+                   preview={"pending": False, "report": report}, imported_parts=set(parts))

@@ -20,9 +20,11 @@ from app.shell.migration.account_scope import (
     TableReport,
     choose_parts,
     describe_parts,
+    existing_library_names,
     export_rows,
     import_rows,
     selected_specs,
+    unique_name,
 )
 from app.shell.migration.service import (
     FORMAT,
@@ -49,6 +51,15 @@ class AccountImportReport:
     blobs_already_present: int = 0
     #: 包里有哪几项可选（不受 `only` 影响）
     parts: list = field(default_factory=list)
+    #: 包里的文库：{id, name, works, exists, suggested}，给页面提示重名、让用户改名
+    libraries: list = field(default_factory=list)
+
+    def kept(self) -> list[tuple[str, list[str]]]:
+        """因为同名而保留现有版本的设置。"""
+        labels = (("connections", "连接"), ("ai_review_templates", "点评模板"), ("ai_tag_templates", "标签模板"),
+                  ("naming_templates", "命名模板"), ("intents", "研究意图"), ("settings_account", "账号偏好"))
+        return [(label, self.tables[t].kept_names) for t, label in labels
+                if t in self.tables and self.tables[t].kept_names]
 
     def summary(self) -> dict:
         return {t: {"新增": r.exported_or_added, "已存在": r.already_present, "跳过": r.skipped}
@@ -91,7 +102,7 @@ def export_account_bundle(
 
 def import_account_bundle(
     db: Session, *, account_id: int, src: BinaryIO, passphrase: str, secret_key: str, blob_root: Path,
-    dry_run: bool = False, only: set[str] | None = None,
+    dry_run: bool = False, only: set[str] | None = None, new_names: dict[int, str] | None = None,
 ) -> AccountImportReport:
     """把按账号的包加进这个账号。永不覆盖：文库作为新文库、设置按名字合并。`dry_run` 全做一遍再回滚。
     成功（非预览）时**会 commit**。"""
@@ -132,12 +143,13 @@ def import_account_bundle(
     if unknown:
         raise MigrationError(f"迁移包里有当前程序不认识的数据表：{sorted(unknown)}")
     parts = describe_parts(rows)
+    libraries = _library_choices(db, account_id, rows, manifest.created_at)
     if only is not None:
         rows = choose_parts(rows, only)
     portable_key = manifest.portable_key
     try:
         reports = import_rows(
-            db, account_id, rows,
+            db, account_id, rows, new_names=new_names,
             unwrap=lambda cipher: encrypt(decrypt(cipher, key=portable_key), key=secret_key))
         if dry_run:
             db.rollback()
@@ -146,7 +158,21 @@ def import_account_bundle(
     except Exception:
         db.rollback()
         raise
-    return AccountImportReport(manifest, dry_run, reports, added, present, parts)
+    return AccountImportReport(manifest, dry_run, reports, added, present, parts, libraries)
+
+
+def _library_choices(db: Session, account_id: int, rows: dict, created_at: str) -> list[dict]:
+    """重名时建议用「原名（备份 月-日）」：一眼看出是哪天的数据。"""
+    taken = existing_library_names(db, account_id)
+    choices = []
+    for library in rows.get("libraries", ()):
+        name = library.get("name") or "文献库"
+        exists = name in taken
+        suggested = unique_name(f"{name}（备份 {created_at[5:10]}）" if exists else name, taken)
+        works = sum(1 for w in rows.get("works", ()) if w.get("library_id") == library.get("id"))
+        choices.append({"id": library.get("id"), "name": name, "works": works, "exists": exists,
+                        "suggested": suggested})
+    return choices
 
 
 def read_account_manifest(src: BinaryIO, passphrase: str) -> Manifest:

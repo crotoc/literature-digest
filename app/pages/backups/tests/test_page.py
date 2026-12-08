@@ -169,3 +169,27 @@ def test_backups_is_a_tab_of_the_settings_page_not_a_nav_item(client):
     assert 'class="nav-link" href="/backups"' not in page and 'class="nav-link active" href="/settings"' in page
     assert client.get("/settings?tab=backups", follow_redirects=False).headers["location"] == "/backups"
 
+
+def test_imports_are_kept_in_history_and_can_be_imported_again_under_a_chosen_name(client):
+    _register(client, "keeper")
+    client.post("/backups/create", data={"tier_settings": "1", "tier_library": "1"})
+    record_id = re.search(r"/backups/(\d+)/download", client.get("/backups").text).group(1)
+
+    preview = client.post(f"/backups/{record_id}/import/preview")          # 系统存着口令，不用输
+    assert "另建一个" in preview.text and "（备份 " in preview.text
+    library_id = re.search(r'name="library_ids" value="(\d+)"', preview.text).group(1)
+    done = client.post("/backups/import/confirm", data={
+        "record_id": record_id, "parts": ["library"], "library_ids": [library_id], "library_names": ["第二份"]})
+    assert "导入完成" in done.text and "导入过 1 次" in done.text and "文库「第二份」" in done.text
+
+    data = client.get(f"/backups/{record_id}/download").content
+    mine = client.post("/backups/import/chunk", data={"offset": "0", "name": "from-elsewhere.smb"},
+                       files={"chunk": data}).json()
+    passphrase = re.search(r'user-select-all">([^<]+)<',
+                           client.post(f"/backups/{record_id}/reveal", data={"password": PASSWORD}).text).group(1)
+    client.post("/backups/import/confirm", data={"token": mine["token"], "passphrase": passphrase,
+                                                 "parts": ["library"]})
+    page = client.get("/backups").text
+    assert "from-elsewhere.smb" in page and "导入的文件" in page
+    assert "已上传、还没导入的文件" not in page
+

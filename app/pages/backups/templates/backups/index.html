@@ -59,10 +59,27 @@
   <div class="{{ 'col-12' if preview else 'col-lg-6' }}">
     <div class="card h-100"><div class="card-body">
       <h4 class="card-title">导入备份</h4>
-      {% if preview and preview.token %}
+      {% if preview and preview.pending %}
         <div class="alert alert-info">文件已上传并校验通过。<strong>还没有写入任何东西</strong>——勾选要导入的内容，再点「确认导入」。已有的同名设置保留原样，文献库总是作为新文库加进来。</div>
         <form method="post" action="/backups/import/confirm">
           <input type="hidden" name="token" value="{{ preview.token }}">
+          <input type="hidden" name="record_id" value="{{ preview.record_id }}">
+          {% for lib in preview.report.libraries %}
+            <div class="alert {{ 'alert-warning' if lib.exists else 'alert-secondary' }}">
+              {% if lib.exists %}<div class="mb-1">⚠️ 你已经有文库「{{ lib.name }}」。导入会<strong>另建一个</strong>文库，不合并，也不动原来的。不想要第二份就别勾「文献库」。</div>{% endif %}
+              <input type="hidden" name="library_ids" value="{{ lib.id }}">
+              <label class="form-label mb-1">新文库名称（包里 {{ lib.works }} 篇文献）</label>
+              <input class="form-control" type="text" name="library_names" value="{{ lib.suggested }}" maxlength="200">
+            </div>
+          {% endfor %}
+          {% if preview.report.kept() %}
+            <div class="alert alert-secondary">
+              <div class="mb-1">下面这些和你现有的同名，<strong>保留你现在的版本</strong>，不导入（想用备份里的，先删掉现有的再导一次）：</div>
+              {% for label, names in preview.report.kept() %}
+                <details><summary>{{ label }}：{{ names | length }} 个</summary><div class="small text-muted">{{ names | join("、") }}</div></details>
+              {% endfor %}
+            </div>
+          {% endif %}
           <div class="list-group mb-3">
             {% for part in preview.report.parts %}
             <label class="list-group-item d-flex gap-2 align-items-start{% if part.needs %} ps-5{% endif %}">
@@ -71,8 +88,10 @@
             </label>
             {% endfor %}
           </div>
+          {% if preview.need_passphrase %}
           <label class="form-label">再输一次口令确认导入</label>
           <input class="form-control font-monospace mb-2" type="text" name="passphrase" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+          {% endif %}
           <button class="btn btn-primary" type="submit">确认导入</button>
           <a class="btn btn-link" href="/backups">取消</a>
         </form>
@@ -140,7 +159,7 @@
         {% endfor %}
         </tbody>
       </table></div>
-      <p class="small text-muted mb-0">传上来的文件保留 7 天；导入成功后自动删除。</p>
+      <p class="small text-muted mb-0">传上来没导入的保留 7 天；导入成功后移到下面的备份记录里。</p>
     </div></div>
   </div>
   {% endif %}
@@ -156,7 +175,15 @@
           <tr>
             <td>{{ r.created_at.strftime('%Y-%m-%d %H:%M') }}</td>
             <td>{% for t in r.tiers %}{{ {'settings':'设置','library':'文献库','files':'文件'}[t] }}{% if not loop.last %} + {% endif %}{% endfor %}{% if r.include_secrets %} <span class="badge bg-warning text-dark">含密钥</span>{% endif %}
-              <div class="small text-muted">{{ r.filename }}</div></td>
+              <div class="small text-muted">{{ r.filename }}</div>
+              {% if r.summary.get('origin') == 'import' %}<span class="badge bg-azure-lt">导入的文件</span>{% else %}<span class="badge bg-secondary-lt">导出的备份</span>{% endif %}
+              {% if r.summary.get('imports') %}
+                <details class="small"><summary>导入过 {{ r.summary['imports'] | length }} 次，最近 {{ r.summary['imports'][-1]['at'] }} UTC</summary>
+                  {% for item in r.summary['imports'] | reverse %}
+                    <div class="text-muted">{{ item['at'] }}{% if item['libraries'] %} → 文库「{{ item['libraries'] | join('」「') }}」{% endif %}<br>{{ item['parts'] | join('；') }}</div>
+                  {% endfor %}
+                </details>
+              {% endif %}</td>
             <td>{{ '%.1f' % (r.size_bytes / 1048576) }} MB</td>
             <td>
               {% if revealed and revealed.id == r.id %}
@@ -170,6 +197,10 @@
               {% else %}<span class="text-muted">你自己保管</span>{% endif %}
             </td>
             <td class="text-end text-nowrap">
+              <form method="post" action="/backups/{{ r.id }}/import/preview" class="d-inline-flex gap-1">
+                {% if not r.has_stored_passphrase %}<input class="form-control form-control-sm font-monospace" style="width:14rem" type="text" name="passphrase" placeholder="这个文件的口令" autocomplete="off" required>{% endif %}
+                <button class="btn btn-sm btn-outline-primary" type="submit">导入…</button>
+              </form>
               <a class="btn btn-sm btn-primary" href="/backups/{{ r.id }}/download">下载</a>
               <form method="post" action="/backups/{{ r.id }}/delete" class="d-inline" onsubmit="return confirm('删除这份备份？文件和记录都会删除，不可恢复。');">
                 <button class="btn btn-sm btn-outline-danger" type="submit">删除</button>
@@ -179,7 +210,7 @@
         {% endfor %}
         </tbody>
       </table></div>
-      <p class="small text-muted mb-0">每个账号在本机最多保留最近 10 份，更早的会自动删除。下载链接需要登录后才能打开。</p>
+      <p class="small text-muted mb-0">自己导出的备份最多保留最近 10 份；导入进来的文件一直留着，不需要就删掉。下载链接需要登录后才能打开。</p>
       {% endif %}
     </div></div>
   </div>
@@ -277,7 +308,7 @@
     if (form.id !== 'bk-import') {
       // 导入确认、生成备份都要跑一阵：把按钮换成进行中，免得以为没反应、重复点
       var action = form.getAttribute('action');
-      if (action === '/backups/import/preview' || action === '/backups/import/confirm' || action === '/backups/create') {
+      if (/\/import\/(preview|confirm)$/.test(action) || action === '/backups/create') {
         var button = form.querySelector('button[type=submit]');
         button.disabled = true;
         button.textContent = '处理中，请不要关闭页面…';
