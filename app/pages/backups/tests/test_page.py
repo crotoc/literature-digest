@@ -109,3 +109,11 @@ def test_import_refuses_garbage_and_wrong_passphrase(client):
     bad = client.post("/backups/import/preview", files={"file": ("x.smb", b"not a bundle")},
                       data={"passphrase": "whatever passphrase"})
     assert "不是 ScholarMind 加密文件" in bad.text
+
+
+def test_import_form_carries_what_the_large_file_confirmation_needs(client):
+    _register(client, "bigfile")
+    page = client.get("/backups").text
+    assert f'data-large-bytes="{8 << 30}"' in page
+    assert 'data-free-bytes="' in page and "window.confirm(text)" in page
+

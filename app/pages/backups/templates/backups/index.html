@@ -80,7 +80,8 @@
         </form>
         {% endif %}
       {% else %}
-      <form method="post" action="/backups/import/preview" enctype="multipart/form-data">
+      <form method="post" action="/backups/import/preview" enctype="multipart/form-data" id="bk-import"
+            data-large-bytes="{{ large_upload_bytes }}" data-free-bytes="{{ free_bytes }}">
         <label class="form-label">备份文件（.smb）</label>
         <input class="form-control mb-2" type="file" name="file" accept=".smb" required>
         <label class="form-label">口令</label>
@@ -132,6 +133,19 @@
   </div>
 </div>
 <script>
+(function () {
+  var form = document.getElementById('bk-import');
+  if (!form) { return; }
+  var gb = function (n) { return (n / 1073741824).toFixed(1) + ' GB'; };
+  form.addEventListener('submit', function (event) {
+    var file = form.querySelector('input[type=file]').files[0];
+    if (!file || file.size <= Number(form.dataset.largeBytes)) { return; }
+    var free = Number(form.dataset.freeBytes), need = file.size * 3;   // 上传缓存 + 暂存包 + 解出的文件
+    var text = '这个备份非常大：' + gb(file.size) + '。\n导入大约需要 ' + gb(need) + ' 磁盘空间，服务器现在剩 ' + gb(free) + '。\n'
+      + (need > free ? '⚠️ 空间很可能不够。\n' : '') + '确认继续上传吗？';
+    if (!window.confirm(text)) { event.preventDefault(); }
+  });
+})();
 (function () {
   var pass = document.getElementById('bk-pass');
   if (!pass) { return; }

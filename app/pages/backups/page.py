@@ -28,7 +28,7 @@ def _render(request: Request, session, account: AccountDTO, **extra) -> HTMLResp
     context = {
         "active_nav": "backups", "records": list_records(session, account_id=account.id),
         "tier_labels": TIER_LABELS, "created": None, "revealed": None, "message": None, "error": None,
-        "preview": None,
+        "preview": None, "large_upload_bytes": service.LARGE_UPLOAD_BYTES, "free_bytes": service.free_bytes(),
     }
     context.update(extra)
     return templates.TemplateResponse(request, "backups/index.html", context)

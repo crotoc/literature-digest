@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import re
 import secrets
+import shutil
 import time
 import uuid
 from dataclasses import dataclass
@@ -45,6 +46,7 @@ from domain.backups import (
 from infra.config import settings
 
 KEEP_LOCAL = 10                       # 每个账号在本机最多留几份，旧的自动删
+LARGE_UPLOAD_BYTES = 8 << 30          # 超过它不拦，但网页上传前要用户确认磁盘够
 _INCOMING_TTL = 24 * 3600
 _ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"      # 去掉 0/O/1/I，抄写不易错
 
@@ -181,6 +183,14 @@ def reveal(
 
 # ── 导入 ───────────────────────────────────────────────────────────────
 
+def free_bytes(*, paths: Paths | None = None) -> int:
+    """存备份的那块磁盘还剩多少。备份目录可能还没建，往上找到存在的一级。"""
+    folder = (paths or default_paths()).backups_dir.resolve()
+    while not folder.exists():
+        folder = folder.parent
+    return shutil.disk_usage(folder).free
+
+
 def stage_upload(account_id: int, source: BinaryIO, *, paths: Paths | None = None) -> str:
     """把上传的迁移包先存到暂存目录，返回凭据（token）；预览→确认两步之间用它。
 
@@ -254,7 +264,8 @@ def describe_upload(account_id: int, token: str, passphrase: str, *, paths: Path
 
 
 __all__ = [
-    "KEEP_LOCAL", "BackupError", "BadPassword", "CreatedBackup", "Paths", "RevealLocked", "create_backup",
+    "KEEP_LOCAL", "LARGE_UPLOAD_BYTES",
+    "free_bytes", "BackupError", "BadPassword", "CreatedBackup", "Paths", "RevealLocked", "create_backup",
     "default_paths", "delete_backup", "describe_upload", "generate_passphrase", "import_record", "import_staged",
     "local_file", "reveal", "stage_upload",
 ]
