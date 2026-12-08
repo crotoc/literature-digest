@@ -181,23 +181,25 @@ def reveal(
 
 # ── 导入 ───────────────────────────────────────────────────────────────
 
-def stage_upload(account_id: int, source: BinaryIO, *, paths: Paths | None = None, max_bytes: int = 8 << 30) -> str:
-    """把上传的迁移包先存到暂存目录，返回凭据（token）；预览→确认两步之间用它。"""
+def stage_upload(account_id: int, source: BinaryIO, *, paths: Paths | None = None) -> str:
+    """把上传的迁移包先存到暂存目录，返回凭据（token）；预览→确认两步之间用它。
+
+    不限大小：迁移包随文献文件增长。磁盘写不下时删掉半截文件并说明原因。
+    """
     paths = paths or default_paths()
     incoming = paths.backups_dir / "_incoming" / str(account_id)
     incoming.mkdir(parents=True, exist_ok=True)
     _clean_incoming(incoming)
     token = uuid.uuid4().hex
     path = incoming / f"{token}.smb"
-    written = 0
-    with path.open("wb") as out:
-        while chunk := source.read(1 << 20):
-            written += len(chunk)
-            if written > max_bytes:
-                path.unlink(missing_ok=True)
-                raise BackupError("文件太大")
-            out.write(chunk)
-    path.chmod(0o600)
+    try:
+        with path.open("wb") as out:
+            path.chmod(0o600)
+            while chunk := source.read(1 << 20):
+                out.write(chunk)
+    except OSError as exc:
+        path.unlink(missing_ok=True)
+        raise BackupError(f"保存上传文件失败（磁盘空间可能不够）：{exc.strerror or exc}") from exc
     return token
 
 

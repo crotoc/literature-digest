@@ -137,3 +137,14 @@ def test_deleting_a_backup_removes_its_file(db, paths):
     path = backups.local_file(created.record, paths=paths)
     backups.delete_backup(db, account.id, created.record.id, paths=paths)
     assert not path.exists() and list_records(db, account_id=account.id) == []
+
+
+def test_upload_that_cannot_be_written_leaves_nothing_behind(tmp_path):
+    class _Full:
+        def read(self, _n):
+            raise OSError(28, "No space left on device")
+
+    paths = type("P", (), {"backups_dir": tmp_path})()
+    with pytest.raises(backups.BackupError, match="磁盘空间"):
+        backups.stage_upload(1, _Full(), paths=paths)
+    assert list(tmp_path.rglob("*.smb")) == []
