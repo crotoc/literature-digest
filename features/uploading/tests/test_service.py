@@ -4,7 +4,7 @@ from caps.bibformats import Person
 from domain.attachments import list_attachments_for_work
 from domain.jobs import list_child_jobs
 from domain.libraries import create_library
-from domain.works import create_work, get_work
+from domain.works import create_work, get_work, soft_delete_work
 from features.uploading import (
     FilenameConflict,
     UploadInput,
@@ -21,6 +21,7 @@ from features.uploading import (
     upload_file,
 )
 from features.uploading.service import _naming_record
+from infra.db import bind_account, bind_library, new_routed_memory_factory
 
 ACCOUNT = 1
 
@@ -410,3 +411,25 @@ def test_empty_other_pattern_keeps_the_original_name_and_long_titles_are_cut(db,
 def test_folder_separators_must_make_sense(db, pattern):
     with pytest.raises(ValueError):
         add_naming_template(db, account_id=ACCOUNT, name="A", pattern=pattern)
+
+
+def test_rename_job_visits_every_library_when_each_has_its_own_database(blob_store):
+    """分库后这个任务一度直接炸掉：没切到文库库就去查附件。"""
+    with new_routed_memory_factory()() as db:
+        bind_account(db, ACCOUNT)
+        ids = []
+        for name in ("甲", "乙"):
+            library = create_library(db, owner_account_id=ACCOUNT, name=name).id
+            bind_library(db, library)
+            work = _paper(db, library, title=f"Paper {name}")
+            _attach(db, blob_store, library_id=library, work_id=work.id, filename="a.pdf")
+            if name == "乙":
+                soft_delete_work(db, work.id)
+            ids.append((library, work.id))
+            db.commit()
+        add_naming_template(db, account_id=ACCOUNT, name="A", pattern=MAIN_PATTERN)
+        job = _run(db, enqueue_rename_to_template(db, account_id=ACCOUNT))
+        assert (job.status, job.counts["renamed"], job.counts["failed"]) == ("succeeded", 2, 0)
+        for library, work_id in ids:
+            bind_library(db, library)
+            assert list_attachments_for_work(db, work_id)[0].filename.startswith("McDonald 2026 - Paper ")

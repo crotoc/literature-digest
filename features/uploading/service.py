@@ -46,6 +46,7 @@ from domain.libraries import list_libraries_for_account
 from domain.naming import active_naming_template, create_naming_template, list_naming_templates
 from domain.naming import update_naming_template as _update_naming_template
 from domain.works import WorkDTO, WorkNotFound, get_work
+from infra.db import bind_library
 from infra.errors import AppError, Conflict, ValidationFailed
 from infra.worker_wake import wake_worker
 
@@ -609,6 +610,7 @@ def run_rename_job(db, job: JobDTO) -> JobDTO:
     #: 改他的文件名（用户 2026-10-27）。从那边拿东西**导进我的库**时会按我的
     #: 模板改名，那条路在 `app/pages/library/routes_import.py` 上。
     for library in list_libraries_for_account(db, job.account_id, role="owner"):
+        bind_library(db, library.id)                # 分库时每个文库是单独的库
         attachments = list_attachments_for_library(db, library_id=library.id)
         #: 清单按 work_id 聚簇（`list_attachments_for_library` 的排序保证），
         #: 所以攒一篇、算一篇、扔一篇，不用把整库的名字全握在手里。
@@ -619,7 +621,7 @@ def run_rename_job(db, job: JobDTO) -> JobDTO:
         for work_id, group in by_work.items():
             total += len(group)
             try:
-                work = get_work(db, work_id)
+                work = get_work(db, work_id, include_deleted=True)     # 回收站里的也照常改
             except WorkNotFound:
                 #: 附件指着一篇不存在的文献。算失败而不是跳过：它意味着库里有
                 #: 一条悬空的附件记录，而那是个该被看见的问题。
@@ -645,6 +647,7 @@ def run_rename_job(db, job: JobDTO) -> JobDTO:
                 #: 全程写不进去。名字每次都从原始文件名重算，中途断了重跑即可。
                 db.commit()
 
+        db.commit()                                 # 换下一个文库前落盘
         update_counts(
             db, job.id,
             {"total": total, "renamed": renamed, "unchanged": unchanged, "failed": failed},
