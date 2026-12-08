@@ -118,7 +118,12 @@ def _export(db: Session, account: AccountDTO, *, tiers: set[str], include_secret
     folder.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
     # 末尾的随机串：两个目标指向同一个网盘文件夹时，同一秒的备份不会互相覆盖
-    filename = f"scholarmind-{_safe(account.username)}-{stamp}-{uuid.uuid4().hex[:4]}.smb"
+    # 内容写进文件名，在网盘或本地文件夹里一眼能分清；只用 ASCII（会进下载响应头）
+    contents = [tier for tier in ("settings", "library", "files") if tier in tiers]
+    if include_secrets:
+        contents.append("keys")
+    filename = (f"scholarmind-{_safe(account.username)}-{stamp}-{'-'.join(contents)}"
+                f"-{uuid.uuid4().hex[:4]}.smb")
     path = folder / filename
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
