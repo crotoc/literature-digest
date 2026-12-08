@@ -22,6 +22,14 @@ def run_migrations_offline() -> None:
 
 
 def run_migrations_online() -> None:
+    # 分库升级工具自己带着某个租户库的连接进来（见 app/shell/migration/upgrade.py）
+    tenant = context.config.attributes.get("connection")
+    if tenant is not None:
+        context.configure(connection=tenant, target_metadata=target_metadata, compare_type=True,
+                          tenant_kind=context.config.attributes["tenant_kind"])
+        with context.begin_transaction():
+            context.run_migrations()
+        return
     with ENGINE.connect() as connection:
         context.configure(connection=connection, target_metadata=target_metadata, compare_type=True)
         with context.begin_transaction():

@@ -45,6 +45,7 @@ from app.shell.migration.service import (
     _store_blob,
     _target_has_data,
 )
+from app.shell.migration.upgrade import UpgradeError, upgrade_tenants
 from caps.sealedstream import SealedStreamError, SealWriter, check_passphrase
 from domain.connections import rewrap_secrets
 from infra.db import session_for_url
@@ -156,6 +157,11 @@ def import_split_bundle(
             raise MigrationError("迁移包里没有控制库")
         for database in sorted(stage.rglob("*.sqlite3")):
             _inspect_db(database)
+        try:
+            upgrade_tenants(stage)                  # 旧版本导出的包：换入之前先升到当前结构
+        except UpgradeError as exc:
+            raise MigrationError(str(exc)) from exc
+        for database in sorted(stage.rglob("*.sqlite3")):
             if database.parent.name == "accounts":
                 _rewrap(database, from_key=manifest.portable_key, to_key=secret_key)
         backup = _swap(stage, data_root)

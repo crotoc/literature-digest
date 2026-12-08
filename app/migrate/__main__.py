@@ -5,6 +5,7 @@
     python -m app.migrate import 备份.smb --dry-run         # 预览：会新增什么、目标里有没有数据
     python -m app.migrate import 备份.smb [--force]         # 导入。**必须先停掉 web / worker / bot**
     python -m app.migrate split 新目录                       # 单库拆成 控制库+账号库+文库库（只读源库）
+    python -m app.migrate upgrade                            # 升级数据库结构（单库、分库都用这条）
 
 口令：环境变量 `SCHOLARMIND_BUNDLE_PASSPHRASE`，没有就交互输入（导出要输两遍）。至少 12 个字符，
 **丢了没有任何办法找回**。Docker 里：
@@ -33,6 +34,7 @@ import domain
 from app.shell.migration import MigrationError, export_bundle, import_bundle, read_manifest
 from app.shell.migration.split import SplitError, split_database
 from app.shell.migration.split_bundle import export_split_bundle, import_split_bundle
+from app.shell.migration.upgrade import UpgradeError, upgrade_tenants
 from caps.sealedstream import SealedStreamError
 from caps.secrets import derive_key
 from infra.config import REPO_ROOT, settings
@@ -112,6 +114,24 @@ def _split(args) -> int:
     return 0
 
 
+def _upgrade_schema() -> int:
+    """启动服务前跑这个：单库就是 alembic upgrade head，分库则逐个库升级。"""
+    config = settings()
+    if config.tenancy != "split":
+        command.upgrade(_alembic_config(), "head")
+        print("数据库结构已是最新")
+        return 0
+    try:
+        report = upgrade_tenants(config.data_root)
+    except UpgradeError as exc:
+        print(f"失败：{exc}", file=sys.stderr)
+        return 1
+    print(f"{report.total} 个库，本次升级 {len(report.upgraded)} 个，结构版本 {report.revision}")
+    if report.backup:
+        print(f"升级前的快照在 {report.backup}")
+    return 0
+
+
 def _print_import(report) -> None:
     _print_manifest(report.manifest)
     if report.dry_run:
@@ -139,8 +159,11 @@ def main(argv: list[str] | None = None) -> int:
     spl = sub.add_parser("split", help="把单个数据库拆成每账号、每文库一个文件（先停服务）")
     spl.add_argument("out", type=Path, help="输出目录（必须不存在或为空）")
     spl.add_argument("--source", type=Path, help="源数据库文件，默认用当前配置的那个")
+    sub.add_parser("upgrade", help="升级数据库结构（先停服务）")
     args = parser.parse_args(argv)
     config = settings()
+    if args.action == "upgrade":
+        return _upgrade_schema()
     if args.action == "split":
         return _split(args)
     try:

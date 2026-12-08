@@ -19,9 +19,9 @@ from contextlib import contextmanager
 from sqlalchemy import Integer, create_engine, event, inspect, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 from sqlalchemy.pool import StaticPool
-from sqlalchemy.schema import CreateColumn
 from sqlalchemy.sql.util import find_tables
 
+from infra import schema
 from infra.config import settings
 from infra.tenancy import ACCOUNT, CONTROL, KINDS, LIBRARY, partition_of, tables_in
 
@@ -242,51 +242,69 @@ def tenant_db_path(root, kind: str, key: int | None):
 ID_SPAN = 1_000_000_000
 
 
+def numbered_tables(kind: str) -> list:
+    """这类库里要按段编号的表（只有文库库有）。"""
+    if kind != LIBRARY:
+        return []
+    tables = []
+    for table in tables_in(kind, Base.metadata):
+        pk = list(table.primary_key.columns)
+        if len(pk) == 1 and isinstance(pk[0].type, Integer) and not pk[0].foreign_keys:
+            tables.append(table)
+    return tables
+
+
 def _create_tenant_schema(engine, kind: str, key: int | None) -> None:
-    tables = tables_in(kind, Base.metadata)
-    numbered = []
-    if kind == LIBRARY:
-        for table in tables:
-            pk = list(table.primary_key.columns)
-            if len(pk) == 1 and isinstance(pk[0].type, Integer) and not pk[0].foreign_keys:
-                table.dialect_options["sqlite"]["autoincrement"] = True
-                numbered.append(table.name)
-    Base.metadata.create_all(engine, tables=tables)        # 已有的表不动
-    _add_missing_columns(engine, tables)
+    """给一个**全新的**租户库建表。已有的库只能靠迁移改结构（`python -m app.migrate upgrade`）。"""
+    numbered = numbered_tables(kind)
+    for table in numbered:
+        table.dialect_options["sqlite"]["autoincrement"] = True
+    Base.metadata.create_all(engine, tables=tables_in(kind, Base.metadata))
     if numbered:
         with engine.begin() as connection:
-            for name in numbered:
+            for table in numbered:
                 connection.execute(text(
                     "INSERT INTO sqlite_sequence (name, seq) SELECT :name, :seq "
                     "WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = :name)"
-                ), {"name": name, "seq": int(key) * ID_SPAN})
+                ), {"name": table.name, "seq": int(key) * ID_SPAN})
 
 
-def _add_missing_columns(engine, tables) -> None:
-    """租户库的轻量升级：新版本给表加了列，打开旧库时补上。只做「加列」；改名、改类型、
-    搬数据这类变更得另写脚本。非空且没有数据库端默认值的列补不了，直接报错。"""
-    with engine.begin() as connection:
-        for table in tables:
-            have = {row[1] for row in connection.execute(text(f'PRAGMA table_info("{table.name}")'))}
-            for column in table.columns:
-                if column.name in have:
-                    continue
-                if not column.nullable and column.server_default is None:
-                    raise RuntimeError(f"{table.name}.{column.name} 是非空新列，租户库没法自动升级")
-                ddl = CreateColumn(column).compile(dialect=engine.dialect)
-                connection.execute(text(f'ALTER TABLE "{table.name}" ADD COLUMN {ddl}'))
-                log.info("租户库升级：%s 加列 %s", table.name, column.name)
+class TenantSchemaOutdated(RuntimeError):
+    """租户库的结构版本和程序对不上。带着旧结构跑会写坏数据，所以直接不给开。"""
+
+
+def raw_tenant_engine(path):
+    """只开连接、不建表不查版本（升级工具用）。"""
+    engine = create_engine(f"sqlite:///{path}", future=True, pool_pre_ping=True,
+                           connect_args={"check_same_thread": False})
+    _enable_sqlite_wal(engine)
+    return engine
+
+
+def _prepare_tenant_file(engine, path, kind: str, key: int | None) -> None:
+    with engine.connect() as connection:
+        fresh = not inspect(connection).get_table_names()
+        revision = None if fresh else schema.read_revision(connection)
+    if fresh:
+        _create_tenant_schema(engine, kind, key)
+    current = schema.head_revision() if fresh else (revision or schema.BASELINE)
+    if revision is None:
+        with engine.begin() as connection:
+            schema.stamp(connection, current)
+    if current != schema.head_revision():
+        engine.dispose()
+        raise TenantSchemaOutdated(
+            f"{path} 的结构版本是 {current}，程序需要 {schema.head_revision()}。"
+            "停掉服务后运行 python -m app.migrate upgrade")
 
 
 def _open_tenant_file(root):
     def opener(kind: str, key: int | None):
         path = tenant_db_path(root, kind, key)
         path.parent.mkdir(parents=True, exist_ok=True)
-        engine = create_engine(f"sqlite:///{path}", future=True, pool_pre_ping=True,
-                               connect_args={"check_same_thread": False})
-        _enable_sqlite_wal(engine)
+        engine = raw_tenant_engine(path)
+        _prepare_tenant_file(engine, path, kind, key)
         _log_slow_write_transactions(engine)
-        _create_tenant_schema(engine, kind, key)
         return engine
 
     return opener

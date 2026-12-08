@@ -36,7 +36,7 @@ services:
     <<: *app
     container_name: scholarmind-prod-web
     # 先升级数据库结构（幂等），只有它做迁移；worker/bot 等它健康后才起
-    command: sh -c "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 18002"
+    command: sh -c "python -m app.migrate upgrade && exec uvicorn app.main:app --host 0.0.0.0 --port 18002"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18002/login', timeout=3)"]
       interval: 15s

@@ -6,6 +6,7 @@ Create Date: ${create_date}
 """
 from alembic import op
 import sqlalchemy as sa
+from infra import schema  # 分库：每张表的操作前先 schema.here("表名")，见 infra/schema.py
 ${imports if imports else ""}
 
 revision = ${repr(up_revision)}

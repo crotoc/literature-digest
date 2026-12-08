@@ -23,9 +23,9 @@ for f in (A, B):
 
 subprocess.run([".venv/bin/python", "-c",
                 "from app.main import create_app; create_app(create_tables=True)"],
-               check=True, env=dict(os.environ, DATABASE_URL=f"sqlite:///{A}"), capture_output=True)
+               check=True, env=dict(os.environ, DATABASE_URL=f"sqlite:///{A}", TENANCY="single"), capture_output=True)
 subprocess.run([".venv/bin/python", "-m", "alembic", "upgrade", "head"],
-               check=True, env=dict(os.environ, DATABASE_URL=f"sqlite:///{B}"), capture_output=True)
+               check=True, env=dict(os.environ, DATABASE_URL=f"sqlite:///{B}", TENANCY="single"), capture_output=True)
 
 
 def snapshot(path):
