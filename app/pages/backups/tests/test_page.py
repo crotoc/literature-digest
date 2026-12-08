@@ -141,3 +141,20 @@ def test_wrong_passphrase_can_be_retried_without_uploading_again(client):
     again = client.post("/backups/import/preview", data={"token": token, "passphrase": f"  {passphrase} "})
     assert "点「确认导入」才会导入" in again.text
 
+
+def test_uploads_waiting_for_import_are_listed_and_only_their_owner_can_delete_them(client):
+    _register(client, "owner")
+    first = client.post("/backups/import/chunk", data={"offset": "0", "name": "big-one.smb"},
+                        files={"chunk": b"x" * 10}).json()
+    assert "big-one.smb" in client.get("/backups").text
+
+    _register(client, "other")
+    assert "big-one.smb" not in client.get("/backups").text
+    client.post("/backups/import/discard", data={"token": first["token"]})
+    client.cookies.clear()
+    client.post("/login", data={"username_or_email": "owner", "password": PASSWORD})
+    assert "big-one.smb" in client.get("/backups").text
+
+    client.post("/backups/import/discard", data={"token": first["token"]})
+    assert "big-one.smb" not in client.get("/backups").text
+

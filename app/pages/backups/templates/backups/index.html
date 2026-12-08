@@ -106,6 +106,40 @@
     </div></div>
   </div>
 
+  {% if uploads %}
+  <div class="col-12">
+    <div class="card"><div class="card-body">
+      <h4 class="card-title">已上传、还没导入的文件</h4>
+      <div class="table-responsive"><table class="table align-middle">
+        <thead><tr><th>上传时间（UTC）</th><th>文件</th><th>大小</th><th>口令 → 预览后确认导入</th><th class="text-end">操作</th></tr></thead>
+        <tbody>
+        {% for u in uploads %}
+          <tr>
+            <td>{{ u.uploaded_at.strftime('%Y-%m-%d %H:%M') }}</td>
+            <td>{{ u.name or '（未记录文件名）' }}</td>
+            <td>{{ '%.1f' % (u.size_bytes / 1048576) }} MB</td>
+            <td>
+              <form method="post" action="/backups/import/preview" enctype="multipart/form-data" class="d-flex gap-1">
+                <input type="hidden" name="token" value="{{ u.token }}">
+                <input class="form-control form-control-sm font-monospace" type="text" name="passphrase" placeholder="这个文件的口令" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+                <button class="btn btn-sm btn-primary text-nowrap" type="submit">导入…</button>
+              </form>
+            </td>
+            <td class="text-end">
+              <form method="post" action="/backups/import/discard" class="d-inline" onsubmit="return confirm('删除这个已上传的文件？');">
+                <input type="hidden" name="token" value="{{ u.token }}">
+                <button class="btn btn-sm btn-outline-danger" type="submit">删除</button>
+              </form>
+            </td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table></div>
+      <p class="small text-muted mb-0">传上来的文件保留 7 天；导入成功后自动删除。</p>
+    </div></div>
+  </div>
+  {% endif %}
+
   <div class="col-12">
     <div class="card"><div class="card-body">
       <h4 class="card-title">备份记录</h4>
@@ -156,6 +190,7 @@
       var data = new FormData();
       data.append('token', token);
       data.append('offset', offset);
+      data.append('name', file.name || '');
       data.append('chunk', file.slice(offset, offset + CHUNK), 'chunk');
       var xhr = new XMLHttpRequest();
       xhr.open('POST', '/backups/import/chunk');
@@ -225,7 +260,7 @@
     if (form.id !== 'bk-import') {
       // 导入确认、生成备份都要跑一阵：把按钮换成进行中，免得以为没反应、重复点
       var action = form.getAttribute('action');
-      if (action.indexOf('/backups/import/') === 0 || action === '/backups/create') {
+      if (action === '/backups/import/preview' || action === '/backups/import/confirm' || action === '/backups/create') {
         var button = form.querySelector('button[type=submit]');
         button.disabled = true;
         button.textContent = '处理中，请不要关闭页面…';

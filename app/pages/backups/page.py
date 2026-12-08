@@ -27,7 +27,8 @@ TIER_LABELS = {
 def _render(request: Request, session, account: AccountDTO, **extra) -> HTMLResponse:
     context = {
         "active_nav": "backups", "records": list_records(session, account_id=account.id),
-        "tier_labels": TIER_LABELS, "created": None, "revealed": None, "message": None, "error": None,
+        "tier_labels": TIER_LABELS, "uploads": service.list_uploads(account.id),
+        "created": None, "revealed": None, "message": None, "error": None,
         "preview": None, "retry_token": "",
         "large_upload_bytes": service.LARGE_UPLOAD_BYTES, "free_bytes": service.free_bytes(),
     }
@@ -116,18 +117,29 @@ def delete_route(record_id: int, account: AccountDTO | None = Depends(current_ac
 
 @router.post("/backups/import/chunk")
 def import_chunk_route(
-    chunk: UploadFile = File(...), token: str = Form(""), offset: int = Form(0),
+    chunk: UploadFile = File(...), token: str = Form(""), offset: int = Form(0), name: str = Form(""),
     account: AccountDTO | None = Depends(current_account),
 ):
     if account is None:
         return JSONResponse({"error": "登录已失效，请刷新页面重新登录"}, status_code=401)
     try:
-        token, received = service.append_chunk(account.id, token, offset, chunk.file)
+        token, received = service.append_chunk(account.id, token, offset, chunk.file, name=name)
     except service.ChunkOutOfOrder as exc:
         return JSONResponse({"error": str(exc), "received": exc.received}, status_code=409)
     except service.BackupError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
     return JSONResponse({"token": token, "received": received})
+
+
+@router.post("/backups/import/discard")
+def import_discard_route(token: str = Form(""), account: AccountDTO | None = Depends(current_account)):
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+    try:
+        service.discard_upload(account.id, token)
+    except service.BackupError:
+        pass                                    # 已经不在了
+    return RedirectResponse("/backups", status_code=303)
 
 
 @router.post("/backups/import/preview", response_class=HTMLResponse)
@@ -141,7 +153,7 @@ def import_preview_route(
         if not token:                       # 浏览器没开脚本时整个文件直接传
             if file is None:
                 raise service.BackupError("请选择备份文件")
-            token = service.stage_upload(account.id, file.file)
+            token = service.stage_upload(account.id, file.file, name=file.filename or "")
         report = service.import_staged(session, account.id, token, passphrase.strip(), dry_run=True)
     except Exception as exc:  # noqa: BLE001
         session.rollback()

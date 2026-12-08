@@ -48,7 +48,7 @@ from infra.config import settings
 
 KEEP_LOCAL = 10                       # 每个账号在本机最多留几份，旧的自动删
 LARGE_UPLOAD_BYTES = 8 << 30          # 超过它不拦，但网页上传前要用户确认磁盘够
-_INCOMING_TTL = 24 * 3600
+_INCOMING_TTL = 7 * 24 * 3600         # 传上来没导入的包保留几天（页面上能看到、能删）
 _ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"      # 去掉 0/O/1/I，抄写不易错
 
 
@@ -192,7 +192,7 @@ def free_bytes(*, paths: Paths | None = None) -> int:
     return shutil.disk_usage(folder).free
 
 
-def stage_upload(account_id: int, source: BinaryIO, *, paths: Paths | None = None) -> str:
+def stage_upload(account_id: int, source: BinaryIO, *, name: str = "", paths: Paths | None = None) -> str:
     """把上传的迁移包先存到暂存目录，返回凭据（token）；预览→确认两步之间用它。
 
     不限大小：迁移包随文献文件增长。磁盘写不下时删掉半截文件并说明原因。
@@ -211,7 +211,39 @@ def stage_upload(account_id: int, source: BinaryIO, *, paths: Paths | None = Non
     except OSError as exc:
         path.unlink(missing_ok=True)
         raise BackupError(f"保存上传文件失败（磁盘空间可能不够）：{exc.strerror or exc}") from exc
+    if name:
+        path.with_suffix(".name").write_text(Path(name).name[:200], encoding="utf-8")
     return token
+
+
+@dataclass(frozen=True)
+class StagedUpload:
+    token: str
+    name: str              # 原文件名；旧版本传的没有记
+    size_bytes: int
+    uploaded_at: datetime
+
+
+def list_uploads(account_id: int, *, paths: Paths | None = None) -> list[StagedUpload]:
+    """传到服务器、还没导入的包（新的在前）。"""
+    folder = (paths or default_paths()).backups_dir / "_incoming" / str(account_id)
+    found = []
+    for path in folder.glob("*.smb"):
+        note = path.with_suffix(".name")
+        info = path.stat()
+        found.append(StagedUpload(
+            path.stem, note.read_text(encoding="utf-8") if note.is_file() else "", info.st_size,
+            datetime.fromtimestamp(info.st_mtime, UTC)))
+    return sorted(found, key=lambda u: u.uploaded_at, reverse=True)
+
+
+def discard_upload(account_id: int, token: str, *, paths: Paths | None = None) -> None:
+    _remove_upload(_staged(account_id, token, paths or default_paths()))
+
+
+def _remove_upload(path: Path) -> None:
+    path.unlink(missing_ok=True)
+    path.with_suffix(".name").unlink(missing_ok=True)
 
 
 class ChunkOutOfOrder(BackupError):
@@ -223,12 +255,12 @@ class ChunkOutOfOrder(BackupError):
 
 
 def append_chunk(
-    account_id: int, token: str, offset: int, source: BinaryIO, *, paths: Paths | None = None,
+    account_id: int, token: str, offset: int, source: BinaryIO, *, name: str = "", paths: Paths | None = None,
 ) -> tuple[str, int]:
     """分块上传：每个请求很小，不会被反向代理的请求超时掐断。`token` 为空表示第一块。返回 (token, 已收字节)。"""
     paths = paths or default_paths()
     if not token:
-        token = stage_upload(account_id, io.BytesIO(), paths=paths)
+        token = stage_upload(account_id, io.BytesIO(), name=name, paths=paths)
     path = _staged(account_id, token, paths)
     received = path.stat().st_size
     if offset != received:
@@ -246,7 +278,7 @@ def append_chunk(
 def _clean_incoming(folder: Path) -> None:
     for old in folder.glob("*.smb"):
         if time.time() - old.stat().st_mtime > _INCOMING_TTL:
-            old.unlink(missing_ok=True)
+            _remove_upload(old)
 
 
 def _staged(account_id: int, token: str, paths: Paths) -> Path:
@@ -268,7 +300,7 @@ def import_staged(
         report = import_account_bundle(db, account_id=account_id, src=src, passphrase=passphrase,
                                        secret_key=paths.secret_key, blob_root=paths.blob_root, dry_run=dry_run)
     if not dry_run:
-        path.unlink(missing_ok=True)
+        _remove_upload(path)
     return report
 
 
@@ -295,6 +327,7 @@ def describe_upload(account_id: int, token: str, passphrase: str, *, paths: Path
 
 __all__ = [
     "KEEP_LOCAL", "LARGE_UPLOAD_BYTES", "ChunkOutOfOrder", "append_chunk",
+    "StagedUpload", "list_uploads", "discard_upload",
     "free_bytes", "BackupError", "BadPassword", "CreatedBackup", "Paths", "RevealLocked", "create_backup",
     "default_paths", "delete_backup", "describe_upload", "generate_passphrase", "import_record", "import_staged",
     "local_file", "reveal", "stage_upload",
