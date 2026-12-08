@@ -190,3 +190,52 @@ def test_moving_a_target_to_another_server_needs_the_password_again(db, paths, d
     moved = storage_targets.update_target(
         db, account.id, target.id, url="https://elsewhere.example/dav", password="new", folder="other", **keep)
     assert (moved.url, moved.folder) == ("https://elsewhere.example/dav", "other")
+
+
+def test_large_backup_is_split_and_comes_back_whole(db, paths, drive, monkeypatch):
+    monkeypatch.setattr(backups, "PART_BYTES", 1000)
+    monkeypatch.setattr(backups, "_RETRY_SECONDS", 0)
+    account = _account(db)
+    target, _ = _target(db, account, keep=1)
+    working_put, calls = drive.put, []
+
+    def flaky(path, source):                       # 第一次请求失败，重试能过
+        calls.append(path)
+        if len(calls) == 1:
+            raise RemoteUnavailable("524")
+        return working_put(path, source)
+
+    monkeypatch.setattr(drive, "put", flaky)
+    seen = []
+    record = backups.create_remote_backup(db, account, target.id,
+                                          progress=lambda stage, done, total: seen.append((stage, done, total)))
+    sent = [done for stage, done, total in seen if stage == "上传"]
+    assert sent[-1] == record.size_bytes and max(sent) == record.size_bytes     # 跨分段按整份累计
+    names = backups.part_paths(record.location, record.summary["parts"])
+    assert len(names) > 2 and sorted(drive.files) == names and names == sorted(names)
+    assert all(len(drive.files[n][0]) <= 1000 for n in names)
+    whole = b"".join(drive.files[n][0] for n in names)
+    assert len(whole) == record.size_bytes == len(b"".join(backups.remote_chunks(db, account.id, record)))
+    assert backups.import_record(db, account.id, record.id, "", dry_run=True).parts
+    second = backups.create_remote_backup(db, account, target.id)          # 轮换删掉旧的全部分段
+    assert sorted(drive.files) == backups.part_paths(second.location, second.summary["parts"])
+    backups.delete_backup(db, account.id, second.id)
+    assert not drive.files
+
+
+def test_a_part_that_keeps_failing_leaves_nothing_on_the_drive(db, paths, drive, monkeypatch):
+    monkeypatch.setattr(backups, "PART_BYTES", 1000)
+    monkeypatch.setattr(backups, "_RETRY_SECONDS", 0)
+    account = _account(db)
+    target, _ = _target(db, account)
+    working_put = drive.put
+
+    def second_part_fails(path, source):
+        if ".part0002of" in path:
+            raise RemoteUnavailable("524")
+        return working_put(path, source)
+
+    monkeypatch.setattr(drive, "put", second_part_fails)
+    with pytest.raises(BackupError, match="上传失败"):
+        backups.create_remote_backup(db, account, target.id)
+    assert not drive.files and len(_local_files(paths, account)) == 1

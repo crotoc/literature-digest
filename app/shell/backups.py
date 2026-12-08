@@ -31,7 +31,7 @@ from app.shell.migration import (
     import_account_bundle,
     read_account_manifest,
 )
-from caps.remotestore import RemoteStoreError
+from caps.remotestore import RemoteStoreError, RemoteUnavailable
 from caps.sealedstream import check_passphrase
 from caps.secrets import derive_key, encrypt
 from domain.accounts import AccountDTO, InvalidCredentials, verify_password
@@ -52,6 +52,11 @@ from infra.config import settings
 
 KEEP_LOCAL = 10                       # 每个账号在本机最多留几份，旧的自动删
 LARGE_UPLOAD_BYTES = 8 << 30          # 超过它不拦，但网页上传前要用户确认磁盘够
+#: 网盘上单个文件的上限，更大的切成几段传。很多 WebDAV 前面有代理限制单次请求（Cloudflare 免费版
+#: 100 MB），50 MB 留足余量，慢网速下一个请求也不会拖太久。
+PART_BYTES = 50 << 20
+_PART_ATTEMPTS = 3
+_RETRY_SECONDS = 5
 _INCOMING_TTL = 7 * 24 * 3600         # 传上来没导入的包保留几天（页面上能看到、能删）
 
 
@@ -105,24 +110,6 @@ class CreatedBackup:
 
 #: `progress(阶段, 已完成字节, 总字节)`
 Progress = Callable[[str, int, int], None]
-
-
-class _CountedReader:
-    """包一层上传来源，读到哪报到哪（适配器只要 read / seek / tell）。"""
-
-    def __init__(self, source, total: int, progress: Progress) -> None:
-        self._source, self._total, self._progress = source, total, progress
-
-    def read(self, size: int = -1) -> bytes:
-        chunk = self._source.read(size)
-        self._progress("上传", self._source.tell(), self._total)
-        return chunk
-
-    def seek(self, *args) -> int:
-        return self._source.seek(*args)
-
-    def tell(self) -> int:
-        return self._source.tell()
 
 
 @dataclass(frozen=True)
@@ -186,6 +173,83 @@ def create_backup(
     return CreatedBackup(record, secret if generated else None)
 
 
+# ── 网盘上的文件：可能是一个，也可能是几段 ─────────────────────────────
+
+def part_paths(path: str, parts: int) -> list[str]:
+    """分段的文件名仍以 `.smb` 结尾，序号补零，按名字排序就是拼接顺序。"""
+    if parts <= 1:
+        return [path]
+    base = path.removesuffix(".smb")
+    return [f"{base}.part{i:04d}of{parts:04d}.smb" for i in range(1, parts + 1)]
+
+
+class _Slice:
+    """文件里的一段，当成独立的可 seek 来源交给 `RemoteStore.put`。进度按整个文件报。"""
+
+    def __init__(self, handle: BinaryIO, start: int, length: int, total: int = 0,
+                 progress: Progress | None = None) -> None:
+        self._handle, self._start, self._length, self._pos = handle, start, length, 0
+        self._total, self._progress = total, progress
+
+    def tell(self) -> int:
+        return self._pos
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        self._pos = offset + (0, self._pos, self._length)[whence]
+        return self._pos
+
+    def read(self, size: int = -1) -> bytes:
+        left = max(self._length - self._pos, 0)
+        self._handle.seek(self._start + self._pos)
+        data = self._handle.read(left if size is None or size < 0 else min(size, left))
+        self._pos += len(data)
+        if self._progress:
+            self._progress("上传", self._start + self._pos, self._total)
+        return data
+
+
+def upload_file(store, path: str, local: Path, *, progress: Progress | None = None) -> int:
+    """传到网盘并逐个核对大小，返回传成了几段。网盘暂时不可用时每段重试；
+    最后还是失败就把已经传上去的段删掉，不留半份备份。"""
+    size = local.stat().st_size
+    parts = max(1, -(-size // PART_BYTES))
+    names = part_paths(path, parts)
+    done: list[str] = []
+    try:
+        with local.open("rb") as handle:
+            for index, name in enumerate(names):
+                length = min(PART_BYTES, size - index * PART_BYTES)
+                done.append(name)
+                _put_checked(store, name, _Slice(handle, index * PART_BYTES, length, size, progress), length)
+    except Exception:
+        for name in done:
+            try:
+                store.delete(name)
+            except RemoteStoreError:
+                pass                        # 网盘连不上：删不掉就留着，错误照原样往上报
+        raise
+    return parts
+
+
+def _put_checked(store, name: str, source: _Slice, length: int) -> None:
+    for attempt in range(1, _PART_ATTEMPTS + 1):
+        try:
+            source.seek(0)
+            store.put(name, source)
+            stored = store.stat(name)
+            if stored is None or stored.size != length:
+                raise RemoteUnavailable("上传后网盘上的文件大小对不上")
+            return
+        except RemoteUnavailable:
+            if attempt == _PART_ATTEMPTS:
+                raise
+            time.sleep(_RETRY_SECONDS * attempt)
+
+
+def _record_paths(record: BackupDTO) -> list[str]:
+    return part_paths(record.location, int(record.summary.get("parts", 1)))
+
+
 def create_remote_backup(
     db: Session, account: AccountDTO, target_id: int, *, tiers: set[str] | None = None,
     include_secrets: bool | None = None, paths: Paths | None = None, progress: Progress | None = None,
@@ -220,11 +284,7 @@ def create_remote_backup(
     }
     try:
         store = storage_targets.store_for(db, account.id, target_id, secret_key=paths.secret_key)
-        with made.path.open("rb") as src:
-            store.put(remote_path, _CountedReader(src, made.size_bytes, progress) if progress else src)
-        stored = store.stat(remote_path)
-        if stored is None or stored.size != made.size_bytes:
-            raise BackupError("上传后网盘上的文件大小对不上")
+        parts = upload_file(store, remote_path, made.path, progress=progress)
     except Exception as exc:
         known = (BackupError, storage_targets.StorageError, RemoteStoreError)
         reason = str(exc) if isinstance(exc, known) else type(exc).__name__
@@ -237,7 +297,7 @@ def create_remote_backup(
         db.commit()
         raise BackupError(message) from exc
     record = create_record(db, location=remote_path, storage="remote", storage_ref=target_id,
-                           summary={**made.summary, "target": target.name}, **common)
+                           summary={**made.summary, "target": target.name, "parts": parts}, **common)
     db.commit()                                   # 先把记录落库，再删本机副本
     made.path.unlink(missing_ok=True)
     _drop_failed_copies(db, account.id, target_id, paths)
@@ -261,7 +321,8 @@ def _prune_remote(db: Session, account_id: int, target_id: int, keep: int, store
             if r.storage == "remote" and r.storage_ref == target_id]
     for old in mine[keep:]:
         try:
-            store.delete(old.location)
+            for path in _record_paths(old):
+                store.delete(path)
         except RemoteStoreError:
             continue
         delete_record(db, account_id=account_id, record_id=old.id)
@@ -291,7 +352,9 @@ def delete_backup(db: Session, account_id: int, record_id: int, *, paths: Paths 
         (paths.backups_dir / record.location).unlink(missing_ok=True)
     elif any(t.id == record.storage_ref for t in storage_targets.list_targets(db, account_id)):
         try:
-            _store_of(db, account_id, record, paths).delete(record.location)
+            store = _store_of(db, account_id, record, paths)
+            for path in _record_paths(record):
+                store.delete(path)
         except RemoteStoreError as exc:
             raise BackupError(f"网盘上的文件没删掉，记录先留着：{exc}") from exc
     delete_record(db, account_id=account_id, record_id=record_id)
@@ -300,7 +363,8 @@ def delete_backup(db: Session, account_id: int, record_id: int, *, paths: Paths 
 def remote_chunks(db: Session, account_id: int, record: BackupDTO, *, paths: Paths | None = None) -> Iterator[bytes]:
     """网盘上那份备份的字节流（服务器代为转发）。先读出第一块，连不上就在这里报错而不是下载到一半。"""
     paths = paths or default_paths()
-    chunks = _store_of(db, account_id, record, paths).get(record.location)
+    store = _store_of(db, account_id, record, paths)
+    chunks = (chunk for path in _record_paths(record) for chunk in store.get(path))
     try:
         first = next(chunks, b"")
     except RemoteStoreError as exc:

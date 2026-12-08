@@ -117,7 +117,8 @@
       <form method="post" action="/backups/import/preview" enctype="multipart/form-data" id="bk-import"
             data-large-bytes="{{ large_upload_bytes }}" data-free-bytes="{{ free_bytes }}">
         <label class="form-label">备份文件（.smb）</label>
-        <input class="form-control mb-2" type="file" name="file" accept=".smb" required>
+        <input class="form-control" type="file" name="file" accept=".smb" multiple required>
+        <div class="form-text mb-2">网盘上分成几段的备份（名字带 <code>.part0001of0003</code>），把同一份的几段一起选中。</div>
         <label class="form-label">口令</label>
         <input class="form-control font-monospace mb-2" type="text" name="passphrase" autocomplete="off" autocapitalize="off" spellcheck="false" required>
         <button class="btn btn-outline-primary" type="submit">上传并预览</button>
@@ -197,8 +198,28 @@
     });
   }
 
-  async function upload(form) {
-    var file = form.querySelector('input[type=file]').files[0];
+  // 选中的文件拼成一个：单个就是它自己；分段的按序号排好，缺段或混了别的文件就说清楚
+  function chosenFile(input) {
+    var files = Array.from(input.files);
+    if (!files.length) { return null; }
+    var pattern = /^(.*)\.part(\d{4})of(\d{4})\.smb$/;
+    if (files.length === 1 && !pattern.test(files[0].name)) { return files[0]; }
+    files.sort(function (a, b) { return a.name < b.name ? -1 : 1; });
+    var first = pattern.exec(files[0].name);
+    var complete = first && files.length === Number(first[3]) && files.every(function (f, i) {
+      var m = pattern.exec(f.name);
+      return m && m[1] === first[1] && m[3] === first[3] && Number(m[2]) === i + 1;
+    });
+    if (!complete) {
+      window.alert(first ? '这份备份一共 ' + Number(first[3]) + ' 段，请把它们全部（且只有它们）一起选中。' : '一次只能导入一份备份。');
+      return null;
+    }
+    var joined = new Blob(files);
+    joined.name = first[1] + '.smb';
+    return joined;
+  }
+
+  async function upload(form, file) {
     var button = form.querySelector('button[type=submit]');
     var box = form.querySelector('#bk-progress');
     var bar = box.querySelector('.progress-bar');
@@ -355,7 +376,7 @@
     if (event.defaultPrevented || !form.closest('#bk-root')) { return; }   // 删除确认框点了取消
     if (form.id !== 'bk-import') { event.preventDefault(); send(form); return; }
     event.preventDefault();
-    var file = form.querySelector('input[type=file]').files[0];
+    var file = chosenFile(form.querySelector('input[type=file]'));
     if (!file) { return; }
     if (file.size > Number(form.dataset.largeBytes)) {
       var free = Number(form.dataset.freeBytes), need = file.size * 2;   // 暂存的包 + 解出的文件
@@ -363,7 +384,7 @@
         + (need > free ? '⚠️ 空间很可能不够。\n' : '') + '确认继续上传吗？';
       if (!window.confirm(text)) { return; }
     }
-    upload(form);
+    upload(form, file);
   });
 })();
 // 口令卡片可能是后台提交后换进来的，所以事件挂在 document 上
