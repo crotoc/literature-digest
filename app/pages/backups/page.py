@@ -28,7 +28,8 @@ def _render(request: Request, session, account: AccountDTO, **extra) -> HTMLResp
     context = {
         "active_nav": "backups", "records": list_records(session, account_id=account.id),
         "tier_labels": TIER_LABELS, "created": None, "revealed": None, "message": None, "error": None,
-        "preview": None, "large_upload_bytes": service.LARGE_UPLOAD_BYTES, "free_bytes": service.free_bytes(),
+        "preview": None, "retry_token": "",
+        "large_upload_bytes": service.LARGE_UPLOAD_BYTES, "free_bytes": service.free_bytes(),
     }
     context.update(extra)
     return templates.TemplateResponse(request, "backups/index.html", context)
@@ -60,7 +61,7 @@ def create_backup_route(
     try:
         created = service.create_backup(
             session, account, tiers=tiers, include_secrets=bool(include_secrets),
-            passphrase=own_passphrase if passphrase_mode == "own" else None)
+            passphrase=own_passphrase.strip() if passphrase_mode == "own" else None)
     except Exception as exc:  # noqa: BLE001 — 只把已知的业务错误转成提示，其余原样抛
         session.rollback()
         return _render(request, session, account, error=_message_for(exc))
@@ -141,10 +142,11 @@ def import_preview_route(
             if file is None:
                 raise service.BackupError("请选择备份文件")
             token = service.stage_upload(account.id, file.file)
-        report = service.import_staged(session, account.id, token, passphrase, dry_run=True)
+        report = service.import_staged(session, account.id, token, passphrase.strip(), dry_run=True)
     except Exception as exc:  # noqa: BLE001
         session.rollback()
-        return _render(request, session, account, error=_message_for(exc))
+        # 文件已经传上来了：留着凭据，改口令重试，不用重传
+        return _render(request, session, account, error=_message_for(exc), retry_token=token)
     return _render(request, session, account, preview={"token": token, "report": report})
 
 
@@ -156,8 +158,8 @@ def import_confirm_route(
     if account is None:
         return RedirectResponse("/login", status_code=303)
     try:
-        report = service.import_staged(session, account.id, token, passphrase, dry_run=False)
+        report = service.import_staged(session, account.id, token, passphrase.strip(), dry_run=False)
     except Exception as exc:  # noqa: BLE001
         session.rollback()
-        return _render(request, session, account, error=_message_for(exc))
+        return _render(request, session, account, error=_message_for(exc), retry_token=token)
     return _render(request, session, account, message="导入完成。", preview={"token": None, "report": report})

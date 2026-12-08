@@ -74,18 +74,27 @@
         <form method="post" action="/backups/import/confirm">
           <input type="hidden" name="token" value="{{ preview.token }}">
           <label class="form-label">再输一次口令确认导入</label>
-          <input class="form-control mb-2" type="password" name="passphrase" autocomplete="off" required>
+          <input class="form-control font-monospace mb-2" type="text" name="passphrase" autocomplete="off" autocapitalize="off" spellcheck="false" required>
           <button class="btn btn-primary" type="submit">确认导入</button>
           <a class="btn btn-link" href="/backups">取消</a>
         </form>
         {% endif %}
+      {% elif retry_token %}
+        <form method="post" action="/backups/import/preview" enctype="multipart/form-data">
+          <p>文件已经在服务器上，<strong>不用重传</strong>。每份备份的口令不一样，请确认是这个文件对应的那个。</p>
+          <input type="hidden" name="token" value="{{ retry_token }}">
+          <label class="form-label">口令</label>
+          <input class="form-control font-monospace mb-2" type="text" name="passphrase" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+          <button class="btn btn-primary" type="submit">重试</button>
+          <a class="btn btn-link" href="/backups">换一个文件</a>
+        </form>
       {% else %}
       <form method="post" action="/backups/import/preview" enctype="multipart/form-data" id="bk-import"
             data-large-bytes="{{ large_upload_bytes }}" data-free-bytes="{{ free_bytes }}">
         <label class="form-label">备份文件（.smb）</label>
         <input class="form-control mb-2" type="file" name="file" accept=".smb" required>
         <label class="form-label">口令</label>
-        <input class="form-control mb-2" type="password" name="passphrase" autocomplete="off" required>
+        <input class="form-control font-monospace mb-2" type="text" name="passphrase" autocomplete="off" autocapitalize="off" spellcheck="false" required>
         <button class="btn btn-outline-primary" type="submit">上传并预览</button>
         <div class="d-none my-2" id="bk-progress">
           <div class="progress"><div class="progress-bar" role="progressbar" style="width:0%"></div></div>
@@ -216,7 +225,7 @@
     if (form.id !== 'bk-import') {
       // 导入确认、生成备份都要跑一阵：把按钮换成进行中，免得以为没反应、重复点
       var action = form.getAttribute('action');
-      if (action === '/backups/import/confirm' || action === '/backups/create') {
+      if (action.indexOf('/backups/import/') === 0 || action === '/backups/create') {
         var button = form.querySelector('button[type=submit]');
         button.disabled = true;
         button.textContent = '处理中，请不要关闭页面…';

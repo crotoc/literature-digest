@@ -126,3 +126,18 @@ def test_chunked_upload_reassembles_the_file_and_previews_it(client):
     client.cookies.clear()
     assert client.post("/backups/import/chunk", data={"offset": "0"}, files={"chunk": b"x"}).status_code == 401
 
+
+def test_wrong_passphrase_can_be_retried_without_uploading_again(client):
+    _register(client, "retry")
+    created = client.post("/backups/create", data={"tier_settings": "1"})
+    passphrase = _passphrase_from(created.text)
+    record_id = re.search(r"/backups/(\d+)/download", created.text).group(1)
+    data = client.get(f"/backups/{record_id}/download").content
+
+    failed = client.post("/backups/import/preview", data={"passphrase": "wrong-passphrase-1"},
+                         files={"file": ("a.smb", data)})
+    token = re.search(r'name="token" value="([0-9a-f]{32})"', failed.text).group(1)
+    assert "不用重传" in failed.text
+    again = client.post("/backups/import/preview", data={"token": token, "passphrase": f"  {passphrase} "})
+    assert "点「确认导入」才会导入" in again.text
+
