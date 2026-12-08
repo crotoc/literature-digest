@@ -33,6 +33,8 @@ from caps.remotestore import (
 )
 
 TIMEOUT_SECONDS = 60
+#: 传完大文件后等回应的时间：openlist 这类网关要把文件转给后面的网盘才回话
+UPLOAD_REPLY_SECONDS = 900
 _DAV = "{DAV:}"
 
 
@@ -147,7 +149,8 @@ class WebDavStore:
         headers = {"Content-Length": str(size), "Content-Type": "application/octet-stream"}
         for attempt in (1, 2):
             source.seek(start)
-            response = self._request("PUT", self._url(path), content=_upload_chunks(source), headers=headers)
+            response = self._request("PUT", self._url(path), content=_upload_chunks(source), headers=headers,
+                                     timeout=httpx.Timeout(TIMEOUT_SECONDS, read=UPLOAD_REPLY_SECONDS))
             if response.status_code == 409 and attempt == 1:      # 上级目录还不存在
                 self._ensure_dirs(path)
                 continue

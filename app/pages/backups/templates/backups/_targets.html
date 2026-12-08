@@ -1,0 +1,79 @@
+{#- 网盘备份：存储目标的列表和添加。路由在 `app/pages/backups/page.py`。 -#}
+{%- macro options(tier_labels, frequencies, tiers, secrets, keep, frequency, hour) %}
+  <div class="col-12">
+    {% for key, label in tier_labels.items() %}
+      <label class="form-check">
+        <input class="form-check-input" type="checkbox" name="tiers" value="{{ key }}" {% if key in tiers %}checked{% endif %}>
+        <span class="form-check-label">{{ label }}</span>
+      </label>
+    {% endfor %}
+    <label class="form-check">
+      <input class="form-check-input" type="checkbox" name="include_secrets" value="1" {% if secrets %}checked{% endif %}>
+      <span class="form-check-label">带上密钥（恢复后不用重新填 API key 等）</span>
+    </label>
+  </div>
+  <div class="col-sm-4"><label class="form-label">多久备份一次</label>
+    <select class="form-select" name="frequency">
+      {% for value, label in frequencies.items() %}<option value="{{ value }}" {% if value == frequency %}selected{% endif %}>{{ label }}</option>{% endfor %}
+    </select></div>
+  <div class="col-sm-4"><label class="form-label">几点（UTC，0–23）</label>
+    <input class="form-control" type="number" name="hour" min="0" max="23" value="{{ hour }}"></div>
+  <div class="col-sm-4"><label class="form-label">网盘上保留几份</label>
+    <input class="form-control" type="number" name="keep" min="1" max="100" value="{{ keep }}"></div>
+{%- endmacro %}
+
+<div class="col-12" id="bk-targets">
+  <div class="card"><div class="card-body">
+    <h4 class="card-title">备份到网盘（WebDAV）</h4>
+    <p class="text-muted">坚果云、Nextcloud、群晖、SFTPGo、alist/openlist、clouddrive2 都支持 WebDAV；115、百度网盘经 openlist 或 clouddrive2 接入。上传的是口令加密的快照，不是实时同步。</p>
+
+    {% if new_target and new_target.passphrase %}
+      <div class="alert alert-warning">
+        <strong>⚠️「{{ new_target.name }}」的备份口令（只显示这一次）：</strong>
+        <code class="user-select-all" id="bk-target-pass">{{ new_target.passphrase }}</code>
+        <div class="small">请现在存到密码管理器。服务器坏了以后，只有靠它才能打开网盘里的备份。</div>
+      </div>
+    {% endif %}
+
+    {% for t in targets %}
+      <div class="border rounded p-3 mb-2">
+        <div class="d-flex flex-wrap gap-2 align-items-center">
+          <strong>{{ t.name }}</strong>
+          <span class="small text-muted text-break">{{ t.url }} → {{ t.folder }}/</span>
+          <span class="badge bg-secondary-lt">{{ frequencies[t.frequency] }}{% if t.frequency %} {{ '%02d' % t.hour }}:00 UTC{% endif %}</span>
+          <span class="ms-auto d-flex gap-1">
+            <form method="post" action="/backups/targets/{{ t.id }}/run"><button class="btn btn-sm btn-primary" type="submit">立即备份</button></form>
+            <form method="post" action="/backups/targets/{{ t.id }}/test"><button class="btn btn-sm btn-outline-secondary" type="submit">测试连接</button></form>
+            <form method="post" action="/backups/targets/{{ t.id }}/delete" onsubmit="return confirm('删除这个存储目标？网盘上的文件不会动。');"><button class="btn btn-sm btn-outline-danger" type="submit">删除</button></form>
+          </span>
+        </div>
+        {% if t.last_message %}<div class="small {{ 'text-muted' if t.last_ok else 'text-danger' }}">{{ t.last_message }}{% if t.last_at %}（{{ t.last_at.strftime('%Y-%m-%d %H:%M') }} UTC）{% endif %}</div>{% endif %}
+        <details class="mt-2"><summary class="small">修改备份内容和时间</summary>
+          <form method="post" action="/backups/targets/{{ t.id }}/update" class="row g-2 mt-1">
+            {{ options(tier_labels, frequencies, t.tiers, t.include_secrets, t.keep, t.frequency, t.hour) }}
+            <div class="col-sm-6"><label class="form-label">新的网盘密码（不改就留空）</label>
+              <input class="form-control" type="password" name="password" autocomplete="new-password"></div>
+            <div class="col-sm-6"><label class="form-label">新的备份口令（不改就留空；只影响以后的备份）</label>
+              <input class="form-control" type="password" name="passphrase" autocomplete="new-password"></div>
+            <div class="col-12"><button class="btn btn-sm btn-primary" type="submit">保存</button></div>
+          </form>
+        </details>
+      </div>
+    {% endfor %}
+
+    <details {% if not targets %}open{% endif %}><summary>添加网盘</summary>
+      <form method="post" action="/backups/targets" class="row g-2 mt-1">
+        <div class="col-sm-4"><label class="form-label">名字</label><input class="form-control" name="name" required placeholder="我的坚果云"></div>
+        <div class="col-sm-8"><label class="form-label">WebDAV 地址</label><input class="form-control" name="url" type="url" required placeholder="https://dav.jianguoyun.com/dav/"></div>
+        <div class="col-sm-4"><label class="form-label">用户名</label><input class="form-control" name="username" autocomplete="off"></div>
+        <div class="col-sm-4"><label class="form-label">密码（很多网盘要用「应用密码」）</label><input class="form-control" name="password" type="password" autocomplete="new-password"></div>
+        <div class="col-sm-4"><label class="form-label">文件夹</label><input class="form-control" name="folder" value="{{ default_folder }}"></div>
+        {{ options(tier_labels, frequencies, ['settings', 'library'], true, default_keep, 'daily', 8) }}
+        <div class="col-12"><label class="form-label">备份口令（至少 12 个字符；留空由系统生成）</label>
+          <input class="form-control" name="passphrase" type="password" autocomplete="new-password">
+          <div class="form-text">这个网盘上的每份备份都用它加密。系统会加密保存一份，但请自己也另存：服务器坏了就只能靠你手里这份。定时备份保存后会先跑一次。带文献文件时每份都是完整拷贝，体积大。</div></div>
+        <div class="col-12"><button class="btn btn-primary" type="submit">测试并保存</button></div>
+      </form>
+    </details>
+  </div></div>
+</div>

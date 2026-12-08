@@ -26,6 +26,22 @@ from datetime import date, datetime
 from sqlalchemy import Date, DateTime, insert, select
 from sqlalchemy.orm import Session
 
+# 下面 SPECS 里的表只有对应 domain 被 import 过才出现在 `Base.metadata` 里。网站进程什么都加载了，
+# worker 和脚本不一定——在这里一次加载齐，否则导出会少表。
+import domain.ai_reviews
+import domain.ai_tag_templates
+import domain.attachments
+import domain.chat_threads
+import domain.connections
+import domain.folders
+import domain.intents
+import domain.libraries
+import domain.naming
+import domain.notes
+import domain.schedules
+import domain.settings
+import domain.tags
+import domain.works  # noqa: F401
 from infra.db import Base, bind_library, is_routed
 from infra.tenancy import LIBRARY, partition_of
 
@@ -90,7 +106,7 @@ SPECS: tuple[Spec, ...] = (
 #: 导入时可以单独勾选的几项：(代号, 名称, 依赖哪一项, 表 → 中文名)。连接表按 kind 拆成两项。
 PUSH_KINDS = ("telegram_destination", "smtp")
 PARTS: tuple[tuple[str, str, str | None, dict[str, str]], ...] = (
-    ("connections", "AI、数据源和下载代理连接", None, {"connections": "连接"}),
+    ("connections", "AI、数据源、下载代理和网盘连接", None, {"connections": "连接"}),
     ("push", "推送去向（Telegram、邮件）——带上会和原来的实例重复推送", None,
      {"connections": "去向", "intent_destinations": "意图推送设置"}),
     ("templates", "模板（点评、标签、附件命名）", None,
@@ -174,8 +190,11 @@ def selected_specs(tiers: set[str]) -> list[Spec]:
         wanted = spec.tier in tiers or any(t in tiers for t in spec.required_by)
         if spec.tier == "files" and "library" not in tiers:
             wanted = False
-        if wanted and spec.table in Base.metadata.tables:
-            out.append(spec)
+        if not wanted:
+            continue
+        if spec.table not in Base.metadata.tables:      # 宁可失败，不出缺表的备份
+            raise AccountScopeError(f"导出需要的表没有加载：{spec.table}")
+        out.append(spec)
     return out
 
 
@@ -210,6 +229,9 @@ def export_rows(db: Session, account_id: int, tiers: set[str], *, include_secret
         elif spec.select == _PARENT:
             column, parent = spec.parent
             stmt = stmt.where(table.c[column].in_(ids.get(parent, set())))
+        if spec.table == "schedules":
+            # 只带研究意图的定时：target_id 按意图换号；网盘备份的定时绑着本机，不带走
+            stmt = stmt.where(table.c.target_kind == "intent")
         stmt = stmt.order_by(table.c.id)
         if partition_of(spec.table) == LIBRARY:
             rows = []                                  # 分库时一个文库一个库，挨个读再拼起来

@@ -57,6 +57,7 @@ from app.api.v1.errors import as_http
 from app.api.v1.libraries import resolve_library
 from app.api.v1.works import ItemIn, ItemType, add_works_from_items, item_type_of
 from app.shell import backups as backup_service
+from app.shell import storage_targets
 from app.shell.chat_rooms import drop_room_for_thread
 from app.shell.deps import (
     ai_llm_resolve,
@@ -69,6 +70,7 @@ from app.shell.deps import (
 from app.shell.push_routing import resolve_destinations
 from app.shell.tenant import bind_library_of_thread
 from app.shell.work_chat import chat_turn, end_chat
+from app.worker.backup_job import enqueue_remote_backup
 from app.worker.intent_pipeline import enqueue_run_intent
 from caps.bibformats import SUPPORTED_FORMATS
 from domain.accounts import get_account
@@ -1949,6 +1951,8 @@ class BackupParams(Params):
     secrets: bool = Field(False, description="是否带上密钥（API key、机器人令牌）；不带则导入后要重新填")
     passphrase: str | None = Field(None, description="自己定的口令（至少 12 字符，**不会被保存**）；"
                                                      "不给就由系统生成并存档，口令不在响应里，要去网页「备份与迁移」输登录密码查看")
+    to: str | None = Field(None, description="备份到网盘：填网页上配好的存储目标名字。内容和口令按那个目标的设置，"
+                                             "其它参数不用给；排队执行，用 cmd=job 轮询")
 
 
 class BackupIdParams(Params):
@@ -1986,6 +1990,13 @@ def _backup_json(record: Any) -> dict:
 
 def _run_backup(ctx: Ctx, p: BackupParams) -> Any:
     account = get_account(ctx.session, ctx.account_id)
+    if p.to:
+        try:
+            target = storage_targets.find_target(ctx.session, ctx.account_id, p.to)
+        except storage_targets.StorageError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+        job = enqueue_remote_backup(ctx.session, account_id=ctx.account_id, target_id=target.id)
+        return {"job_id": job.id, "status": job.status, "target": target.name}
     try:
         created = backup_service.create_backup(ctx.session, account, tiers=set(p.tiers),
                                                include_secrets=p.secrets, passphrase=p.passphrase)
@@ -2001,15 +2012,21 @@ def _run_backups(ctx: Ctx, _p: NoParams) -> Any:
 
 
 def _run_backup_file(ctx: Ctx, p: BackupIdParams) -> Any:
-    from fastapi.responses import FileResponse
+    from fastapi.responses import FileResponse, StreamingResponse
     try:
         record = get_backup_record(ctx.session, account_id=ctx.account_id, record_id=p.id)
-        path = backup_service.local_file(record)
+        if record.storage == "remote":
+            chunks = backup_service.remote_chunks(ctx.session, ctx.account_id, record)
+        else:
+            path = backup_service.local_file(record)
     except BackupNotFound:
         raise HTTPException(status_code=404, detail="备份不存在") from None
     except backup_service.BackupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from None
     note_backup_download(ctx.session, account_id=ctx.account_id, record_id=p.id)
+    if record.storage == "remote":
+        return StreamingResponse(chunks, media_type="application/octet-stream", headers={
+            "Content-Disposition": f'attachment; filename="{record.filename}"'})
     return FileResponse(path, media_type="application/octet-stream", filename=record.filename)
 
 
@@ -2043,6 +2060,8 @@ def _run_backup_rm(ctx: Ctx, p: BackupRmParams) -> Any:
         backup_service.delete_backup(ctx.session, ctx.account_id, p.id)
     except BackupNotFound:
         raise HTTPException(status_code=404, detail="备份不存在") from None
+    except backup_service.BackupError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from None
     return {"deleted": p.id}
 
 
@@ -2481,7 +2500,7 @@ _TABLE: dict[str, Cmd] = {
         Cmd("backup-file", BackupIdParams, _run_backup_file, writes=False, returns="file",
             help="下载一份备份（直接回文件，口令加密的 .smb）"),
         Cmd("backup-import", BackupImportParams, _run_backup_import, confirm=True, preview=_preview_backup_import,
-            help="导入一份本机备份（永不覆盖：文库作为新文库，设置按名字合并）；要 confirm=true，GET 是预演"),
+            help="导入一份备份记录里的备份（永不覆盖：文库作为新文库，设置按名字合并）；要 confirm=true，GET 是预演"),
         Cmd("backup-rm", BackupRmParams, _run_backup_rm, confirm=True,
             help="删一份备份（文件和记录），不可恢复，要 confirm=true"),
         Cmd("merge", MergeParams, _run_merge, confirm=True, preview=_preview_merge,

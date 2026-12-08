@@ -41,6 +41,7 @@ from dataclasses import dataclass
 
 from sqlalchemy.orm import Session
 
+from app.worker.backup_job import enqueue_due_backups
 from app.worker.intent_pipeline import enqueue_due_intents
 from app.worker.registry import INLINE_JOB_KINDS, Handler, handled_kinds, handler_for
 from app.worker.units import supervise
@@ -214,13 +215,13 @@ def fire_due_schedules(db: Session) -> int:
     """
     db.commit()  # 进下一步之前先放锁（§12.2）
     try:
-        jobs = enqueue_due_intents(db)
+        jobs = enqueue_due_intents(db) + enqueue_due_backups(db)
     except Exception:
         db.rollback()
-        log.exception("排到期的研究意图时炸了，这一轮跳过")
+        log.exception("排到期的定时任务时炸了，这一轮跳过")
         return 0
     if jobs:
-        log.info("排了 %d 个到期的研究意图：%s", len(jobs), [job.id for job in jobs])
+        log.info("排了 %d 个到期的定时任务：%s", len(jobs), [job.id for job in jobs])
     db.commit()
     return len(jobs)
 

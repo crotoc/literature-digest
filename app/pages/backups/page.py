@@ -6,13 +6,15 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 
 from app.shell import backups as service
+from app.shell import storage_targets
 from app.shell.deps import current_account, db
 from app.shell.migration import AccountScopeError, MigrationError
 from app.shell.settings_tabs import menu_context
 from app.shell.templating import templates
+from app.worker.backup_job import enqueue_remote_backup
 from caps.sealedstream import SealedStreamError
 from domain.accounts import AccountDTO
 from domain.backups import BackupNotFound, RevealLocked, get_record, list_records, note_download
@@ -34,13 +36,17 @@ def _render(request: Request, session, account: AccountDTO, **extra) -> HTMLResp
         "created": None, "revealed": None, "message": None, "error": None,
         "preview": None, "retry_token": "", "imported_parts": set(),
         "large_upload_bytes": service.LARGE_UPLOAD_BYTES, "free_bytes": service.free_bytes(),
+        "targets": storage_targets.list_targets(session, account.id), "new_target": None,
+        "frequencies": storage_targets.FREQUENCIES, "default_folder": storage_targets.DEFAULT_FOLDER,
+        "default_keep": storage_targets.DEFAULT_KEEP,
     }
     context.update(extra)
     return templates.TemplateResponse(request, "backups/index.html", context)
 
 
 def _message_for(exc: Exception) -> str:
-    if isinstance(exc, MigrationError | AccountScopeError | service.BackupError | SealedStreamError):
+    if isinstance(exc, MigrationError | AccountScopeError | service.BackupError | SealedStreamError
+                  | storage_targets.StorageError):
         return str(exc)
     raise exc
 
@@ -57,11 +63,22 @@ def create_backup_route(
     request: Request,
     tier_settings: str = Form(""), tier_library: str = Form(""), tier_files: str = Form(""),
     include_secrets: str = Form(""), passphrase_mode: str = Form("auto"), own_passphrase: str = Form(""),
+    destination: int = Form(0),
     account: AccountDTO | None = Depends(current_account), session=Depends(db),
 ):
     if account is None:
         return RedirectResponse("/login", status_code=303)
     tiers = {t for t, on in (("settings", tier_settings), ("library", tier_library), ("files", tier_files)) if on}
+    if destination:                       # 存到网盘：后台打包上传，口令用那个网盘的
+        def queue():
+            if passphrase_mode == "own":
+                raise storage_targets.StorageError("存到网盘时用那个网盘的固定口令，请不要选「我自己定」")
+            target = storage_targets.get_target(session, account.id, destination)
+            enqueue_remote_backup(session, account_id=account.id, target_id=destination, tiers=tiers,
+                                  include_secrets=bool(include_secrets))
+            return {"message": f"已排队备份到「{target.name}」，过一会儿刷新本页看结果。"}
+
+        return _target_action(request, session, account, queue)
     try:
         created = service.create_backup(
             session, account, tiers=tiers, include_secrets=bool(include_secrets),
@@ -75,16 +92,26 @@ def create_backup_route(
 
 
 @router.get("/backups/{record_id}/download")
-def download_route(record_id: int, account: AccountDTO | None = Depends(current_account), session=Depends(db)):
+def download_route(record_id: int, request: Request, account: AccountDTO | None = Depends(current_account),
+                   session=Depends(db)):
     if account is None:
         return RedirectResponse("/login", status_code=303)
     try:
         record = get_record(session, account_id=account.id, record_id=record_id)
-        path = service.local_file(record)
-    except (BackupNotFound, service.BackupError):
+        if record.storage == "remote":
+            chunks = service.remote_chunks(session, account.id, record)
+        else:
+            path = service.local_file(record)
+    except BackupNotFound:
         return RedirectResponse("/backups", status_code=303)
+    except service.BackupError as exc:
+        return _render(request, session, account, error=str(exc))
     note_download(session, account_id=account.id, record_id=record_id)
     session.commit()
+    if record.storage == "remote":
+        return StreamingResponse(chunks, media_type="application/octet-stream", headers={
+            "Content-Disposition": f'attachment; filename="{record.filename}"',
+            "Content-Length": str(record.size_bytes)})
     return FileResponse(path, media_type="application/octet-stream", filename=record.filename)
 
 
@@ -108,14 +135,120 @@ def reveal_route(
 
 
 @router.post("/backups/{record_id}/delete")
-def delete_route(record_id: int, account: AccountDTO | None = Depends(current_account), session=Depends(db)):
+def delete_route(record_id: int, request: Request, account: AccountDTO | None = Depends(current_account),
+                 session=Depends(db)):
     if account is None:
         return RedirectResponse("/login", status_code=303)
     try:
         service.delete_backup(session, account.id, record_id)
     except BackupNotFound:
         pass
+    except service.BackupError as exc:
+        return _render(request, session, account, error=str(exc))
     return RedirectResponse("/backups", status_code=303)
+
+
+# ── 网盘（存储目标） ──────────────────────────────────────────────────
+
+def _target_key() -> str:
+    return service.default_paths().secret_key
+
+
+def _target_action(request: Request, session, account: AccountDTO, action) -> HTMLResponse:
+    """跑一个存储目标操作；`action` 返回给页面的附加内容。出错回滚并显示原因。"""
+    try:
+        extra = action()
+    except storage_targets.StorageError as exc:
+        session.rollback()
+        return _render(request, session, account, error=str(exc))
+    session.commit()
+    return _render(request, session, account, **extra)
+
+
+@router.post("/backups/targets", response_class=HTMLResponse)
+def add_target_route(
+    request: Request, name: str = Form(""), url: str = Form(""), username: str = Form(""),
+    password: str = Form(""), folder: str = Form(""), tiers: list[str] = Form([]),
+    include_secrets: str = Form(""), keep: int = Form(storage_targets.DEFAULT_KEEP), frequency: str = Form(""),
+    hour: int = Form(3), passphrase: str = Form(""),
+    account: AccountDTO | None = Depends(current_account), session=Depends(db),
+):
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+
+    def add():
+        target, generated = storage_targets.create_target(
+            session, account.id, name=name, url=url, username=username, password=password, folder=folder,
+            tiers=set(tiers), include_secrets=bool(include_secrets), keep=keep, frequency=frequency, hour=hour,
+            passphrase=passphrase, secret_key=_target_key())
+        return {"new_target": {"name": target.name, "passphrase": generated},
+                "message": f"已连接「{target.name}」。" + ("请现在就把下面的口令另存一份。" if generated else "")}
+
+    return _target_action(request, session, account, add)
+
+
+@router.post("/backups/targets/{target_id}/update", response_class=HTMLResponse)
+def update_target_route(
+    request: Request, target_id: int, tiers: list[str] = Form([]), include_secrets: str = Form(""),
+    keep: int = Form(storage_targets.DEFAULT_KEEP), frequency: str = Form(""), hour: int = Form(3),
+    password: str = Form(""), passphrase: str = Form(""),
+    account: AccountDTO | None = Depends(current_account), session=Depends(db),
+):
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+
+    def update():
+        target = storage_targets.update_target(
+            session, account.id, target_id, tiers=set(tiers), include_secrets=bool(include_secrets), keep=keep,
+            frequency=frequency, hour=hour, password=password, passphrase=passphrase, secret_key=_target_key())
+        return {"message": f"「{target.name}」的设置已保存。"}
+
+    return _target_action(request, session, account, update)
+
+
+@router.post("/backups/targets/{target_id}/test", response_class=HTMLResponse)
+def test_target_route(
+    request: Request, target_id: int,
+    account: AccountDTO | None = Depends(current_account), session=Depends(db),
+):
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+
+    def test():
+        ok, message = storage_targets.check_target(session, account.id, target_id, secret_key=_target_key())
+        return {"message": message} if ok else {"error": message}
+
+    return _target_action(request, session, account, test)
+
+
+@router.post("/backups/targets/{target_id}/run", response_class=HTMLResponse)
+def run_target_route(
+    request: Request, target_id: int,
+    account: AccountDTO | None = Depends(current_account), session=Depends(db),
+):
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+
+    def run():
+        enqueue_remote_backup(session, account_id=account.id, target_id=target_id)
+        return {"message": "已排队，在后台备份。过一会儿刷新本页看结果。"}
+
+    return _target_action(request, session, account, run)
+
+
+@router.post("/backups/targets/{target_id}/delete", response_class=HTMLResponse)
+def delete_target_route(
+    request: Request, target_id: int,
+    account: AccountDTO | None = Depends(current_account), session=Depends(db),
+):
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+
+    def remove():
+        storage_targets.remove_target(session, account.id, target_id)
+        return {"message": "已删除这个存储目标。网盘上已经备份的文件没有动。"}
+
+    return _target_action(request, session, account, remove)
 
 
 @router.post("/backups/import/chunk")

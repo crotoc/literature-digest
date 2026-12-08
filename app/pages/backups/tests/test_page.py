@@ -193,3 +193,49 @@ def test_imports_are_kept_in_history_and_can_be_imported_again_under_a_chosen_na
     assert "from-elsewhere.smb" in page and "导入的文件" in page
     assert "已上传、还没导入的文件" not in page
 
+
+
+def test_add_a_drive_back_up_through_the_worker_and_download(client, monkeypatch):
+    from app.shell import storage_targets
+    from app.shell.deps import db as db_dependency
+    from app.worker.backup_job import run_remote_backup_job
+    from caps.remotestore.testing import MemoryRemoteStore
+    from domain.backups import list_records
+    from domain.jobs import list_jobs
+    from infra.db import bind_account
+
+    drive = MemoryRemoteStore()
+    monkeypatch.setattr(storage_targets, "open_store", lambda url, username, password: drive)
+    _register(client, "alice")
+    added = client.post("/backups/targets", data={
+        "name": "nas", "url": "https://dav.example.org", "username": "u", "password": "drive-secret",
+        "folder": "ScholarMind", "tiers": ["settings", "library"], "keep": "3", "frequency": "daily", "hour": "8"})
+    assert "已连接「nas」" in added.text and "只显示这一次" in added.text and "drive-secret" not in added.text
+    queued = client.post("/backups/targets/1/run")
+    assert "已排队" in queued.text
+
+    # 页面只排队；这里直接跑那条任务
+    for session in client.app.dependency_overrides[db_dependency]():
+        bind_account(session, 1)
+        [job] = [j for j in list_jobs(session, account_id=1) if j.kind == "remote_backup"]
+        assert "passphrase" not in job.payload
+        run_remote_backup_job(session, job)
+
+    page = client.get("/backups").text
+    assert "网盘：nas" in page and "备份成功" in page and len(drive.files) == 1
+    download = client.get("/backups/1/download")
+    assert download.content == next(iter(drive.files.values()))[0]
+    assert "连接正常" in client.post("/backups/targets/1/test").text
+
+    # 现有的「创建备份」表单选网盘：只导这次勾的内容，不改网盘自己的设置
+    queued = client.post("/backups/create", data={"tier_settings": "1", "destination": "1"})
+    assert "已排队备份到「nas」" in queued.text
+    for session in client.app.dependency_overrides[db_dependency]():
+        bind_account(session, 1)
+        job = max((j for j in list_jobs(session, account_id=1) if j.kind == "remote_backup"), key=lambda j: j.id)
+        assert job.payload == {"target_id": 1, "tiers": ["settings"], "include_secrets": False}
+        run_remote_backup_job(session, job)
+        assert list_records(session, account_id=1)[0].tiers == ["settings"]
+        assert storage_targets.get_target(session, 1, 1).tiers == ["library", "settings"]
+    assert len(drive.files) == 2
+    assert "网盘上已经备份的文件没有动" in client.post("/backups/targets/1/delete").text and len(drive.files) == 2

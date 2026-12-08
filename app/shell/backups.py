@@ -12,10 +12,11 @@ from __future__ import annotations
 import io
 import os
 import re
-import secrets
 import shutil
 import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -23,12 +24,14 @@ from typing import BinaryIO
 
 from sqlalchemy.orm import Session
 
+from app.shell import storage_targets
 from app.shell.migration import (
     AccountImportReport,
     export_account_bundle,
     import_account_bundle,
     read_account_manifest,
 )
+from caps.remotestore import RemoteStoreError
 from caps.sealedstream import check_passphrase
 from caps.secrets import derive_key, encrypt
 from domain.accounts import AccountDTO, InvalidCredentials, verify_password
@@ -50,7 +53,6 @@ from infra.config import settings
 KEEP_LOCAL = 10                       # 每个账号在本机最多留几份，旧的自动删
 LARGE_UPLOAD_BYTES = 8 << 30          # 超过它不拦，但网页上传前要用户确认磁盘够
 _INCOMING_TTL = 7 * 24 * 3600         # 传上来没导入的包保留几天（页面上能看到、能删）
-_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"      # 去掉 0/O/1/I，抄写不易错
 
 
 class BackupError(Exception):
@@ -81,11 +83,6 @@ def default_paths() -> Paths:
         passphrase_key=derive_key(cfg.app_secret_key, salt=cfg.app_secret_salt, purpose="backup-passphrases"))
 
 
-def generate_passphrase() -> str:
-    """6 组 4 个字符（约 120 位），形如 `K7QD-M2WX-…`：读写不易错，也足够强。"""
-    return "-".join("".join(secrets.choice(_ALPHABET) for _ in range(4)) for _ in range(6))
-
-
 def _app_version() -> str:
     try:
         import tomllib
@@ -106,6 +103,39 @@ class CreatedBackup:
     passphrase: str | None            # 仅「系统生成」时给出，**只此一次**展示给用户；自带口令时为 None
 
 
+@dataclass(frozen=True)
+class _Exported:
+    filename: str
+    path: Path
+    size_bytes: int
+    summary: dict
+
+
+def _export(db: Session, account: AccountDTO, *, tiers: set[str], include_secrets: bool, passphrase: str,
+            managed_by: str, paths: Paths) -> _Exported:
+    """把包写到本机备份目录（还没留记录）。"""
+    folder = paths.backups_dir / str(account.id)
+    folder.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+    # 末尾的随机串：两个目标指向同一个网盘文件夹时，同一秒的备份不会互相覆盖
+    filename = f"scholarmind-{_safe(account.username)}-{stamp}-{uuid.uuid4().hex[:4]}.smb"
+    path = folder / filename
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            manifest = export_account_bundle(
+                db, account_id=account.id, tiers=tiers, include_secrets=include_secrets,
+                secret_key=paths.secret_key, passphrase=passphrase, out=out, blob_root=paths.blob_root,
+                app_version=_app_version())
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+    return _Exported(filename, path, path.stat().st_size, {
+        "tables": manifest.tables, "blob_count": manifest.blob_count, "blob_bytes": manifest.blob_bytes,
+        "secrets_count": manifest.secrets_count, "app_version": manifest.app_version,
+        "passphrase_managed_by": managed_by})
+
+
 def create_backup(
     db: Session, account: AccountDTO, *, tiers: set[str], include_secrets: bool,
     passphrase: str | None = None, paths: Paths | None = None,
@@ -113,49 +143,167 @@ def create_backup(
     """导出这个账号勾选的内容，落到本机备份目录，留一条记录。`passphrase=None` → 系统生成并存档。"""
     paths = paths or default_paths()
     generated = passphrase is None
-    secret = passphrase if passphrase is not None else generate_passphrase()
+    secret = passphrase if passphrase is not None else storage_targets.generate_passphrase()
     check_passphrase(secret)
-    folder = paths.backups_dir / str(account.id)
-    folder.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
-    filename = f"scholarmind-{_safe(account.username)}-{stamp}.smb"
-    path = folder / filename
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        with os.fdopen(fd, "wb") as out:
-            manifest = export_account_bundle(
-                db, account_id=account.id, tiers=tiers, include_secrets=include_secrets,
-                secret_key=paths.secret_key, passphrase=secret, out=out, blob_root=paths.blob_root,
-                app_version=_app_version())
-    except BaseException:
-        path.unlink(missing_ok=True)
-        raise
+    made = _export(db, account, tiers=tiers, include_secrets=include_secrets, passphrase=secret,
+                   managed_by="system" if generated else "user", paths=paths)
     record = create_record(
-        db, account_id=account.id, filename=filename, size_bytes=path.stat().st_size,
-        location=f"{account.id}/{filename}", tiers=sorted(tiers), include_secrets=include_secrets,
-        summary={"tables": manifest.tables, "blob_count": manifest.blob_count, "blob_bytes": manifest.blob_bytes,
-                 "secrets_count": manifest.secrets_count, "app_version": manifest.app_version,
-                 "passphrase_managed_by": "system" if generated else "user"},
+        db, account_id=account.id, filename=made.filename, size_bytes=made.size_bytes,
+        location=f"{account.id}/{made.filename}", tiers=sorted(tiers), include_secrets=include_secrets,
+        summary=made.summary,
         passphrase_ciphertext=encrypt(secret, key=paths.passphrase_key) if generated else None)
     _prune(db, account.id, paths)
     return CreatedBackup(record, secret if generated else None)
 
 
-def _prune(db: Session, account_id: int, paths: Paths) -> None:
-    # 只轮换自己导出的；导入进来的文件由用户自己删，不占这 10 个名额
-    exports = [r for r in list_records(db, account_id=account_id) if r.summary.get("origin") != "import"]
-    for old in exports[KEEP_LOCAL:]:
-        if old.storage == "local":
+def create_remote_backup(
+    db: Session, account: AccountDTO, target_id: int, *, tiers: set[str] | None = None,
+    include_secrets: bool | None = None, paths: Paths | None = None,
+) -> BackupDTO:
+    """备份到一个存储目标：本机生成 → 上传 → 核对大小 → 删本机副本 → 按保留份数删网盘上的旧备份。
+
+    会自己 commit（上传可能很久，不能一直占着数据库写事务）。上传失败时本机副本留下并记一条记录，
+    抛 `BackupError`。大文件耗时长，只在 worker 里调。`tiers` / `include_secrets` 不给就按存储目标的设置
+    （手动「创建备份」时可以只导这一次想要的内容）；口令总是用目标的。
+    """
+    paths = paths or default_paths()
+    try:
+        target = storage_targets.get_target(db, account.id, target_id)
+        _password, passphrase = storage_targets.credentials(db, account.id, target_id, secret_key=paths.secret_key)
+    except storage_targets.StorageError as exc:
+        raise BackupError(str(exc)) from exc
+    if not passphrase:
+        message = "这个存储目标没有备份口令（可能是导入设置时没带密钥），请重新填密码和口令"
+        storage_targets.note_result(db, target_id, ok=False, message=message)
+        db.commit()
+        raise BackupError(message)
+    tiers = set(target.tiers) if tiers is None else tiers
+    include_secrets = target.include_secrets if include_secrets is None else include_secrets
+    made = _export(db, account, tiers=tiers, include_secrets=include_secrets,
+                   passphrase=passphrase, managed_by="target", paths=paths)
+    db.commit()
+    remote_path = f"{target.folder}/{made.filename}"
+    common = {
+        "account_id": account.id, "filename": made.filename, "size_bytes": made.size_bytes,
+        "tiers": sorted(tiers), "include_secrets": include_secrets,
+        "passphrase_ciphertext": encrypt(passphrase, key=paths.passphrase_key),
+    }
+    try:
+        store = storage_targets.store_for(db, account.id, target_id, secret_key=paths.secret_key)
+        with made.path.open("rb") as src:
+            store.put(remote_path, src)
+        stored = store.stat(remote_path)
+        if stored is None or stored.size != made.size_bytes:
+            raise BackupError("上传后网盘上的文件大小对不上")
+    except Exception as exc:
+        known = (BackupError, storage_targets.StorageError, RemoteStoreError)
+        reason = str(exc) if isinstance(exc, known) else type(exc).__name__
+        _drop_failed_copies(db, account.id, target_id, paths)
+        create_record(db, location=f"{account.id}/{made.filename}", storage_ref=target_id,
+                      summary={**made.summary, "target": target.name, "upload_error": reason}, **common)
+        _prune(db, account.id, paths)
+        message = f"上传失败：{reason}（本机留了一份，可在备份记录里下载）"
+        storage_targets.note_result(db, target_id, ok=False, message=message)
+        db.commit()
+        raise BackupError(message) from exc
+    record = create_record(db, location=remote_path, storage="remote", storage_ref=target_id,
+                           summary={**made.summary, "target": target.name}, **common)
+    db.commit()                                   # 先把记录落库，再删本机副本
+    made.path.unlink(missing_ok=True)
+    _drop_failed_copies(db, account.id, target_id, paths)
+    _prune_remote(db, account.id, target_id, target.keep, store)
+    storage_targets.note_result(db, target_id, ok=True, message=f"备份成功：{made.filename}")
+    db.commit()
+    return record
+
+
+def _drop_failed_copies(db: Session, account_id: int, target_id: int, paths: Paths) -> None:
+    """同一个目标只留最近一次没传上去的本机副本，免得连续失败把磁盘填满。"""
+    for old in list_records(db, account_id=account_id):
+        if old.storage == "local" and old.storage_ref == target_id and old.summary.get("upload_error"):
             (paths.backups_dir / old.location).unlink(missing_ok=True)
+            delete_record(db, account_id=account_id, record_id=old.id)
+
+
+def _prune_remote(db: Session, account_id: int, target_id: int, keep: int, store) -> None:
+    """只按记录删：网盘文件夹里别的实例或用户自己放的文件永远不碰。删不掉的记录留着下次再试。"""
+    mine = [r for r in list_records(db, account_id=account_id)
+            if r.storage == "remote" and r.storage_ref == target_id]
+    for old in mine[keep:]:
+        try:
+            store.delete(old.location)
+        except RemoteStoreError:
+            continue
         delete_record(db, account_id=account_id, record_id=old.id)
 
 
+def _prune(db: Session, account_id: int, paths: Paths) -> None:
+    # 只轮换本机上自己导出的；导入进来的文件由用户自己删，网盘上的按各目标的保留份数管
+    exports = [r for r in list_records(db, account_id=account_id)
+               if r.storage == "local" and r.summary.get("origin") != "import"]
+    for old in exports[KEEP_LOCAL:]:
+        (paths.backups_dir / old.location).unlink(missing_ok=True)
+        delete_record(db, account_id=account_id, record_id=old.id)
+
+
+def _store_of(db: Session, account_id: int, record: BackupDTO, paths: Paths):
+    try:
+        return storage_targets.store_for(db, account_id, record.storage_ref, secret_key=paths.secret_key)
+    except storage_targets.StorageError as exc:
+        raise BackupError(f"取不到网盘上的备份：{exc}") from exc
+
+
 def delete_backup(db: Session, account_id: int, record_id: int, *, paths: Paths | None = None) -> None:
+    """删文件和记录。网盘上删不掉就保留记录并报错；存储目标已经删了的只删记录。"""
     paths = paths or default_paths()
     record = get_record(db, account_id=account_id, record_id=record_id)
     if record.storage == "local":
         (paths.backups_dir / record.location).unlink(missing_ok=True)
+    elif any(t.id == record.storage_ref for t in storage_targets.list_targets(db, account_id)):
+        try:
+            _store_of(db, account_id, record, paths).delete(record.location)
+        except RemoteStoreError as exc:
+            raise BackupError(f"网盘上的文件没删掉，记录先留着：{exc}") from exc
     delete_record(db, account_id=account_id, record_id=record_id)
+
+
+def remote_chunks(db: Session, account_id: int, record: BackupDTO, *, paths: Paths | None = None) -> Iterator[bytes]:
+    """网盘上那份备份的字节流（服务器代为转发）。先读出第一块，连不上就在这里报错而不是下载到一半。"""
+    paths = paths or default_paths()
+    chunks = _store_of(db, account_id, record, paths).get(record.location)
+    try:
+        first = next(chunks, b"")
+    except RemoteStoreError as exc:
+        raise BackupError(f"从网盘读取失败：{exc}") from exc
+
+    def stream() -> Iterator[bytes]:
+        yield first
+        yield from chunks
+
+    return stream()
+
+
+@contextmanager
+def record_file(db: Session, account_id: int, record: BackupDTO, *, paths: Paths | None = None) -> Iterator[Path]:
+    """记录对应的包在本机的路径；在网盘上的先取回到临时文件，用完删掉。"""
+    paths = paths or default_paths()
+    if record.storage == "local":
+        yield local_file(record, paths=paths)
+        return
+    folder = paths.backups_dir / "_fetch"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{uuid.uuid4().hex}.smb"
+    try:
+        try:
+            with path.open("wb") as out:
+                path.chmod(0o600)
+                for chunk in remote_chunks(db, account_id, record, paths=paths):
+                    out.write(chunk)
+        except (RemoteStoreError, OSError) as exc:
+            raise BackupError(f"从网盘取回备份失败：{exc}") from exc
+        yield path
+    finally:
+        path.unlink(missing_ok=True)
 
 
 def local_file(record: BackupDTO, *, paths: Paths | None = None) -> Path:
@@ -346,7 +494,7 @@ def import_record(
         passphrase = stored_passphrase(db, account_id=account_id, record_id=record_id, key=paths.passphrase_key)
         if not passphrase:
             raise BackupError("这份备份的口令是你自己保管的，请把口令一起给出来")
-    with local_file(record, paths=paths).open("rb") as src:
+    with record_file(db, account_id, record, paths=paths) as path, path.open("rb") as src:
         report = import_account_bundle(db, account_id=account_id, src=src, passphrase=passphrase,
                                        secret_key=paths.secret_key, blob_root=paths.blob_root, dry_run=dry_run,
                                        only=only, new_names=new_names)
@@ -367,6 +515,6 @@ __all__ = [
     "KEEP_LOCAL", "LARGE_UPLOAD_BYTES", "ChunkOutOfOrder", "append_chunk",
     "StagedUpload", "list_uploads", "discard_upload",
     "free_bytes", "BackupError", "BadPassword", "CreatedBackup", "Paths", "RevealLocked", "create_backup",
-    "default_paths", "delete_backup", "describe_upload", "generate_passphrase", "import_record", "import_staged",
-    "local_file", "reveal", "stage_upload",
+    "create_remote_backup", "default_paths", "delete_backup", "describe_upload", "import_record", "import_staged",
+    "local_file", "record_file", "remote_chunks", "reveal", "stage_upload",
 ]

@@ -30,7 +30,7 @@ from infra.errors import NotFound
 KINDS = frozenset(
     {
         "ai_profile", "telegram_destination", "apprise_destination",
-        "source_credential", "download_proxy", "smtp",
+        "source_credential", "download_proxy", "smtp", "storage_target",
     }
 )
 _UNSET = object()

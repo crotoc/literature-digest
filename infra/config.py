@@ -45,6 +45,9 @@ class Settings(BaseSettings):
     # 这个配置，所以留空是合法状态（调用方自己决定没配的时候要不要省略
     # 那条链接，不在这里报错）。
     public_base_url: str | None = None
+    #: 网盘备份是否允许内网地址（自己部署的 openlist/clouddrive2 常在内网）。默认不允许：
+    #: 有多个账号时，别人能借这个地址去访问服务器内部的服务。
+    storage_allow_private_hosts: bool = False
 
     @field_validator("app_secret_key")
     @classmethod
