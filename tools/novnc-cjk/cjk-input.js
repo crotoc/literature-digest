@@ -45,17 +45,39 @@ const FORWARD_KEYS = {
     ArrowUp: 0xff52, ArrowDown: 0xff54, Home: 0xff50, End: 0xff57,
 };
 
+// 弹出时带进来的远程输入框原有内容；null = 框里本来没字（或太长没带），发送时只是粘贴
+let original = null;
+
+function clearRemote() {
+    const rfb = UI.rfb;
+    rfb.sendKey(0xffe3, "ControlLeft", true);
+    rfb.sendKey(0x61, "KeyA", true);
+    rfb.sendKey(0x61, "KeyA", false);
+    rfb.sendKey(0xffe3, "ControlLeft", false);
+    rfb.sendKey(0xff08);
+}
+
 let seq = 0;
 function send() {
     const text = box.value;
-    if (!text) return;
     if (!UI.rfb) { note.textContent = "还没连上远程桌面"; return; }
+    if (original !== null && text === original) { box.value = ""; original = null; if (autoBox.checked) hide(); return; }
+    if (original !== null && !text) {          // 把原有内容删光了
+        clearRemote();
+        box.value = ""; original = null;
+        note.textContent = "已清空远程输入框";
+        if (autoBox.checked) hide();
+        return;
+    }
+    if (!text) return;
     const bytes = new TextEncoder().encode(text);
     let binary = "";
     for (const b of bytes) binary += String.fromCharCode(b);
     seq += 1;
-    UI.rfb.clipboardPasteFrom(`LDCJK:${Date.now()}-${seq}:${btoa(binary)}`);
+    const mode = original !== null ? "R" : "";   // R = 替换远程输入框里的全部内容
+    UI.rfb.clipboardPasteFrom(`LDCJK:${mode}${Date.now()}-${seq}:${btoa(binary)}`);
     box.value = "";
+    original = null;
     note.textContent = `已发送 ${[...text].length} 个字`;
     if (autoBox.checked) hide();
 }
@@ -86,7 +108,19 @@ setInterval(() => {
     hooked.addEventListener("clipboard", (event) => {
         const raw = event.detail.text;
         if (raw.startsWith("LDFOCUS:")) {      // 远程浏览器里光标进了输入框
-            if (autoBox.checked) show();
+            if (!autoBox.checked) return;
+            const body = raw.split(":", 3)[2] || "-";
+            original = null;
+            box.value = "";
+            if (body !== "-") {                 // 把远程输入框里现有的内容带进来，方便改
+                try {
+                    const text = new TextDecoder().decode(Uint8Array.from(atob(body), (c) => c.charCodeAt(0)));
+                    if (text) { box.value = text; original = text; }
+                } catch (e) { /* 内容没带过来：当作空框 */ }
+            }
+            note.textContent = original !== null ? "已带入输入框里现有的内容，改完回车会替换整段" : "";
+            show();
+            box.setSelectionRange(box.value.length, box.value.length);
             return;
         }
         if ([...raw].some((c) => c.charCodeAt(0) > 255)) return;

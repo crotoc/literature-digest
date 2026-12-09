@@ -2,12 +2,13 @@
 """远程浏览器里光标一进文本框，就通知 noVNC 页面弹出中文输入框。跑在 noVNC 那个容器里。
 
 页面看不到远程浏览器里的焦点，所以这里经 Chrome 的调试端口（9222）轮询当前页的焦点元素：
-进了一个文字输入框（不含密码框）就把 `LDFOCUS:<序号>` 写进 X 的 PRIMARY 选区，x11vnc 会把它
+进了一个文字输入框（不含密码框）就把 `LDFOCUS:<序号>:<框里现有内容>` 写进 X 的 PRIMARY 选区，x11vnc 会把它
 当剪贴板送到页面，`cjk-input.js` 认到这个串就弹框。同一个输入框只通知一次。
 """
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import subprocess
@@ -20,7 +21,7 @@ import websocket
 PORT = int(os.environ.get("CJK_CDP_PORT", "9222"))
 INTERVAL = 0.3
 
-# 返回当前页「正在编辑的文字输入框」的编号，没有就返回空串。密码框、复选框等不算。
+# 返回当前页「正在编辑的文字输入框」的编号和当前内容（JSON），没有就返回空串。密码框、复选框等不算。
 PROBE = """(() => {
   if (document.visibilityState !== "visible") return "";   // 只看当前标签页（没有窗口管理器时 hasFocus 不可靠）
   let e = document.activeElement;
@@ -36,7 +37,8 @@ PROBE = """(() => {
   if (!text || e.readOnly || e.disabled) return "";
   window.__ldFocusCount = window.__ldFocusCount || 0;
   if (!e.__ldFocusId) e.__ldFocusId = ++window.__ldFocusCount;
-  return String(e.__ldFocusId);
+  const value = e.isContentEditable && e.tagName !== "TEXTAREA" && e.tagName !== "INPUT" ? e.innerText : e.value;
+  return JSON.stringify({id: String(e.__ldFocusId), value: String(value || "")});
 })()"""
 
 
@@ -48,17 +50,29 @@ def pages() -> dict[str, str]:
             and not t.get("url", "").startswith(("devtools://", "chrome-extension://"))}
 
 
-def probe(conn) -> str:
+MAX_CHARS = 20000          # 内容更长就不带过去（带一半再整段替换会丢字）
+
+
+def probe(conn) -> tuple[str, str | None]:
+    """(输入框编号, 当前内容)；没有文字输入框时编号为空。内容过长时为 None。"""
     conn.send(json.dumps({"id": 1, "method": "Runtime.evaluate",
                           "params": {"expression": PROBE, "returnByValue": True}}))
     while True:
         message = json.loads(conn.recv())
         if message.get("id") == 1:
-            return str(message.get("result", {}).get("result", {}).get("value") or "")
+            raw = message.get("result", {}).get("result", {}).get("value") or ""
+            if not raw:
+                return "", None
+            found = json.loads(raw)
+            value = found["value"]
+            return found["id"], (value if len(value) <= MAX_CHARS else None)
 
 
-def notify(count: int) -> None:
-    subprocess.run(["xclip", "-i", "-selection", "primary"], input=f"LDFOCUS:{time.time_ns()}-{count}".encode(), timeout=2,
+def notify(count: int, value: str | None) -> None:
+    """`LDFOCUS:<序号>:<输入框当前内容的 base64>`；内容没法带就是 `-`。"""
+    body = "-" if value is None else base64.b64encode(value.encode()).decode("ascii")
+    subprocess.run(["xclip", "-i", "-selection", "primary"], input=f"LDFOCUS:{time.time_ns()}-{count}:{body}".encode(),
+                   timeout=2,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 
 
@@ -74,13 +88,13 @@ def main() -> None:
             continue               # Chrome 还没起或正在重启
         for gone in set(conns) - set(targets):
             conns.pop(gone).close()
-        current = ""
+        current, content = "", None
         for tid, url in targets.items():
             try:
                 if tid not in conns:
                     conns[tid] = websocket.create_connection(url, timeout=2, suppress_origin=True)
-                token = probe(conns[tid])
-            except (OSError, websocket.WebSocketException, ValueError):
+                token, content = probe(conns[tid])
+            except (OSError, websocket.WebSocketException, ValueError, KeyError):
                 conns.pop(tid, None)
                 continue
             if token:
@@ -88,7 +102,7 @@ def main() -> None:
                 break
         if current and current != seen:
             count += 1
-            notify(count)
+            notify(count, content)
         seen = current
 
 

@@ -20,7 +20,7 @@ PREFIX = "LDCJK:"
 def read() -> str:
     """x11vnc 把客户端送来的剪贴板写进根窗口的 `CUT_BUFFER0`（实测它不一定接管 CLIPBOARD/PRIMARY）。"""
     done = subprocess.run(["xprop", "-root", "-notype", "CUT_BUFFER0"], capture_output=True, timeout=5)
-    found = re.search(rb'= "(LDCJK:[0-9-]+:[A-Za-z0-9+/=]+)"', done.stdout)
+    found = re.search(rb'= "(LDCJK:R?[0-9-]+:[A-Za-z0-9+/=]+)"', done.stdout)
     return found.group(1).decode("ascii") if found else ""
 
 
@@ -39,7 +39,7 @@ def main() -> None:
             continue
         last = value
         try:
-            _prefix, _seq, payload = value.split(":", 2)
+            _prefix, seq, payload = value.split(":", 2)
             text = base64.b64decode(payload, validate=True)
             text.decode("utf-8")
         except ValueError:
@@ -47,7 +47,9 @@ def main() -> None:
         put("clipboard", text)
         put("primary", text)
         time.sleep(0.1)
-        subprocess.run(["xdotool", "key", "--clearmodifiers", "ctrl+v"], check=False)
+        # 序号以 R 开头 = 替换输入框里原有的全部内容（先全选再粘贴）
+        keys = ["ctrl+a", "ctrl+v"] if seq.startswith("R") else ["ctrl+v"]
+        subprocess.run(["xdotool", "key", "--clearmodifiers", *keys], check=False)
 
 
 if __name__ == "__main__":
