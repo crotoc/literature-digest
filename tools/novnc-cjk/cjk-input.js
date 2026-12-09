@@ -17,14 +17,27 @@ box.placeholder = "先在远程画面里点好输入框；这里打字或粘贴�
 box.style.cssText = "width:100%;box-sizing:border-box;font-size:15px;color:#111;background:#fff";
 const note = document.createElement("div");
 note.style.cssText = "font-size:12px;color:#555;margin-top:4px";
-panel.append(box, note);
+const auto = document.createElement("label");
+auto.style.cssText = "display:block;font-size:12px;color:#555;margin-top:4px;cursor:pointer";
+const autoBox = document.createElement("input");
+autoBox.type = "checkbox";
+autoBox.checked = localStorage.getItem("ldCjkAuto") !== "0";
+autoBox.addEventListener("change", () => localStorage.setItem("ldCjkAuto", autoBox.checked ? "1" : "0"));
+auto.append(autoBox, " 光标一进输入框就自动弹出（Esc 收起并回到远程画面）");
+panel.append(box, note, auto);
 document.body.append(panel, toggle);
 
-toggle.addEventListener("click", () => {
-    const open = panel.style.display === "none";
-    panel.style.display = open ? "block" : "none";
-    if (open) box.focus();
-});
+function show() {
+    panel.style.display = "block";
+    box.focus();
+}
+
+function hide() {
+    panel.style.display = "none";
+    if (UI.rfb) UI.rfb.focus();   // 键盘交还远程画面
+}
+
+toggle.addEventListener("click", () => (panel.style.display === "none" ? show() : hide()));
 
 let seq = 0;
 function send() {
@@ -38,11 +51,13 @@ function send() {
     UI.rfb.clipboardPasteFrom(`LDCJK:${Date.now()}-${seq}:${btoa(binary)}`);
     box.value = "";
     note.textContent = `已发送 ${[...text].length} 个字`;
+    if (autoBox.checked) hide();
 }
 
 for (const type of ["keydown", "keyup", "keypress"]) {
     box.addEventListener(type, (event) => {
         event.stopPropagation();   // 别让 noVNC 把这里的按键也送到远程
+        if (type === "keydown" && event.key === "Escape") hide();
         if (type === "keydown" && event.key === "Enter" && !event.shiftKey &&
             !event.isComposing && event.keyCode !== 229) {
             event.preventDefault();
@@ -58,6 +73,10 @@ setInterval(() => {
     hooked = UI.rfb;
     hooked.addEventListener("clipboard", (event) => {
         const raw = event.detail.text;
+        if (raw.startsWith("LDFOCUS:")) {      // 远程浏览器里光标进了输入框
+            if (autoBox.checked) show();
+            return;
+        }
         if ([...raw].some((c) => c.charCodeAt(0) > 255)) return;
         let fixed;
         try {
