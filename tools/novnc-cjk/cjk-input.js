@@ -13,7 +13,7 @@ panel.style.cssText = "position:fixed;right:12px;bottom:52px;z-index:10000;width
     "display:none;padding:8px;border-radius:8px;background:#fff;box-shadow:0 4px 20px rgba(0,0,0,.35)";
 const box = document.createElement("textarea");
 box.rows = 3;
-box.placeholder = "先在远程画面里点好输入框；这里打字或粘贴，回车发送，Ctrl+回车换行";
+box.placeholder = "先在远程画面里点好输入框；这里打字或粘贴，回车发送，Ctrl+回车换行；框里没字时退格/方向键直接作用到远程";
 box.style.cssText = "width:100%;box-sizing:border-box;font-size:15px;color:#111;background:#fff";
 const note = document.createElement("div");
 note.style.cssText = "font-size:12px;color:#555;margin-top:4px";
@@ -39,6 +39,12 @@ function hide() {
 
 toggle.addEventListener("click", () => (panel.style.display === "none" ? show() : hide()));
 
+// 框里没字时转给远程的按键（X11 keysym）
+const FORWARD_KEYS = {
+    Backspace: 0xff08, Delete: 0xffff, ArrowLeft: 0xff51, ArrowRight: 0xff53,
+    ArrowUp: 0xff52, ArrowDown: 0xff54, Home: 0xff50, End: 0xff57,
+};
+
 let seq = 0;
 function send() {
     const text = box.value;
@@ -58,6 +64,12 @@ for (const type of ["keydown", "keyup", "keypress"]) {
     box.addEventListener(type, (event) => {
         event.stopPropagation();   // 别让 noVNC 把这里的按键也送到远程
         if (type === "keydown" && event.key === "Escape") hide();
+        // 框里是空的时候，删除键和方向键直接作用到远程（删掉刚送进去的字、挪光标）
+        const forwarded = FORWARD_KEYS[event.key];
+        if (type === "keydown" && forwarded && !box.value && UI.rfb && !event.isComposing) {
+            event.preventDefault();
+            UI.rfb.sendKey(forwarded);
+        }
         if (type === "keydown" && event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
             event.preventDefault();
             if (event.ctrlKey || event.metaKey || event.shiftKey) box.setRangeText("\n", box.selectionStart, box.selectionEnd, "end");
