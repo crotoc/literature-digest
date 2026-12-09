@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 
 from sqlalchemy.orm import Session
 
-from app.shell import attachment_sync, backups, storage_targets
+from app.shell import attachment_evict, attachment_sync, backups, storage_targets
 from app.shell.deps import blob_store
 from domain.jobs import JobDTO, create_job, list_jobs, update_counts
 from domain.schedules import list_due_schedules, mark_run
@@ -54,6 +54,9 @@ def run_attachment_sync_job(db: Session, job: JobDTO) -> None:
         raise
     counts = {"total": result.total, "done": result.done, "uploaded": result.uploaded,
               "missing": result.missing, "changed": result.changed, "failed": result.failed}
+    freed = attachment_evict.evict(db, job.account_id, blob_store=blob_store())
+    if freed.freed:
+        counts["freed"] = freed.freed
     if result.error:
         counts["error"] = result.error
     update_counts(db, job.id, counts)

@@ -43,6 +43,11 @@ class DeferredDeleteBackend:
         (self._marks / key.rsplit("/", 1)[-1]).unlink(missing_ok=True)       # 又有人存了同样内容
         return self._inner.finalize(pending, key)
 
+    def evict(self, key: str) -> bool:
+        """真删，不记账（调用方已确认别处有完整副本）。同时撤掉可能存在的删除记账。"""
+        (self._marks / key.rsplit("/", 1)[-1]).unlink(missing_ok=True)
+        return self._inner.delete(key)
+
     def delete(self, key: str) -> bool:
         if not self._inner.exists(key):
             return False

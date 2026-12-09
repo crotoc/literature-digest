@@ -159,6 +159,24 @@ def attachments_drive_route(
     return _act(request, session, account, toggle)
 
 
+@router.post("/drives/{target_id}/evict", response_class=HTMLResponse)
+def evict_drive_route(
+    request: Request, target_id: int, on: str = Form(""),
+    account: AccountDTO | None = Depends(current_account), session=Depends(db),
+):
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+
+    def toggle():
+        storage_targets.set_attachment_evict(session, account.id, target_id, bool(on))
+        if not on:
+            return {"message": "已关闭。之后传上去的附件会继续留在服务器上；已经删掉的副本打开时会从网盘取回。"}
+        enqueue_attachment_sync(session, account_id=account.id)
+        return {"message": "已开启。稍后后台会删掉已经安全传到网盘的附件副本。"}
+
+    return _act(request, session, account, toggle)
+
+
 @router.post("/drives/{target_id}/move", response_class=HTMLResponse)
 def move_attachments_route(
     request: Request, target_id: int,

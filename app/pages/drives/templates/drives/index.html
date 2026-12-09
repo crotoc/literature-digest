@@ -63,6 +63,15 @@
         {% endif %}
       </div>
 
+      {% if t.attachments %}
+        <form method="post" action="/drives/{{ t.id }}/evict" class="mt-2 d-flex flex-wrap gap-2 align-items-center"
+              {% if not t.attachment_evict %}onsubmit="return confirm('开启后，附件传到网盘并核对过，就会删掉服务器上的副本，打开时再从网盘取回（会慢一点）。所有引用同一个文件的文库都满足条件才会删。确定开启？');"{% endif %}>
+          {% if not t.attachment_evict %}<input type="hidden" name="on" value="1">{% endif %}
+          <span class="small">上传后不在服务器留副本：<strong>{{ "已开启" if t.attachment_evict else "已关闭" }}</strong></span>
+          <button class="btn btn-sm btn-outline-secondary" type="submit">{{ "关闭" if t.attachment_evict else "开启" }}</button>
+        </form>
+      {% endif %}
+
       {% if t.attachments and t.attachment_from %}
         <div class="alert alert-warning mt-2 mb-0">
           附件文件夹改了：旧位置 <code>{{ t.attachment_from }}/</code> 里的文件还没搬到新位置。

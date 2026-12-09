@@ -216,6 +216,15 @@ def count_references(db: Session, digest: str) -> int:
     return db.scalar(select(func.count()).select_from(Attachment).where(Attachment.digest == digest)) or 0
 
 
+def list_attachments_by_digests(db: Session, digests) -> list[AttachmentDTO]:
+    """当前库里引用这些 digest 的全部附件（跨库的核对要一个库一个库地问）。"""
+    wanted = list(digests)
+    if not wanted:
+        return []
+    rows = db.scalars(select(Attachment).where(Attachment.digest.in_(wanted))).all()
+    return [_attachment_dto(row) for row in rows]
+
+
 def delete_attachment(db: Session, attachment_id: int) -> bool:
     """删除一条附件记录。返回这个 digest 删完之后是不是变成了孤儿（没有任
     何附件记录还引用着它）——调用方只有在这里返回 `True` 时才应该去调

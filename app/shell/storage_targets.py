@@ -73,6 +73,7 @@ class Target:
     attachments: bool = False         # 账号的附件存到这里（最多一个目标）
     attachment_folder: str = ""       # 附件放的文件夹，和备份文件夹各是各的
     attachment_from: str = ""         # 附件文件夹改过、旧位置的文件还没搬时，旧位置在哪
+    attachment_evict: bool = False    # 附件传到网盘、核对过之后，服务器上不留副本
 
 
 def generate_passphrase() -> str:
@@ -167,7 +168,7 @@ def _target(db: Session, row: ConnectionDTO) -> Target:
         list(config.get("tiers") or ["settings", "library"]), bool(config.get("include_secrets")),
         int(config.get("keep") or DEFAULT_KEEP), frequency, hour,
         row.last_check_ok, row.last_check_message, row.last_checked_at, bool(config.get("attachments")),
-        attachment_root(config), str(config.get("attachment_from") or ""))
+        attachment_root(config), str(config.get("attachment_from") or ""), bool(config.get("attachment_evict")))
 
 
 def _own(db: Session, account_id: int, target_id: int) -> ConnectionDTO:
@@ -212,6 +213,13 @@ def set_attachments(db: Session, account_id: int, target_id: int, on: bool) -> T
                             cron=SYNC_CRON, enabled=True)
         else:
             delete_schedule(db, target_kind=SYNC_SCHEDULE_KIND, target_id=row.id)
+    return get_target(db, account_id, target_id)
+
+
+def set_attachment_evict(db: Session, account_id: int, target_id: int, on: bool) -> Target:
+    """开/关「附件传上网盘后，服务器上不留副本」。只是个开关，不立刻删任何东西。"""
+    row = _own(db, account_id, target_id)
+    update_connection(db, target_id, config={**row.config, "attachment_evict": bool(on)})
     return get_target(db, account_id, target_id)
 
 

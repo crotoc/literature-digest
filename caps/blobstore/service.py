@@ -255,6 +255,14 @@ class BlobStore:
         """
         return self._backend.delete(key_for(digest))
 
+    def evict(self, digest: str) -> bool:
+        """立刻从本地删掉这份内容，**绕过**后端可能有的「先记账、过后再核对」。
+
+        给「这份内容在别处还有完整副本，本地不留了」用；和 `delete` 一样不查引用计数。
+        """
+        remove = getattr(self._backend, "evict", None) or self._backend.delete
+        return remove(key_for(digest))
+
     def verify(self, digest: str) -> bool:
         """重新读一遍，确认内容摘要仍然对得上（给巡检任务用）。
 
