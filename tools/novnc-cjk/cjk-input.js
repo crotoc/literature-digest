@@ -13,7 +13,7 @@ panel.style.cssText = "position:fixed;right:12px;bottom:52px;z-index:10000;width
     "display:none;padding:8px;border-radius:8px;background:#fff;box-shadow:0 4px 20px rgba(0,0,0,.35)";
 const box = document.createElement("textarea");
 box.rows = 3;
-box.placeholder = "先在远程画面里点好输入框；这里打字或粘贴，回车发送，Shift+回车换行";
+box.placeholder = "先在远程画面里点好输入框；这里打字或粘贴，回车发送，Ctrl+回车换行";
 box.style.cssText = "width:100%;box-sizing:border-box;font-size:15px;color:#111;background:#fff";
 const note = document.createElement("div");
 note.style.cssText = "font-size:12px;color:#555;margin-top:4px";
@@ -58,10 +58,10 @@ for (const type of ["keydown", "keyup", "keypress"]) {
     box.addEventListener(type, (event) => {
         event.stopPropagation();   // 别让 noVNC 把这里的按键也送到远程
         if (type === "keydown" && event.key === "Escape") hide();
-        if (type === "keydown" && event.key === "Enter" && !event.shiftKey &&
-            !event.isComposing && event.keyCode !== 229) {
+        if (type === "keydown" && event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
             event.preventDefault();
-            send();
+            if (event.ctrlKey || event.metaKey || event.shiftKey) box.setRangeText("\n", box.selectionStart, box.selectionEnd, "end");
+            else send();                // 回车发送；Ctrl/⌘/Shift+回车换行
         }
     });
 }
