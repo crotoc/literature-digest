@@ -7,7 +7,6 @@ import time
 import pytest
 
 from app.shell import attachment_sync, blob_cleanup, storage_targets
-from app.worker.attachment_job import enqueue_due_syncs
 from caps.bibformats import Person
 from caps.blobstore import BlobStore
 from caps.remotestore import RemoteUnavailable
@@ -17,9 +16,17 @@ from domain.accounts import create_account
 from domain.attachments import delete_attachment, list_attachments_for_work
 from domain.libraries import create_library
 from domain.works import create_work
-from features.uploading import add_naming_template, upload_file
 from infra.db import bind_account, bind_library, new_memory_session_factory, new_routed_memory_factory
 
+
+def enqueue_due_syncs(*args, **kwargs):
+    # app.worker 依赖很多 feature；放函数里导入，别让它们的缺席拖垮整个收集（lint rule 7）
+    from app.worker.attachment_job import enqueue_due_syncs as real
+    return real(*args, **kwargs)
+
+
+uploading = pytest.importorskip("features.uploading")
+add_naming_template, upload_file = uploading.add_naming_template, uploading.upload_file
 LocalFsBackend = pytest.importorskip("adapters.storage.local_fs").LocalFsBackend
 KEY = derive_key("sync-test-instance-secret", salt="sync-salt-1", purpose="connections")
 PDF = b"%PDF-1.4\n%sync test\n%%EOF"

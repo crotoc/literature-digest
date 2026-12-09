@@ -19,7 +19,6 @@ from caps.remotestore import RemoteAuthError, RemoteStore, RemoteStoreError
 from domain.attachments import AttachmentDTO, list_attachments_for_library, set_remote_location
 from domain.libraries import list_libraries_for_account
 from domain.works import WorkNotFound, get_work
-from features.uploading import attachment_folder, resolve_naming_template
 from infra.db import bind_library
 
 #: 连续失败这么多个就停：多半是网盘整个不通，没必要把几百个都试一遍
@@ -96,6 +95,8 @@ def sync(
     verify: bool = False, progress: Callable[[SyncResult], None] | None = None,
 ) -> SyncResult:
     """传所有还没传的附件。每传成一个就提交一次。"""
+    # 函数内导入：shell 不在模块加载时依赖某个 feature（lint rule 7：删掉它不能让别的测试收集失败）
+    from features.uploading import attachment_folder, resolve_naming_template
     target = storage_targets.attachment_target(db, account_id)
     if target is None:
         raise storage_targets.StorageError("还没有指定存附件的网盘")
