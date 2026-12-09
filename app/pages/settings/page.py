@@ -779,7 +779,7 @@ _TAB_CONTEXTS = {
     "telegram": lambda session, account, opts: _telegram_bot_context(session, account.id),
     "logs": _logs_tab,
 }
-assert set(_TAB_CONTEXTS) | {"backups"} == set(SETTINGS_TAB_IDS), "tab 清单和取数函数不同步"
+assert set(_TAB_CONTEXTS) | {"backups", "drives"} == set(SETTINGS_TAB_IDS), "tab 清单和取数函数不同步"
 
 
 def _render_settings(

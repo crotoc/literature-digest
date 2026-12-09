@@ -5,7 +5,7 @@ import io
 
 import pytest
 
-from caps.remotestore import InvalidRemotePath
+from caps.remotestore import InvalidRemotePath, RemoteExists, RemoteNotFound
 
 
 class RemoteStoreContract:
@@ -46,6 +46,21 @@ class RemoteStoreContract:
         assert store.delete("gone.bin") is False
         assert store.stat("gone.bin") is None
 
+
+    def test_move_renames_inside_the_store_and_builds_folders(self, store):
+        store.put("old/x.bin", io.BytesIO(b"payload"))
+        store.move("old/x.bin", "new/deeper/y.bin")
+        assert store.stat("old/x.bin") is None
+        assert b"".join(store.get("new/deeper/y.bin")) == b"payload"
+
+    def test_move_never_overwrites_and_needs_a_source(self, store):
+        store.put("a.bin", io.BytesIO(b"1"))
+        store.put("b.bin", io.BytesIO(b"2"))
+        with pytest.raises(RemoteExists):
+            store.move("a.bin", "b.bin")
+        assert b"".join(store.get("b.bin")) == b"2" and store.stat("a.bin") is not None
+        with pytest.raises(RemoteNotFound):
+            store.move("missing.bin", "c.bin")
 
     @pytest.mark.parametrize("bad", ["/abs", "a/../b"])
     def test_bad_paths_are_refused(self, store, bad):

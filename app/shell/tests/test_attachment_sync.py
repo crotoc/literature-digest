@@ -87,8 +87,8 @@ def test_paths_follow_the_template_and_nothing_is_overwritten(db, drive, blobs):
     assert (result.uploaded, result.done, result.total, result.failed) == (1, 1, 1, 0)
     bind_library(db, library)
     [attachment] = list_attachments_for_work(db, work.id)
-    assert attachment.remote_path == "files/文库/W/x (1).pdf"          # 相对路径：根文件夹归网盘设置管
-    assert drive.files[f"scholarMind/{attachment.remote_path}"][0] == PDF and blobs[0].exists(attachment.digest)
+    assert attachment.remote_path == "文库/W/x (1).pdf"          # 相对路径：附件文件夹归网盘设置管
+    assert drive.files[f"scholarMind/files/{attachment.remote_path}"][0] == PDF and blobs[0].exists(attachment.digest)
     assert drive.files["scholarMind/files/文库/W/x.pdf"][0] == b"someone else's file"
     again = attachment_sync.sync(db, account.id, secret_key=KEY, blob_store=blobs[0])
     assert again.uploaded == 0 and len(drive.files) == 2 and enqueue_due_syncs(db) == []
@@ -145,17 +145,53 @@ def test_shared_bytes_survive_until_no_library_uses_them(db, blobs):
     assert store.exists(digests[0])
 
 
-def test_moving_the_folder_keeps_pointers_valid_and_verify_restores_missing_files(db, drive, blobs):
+def test_changing_the_attachment_folder_moves_files_inside_the_drive_and_keeps_pointers(db, drive, blobs):
     account, target = _setup(db)
+    assert target.attachment_folder == "scholarMind/files"
     library, work = _paper(db, account, blobs)
     attachment_sync.sync(db, account.id, secret_key=KEY, blob_store=blobs[0])
-    storage_targets.update_target(db, account.id, target.id, folder="moved", tiers={"settings"},
-                                  include_secrets=False, keep=1, frequency="", hour=3, secret_key=KEY)
+    [pointer] = [a.remote_path for a in list_attachments_for_work(db, work.id)]
+    changed = storage_targets.update_target(
+        db, account.id, target.id, tiers={"settings"}, include_secrets=False, keep=1, frequency="", hour=3,
+        secret_key=KEY, attachment_folder="other/place")
     db.commit()
-    [(old, content)] = [(p, v) for p, v in drive.files.items() if "/files/" in p]
-    drive.files[old.replace("scholarMind/", "moved/")] = drive.files.pop(old)       # 用户把整个文件夹搬走
-    moved = attachment_sync.sync(db, account.id, secret_key=KEY, blob_store=blobs[0], verify=True)
-    assert (moved.uploaded, moved.missing, moved.changed) == (0, 0, 0)
+    assert (changed.attachment_folder, changed.attachment_from) == ("other/place", "scholarMind/files")
+    assert f"scholarMind/files/{pointer}" in drive.files                      # 改设置本身不动文件
+    result = attachment_sync.relocate(db, account.id, secret_key=KEY)
+    assert (result.moved, result.conflict, result.failed) == (1, 0, 0)
+    assert list(drive.files) == [f"other/place/{pointer}"]
+    assert [a.remote_path for a in list_attachments_for_work(db, work.id)] == [pointer]      # 指针没变
+    assert storage_targets.attachment_target(db, account.id).attachment_from == ""
+    assert attachment_sync.relocate(db, account.id, secret_key=KEY) == attachment_sync.MoveResult()
+
+
+def test_changing_the_folder_twice_remembers_where_the_files_really_are(db, drive, blobs):
+    account, target = _setup(db)
+    kwargs = dict(tiers={"settings"}, include_secrets=False, keep=1, frequency="", hour=3, secret_key=KEY)
+    storage_targets.update_target(db, account.id, target.id, attachment_folder="b", **kwargs)
+    again = storage_targets.update_target(db, account.id, target.id, attachment_folder="c", **kwargs)
+    assert (again.attachment_folder, again.attachment_from) == ("c", "scholarMind/files")
+    back = storage_targets.update_target(db, account.id, target.id, attachment_folder="scholarMind/files", **kwargs)
+    assert back.attachment_from == ""                                          # 改回原处：没有要搬的
+
+
+def test_relocate_is_resumable_and_never_overwrites_a_different_file(db, drive, blobs):
+    account, target = _setup(db)
+    _paper(db, account, blobs)
+    attachment_sync.sync(db, account.id, secret_key=KEY, blob_store=blobs[0])
+    kwargs = dict(tiers={"settings"}, include_secrets=False, keep=1, frequency="", hour=3, secret_key=KEY)
+    storage_targets.update_target(db, account.id, target.id, attachment_folder="new", **kwargs)
+    [(old, _)] = drive.files.items()
+    drive.files["new/" + old.removeprefix("scholarMind/files/")] = (b"somebody else's", None)
+    result = attachment_sync.relocate(db, account.id, secret_key=KEY)
+    assert (result.moved, result.conflict) == (0, 1) and old in drive.files             # 没覆盖，也没当成搬完
+    assert storage_targets.attachment_target(db, account.id).attachment_from == "scholarMind/files"
+
+
+def test_verify_restores_files_that_vanished_and_leaves_edited_ones_alone(db, drive, blobs):
+    account, target = _setup(db)
+    _paper(db, account, blobs)
+    attachment_sync.sync(db, account.id, secret_key=KEY, blob_store=blobs[0])
     drive.files.clear()
     assert attachment_sync.sync(db, account.id, secret_key=KEY, blob_store=blobs[0], verify=True).uploaded == 1
     [path] = drive.files

@@ -40,6 +40,7 @@ SETTINGS_TAB_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         (
             ("mail", "邮件发送"),
             ("telegram", "推送与 Telegram"),
+            ("drives", "网盘"),
             ("backups", "备份与迁移"),
             ("logs", "日志"),
         ),
@@ -53,7 +54,7 @@ SETTINGS_TAB_IDS: tuple[str, ...] = tuple(
 DEFAULT_SETTINGS_TAB = SETTINGS_TAB_IDS[0]
 
 #: 由别的页面模块渲染、有自己网址的 tab。
-_OWN_URL = {"backups": "/backups"}
+_OWN_URL = {"backups": "/backups", "drives": "/drives"}
 
 #: 页面上的锚点（卡片 id）→ 它在哪个 tab。tab id 本身也是锚点。
 ANCHOR_TABS: dict[str, str] = {

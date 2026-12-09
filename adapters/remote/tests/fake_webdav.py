@@ -1,11 +1,11 @@
 """内存里的最小 WebDAV 服务器（httpx.MockTransport 的处理函数），只够契约测试用：
-PUT（父目录不存在回 409）、GET、DELETE、MKCOL、PROPFIND Depth 0/1，可选 Basic 认证。"""
+PUT（父目录不存在回 409）、GET、DELETE、MOVE、MKCOL、PROPFIND Depth 0/1，可选 Basic 认证。"""
 
 from __future__ import annotations
 
 import base64
 from email.utils import formatdate
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 
@@ -47,6 +47,17 @@ class FakeWebDav:
             return httpx.Response(200, content=self.files[rel]) if rel in self.files else httpx.Response(404)
         if method == "DELETE":
             return httpx.Response(204) if self.files.pop(rel, None) is not None else httpx.Response(404)
+        if method == "MOVE":
+            if rel not in self.files:
+                return httpx.Response(404)
+            dest = unquote(urlsplit(request.headers["destination"]).path)
+            to = dest[len(self.mount):].strip("/")
+            if to in self.files:
+                return httpx.Response(412)
+            if (to.rsplit("/", 1)[0] if "/" in to else "") not in self.dirs:
+                return httpx.Response(409)
+            self.files[to] = self.files.pop(rel)
+            return httpx.Response(201)
         if method == "MKCOL":
             if rel in self.dirs:
                 return httpx.Response(405)

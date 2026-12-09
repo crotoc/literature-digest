@@ -71,6 +71,8 @@ class Target:
     last_message: str | None
     last_at: datetime | None
     attachments: bool = False         # 账号的附件存到这里（最多一个目标）
+    attachment_folder: str = ""       # 附件放的文件夹，和备份文件夹各是各的
+    attachment_from: str = ""         # 附件文件夹改过、旧位置的文件还没搬时，旧位置在哪
 
 
 def generate_passphrase() -> str:
@@ -148,6 +150,11 @@ def _set_schedule(db: Session, account_id: int, target_id: int, frequency: str, 
                     cron=cron, enabled=True)
 
 
+def attachment_root(config: dict) -> str:
+    """附件文件夹。没单独设过的沿用旧规则：备份文件夹下的 `files`（早期传上去的文件就在那里）。"""
+    return config.get("attachment_folder") or f"{config.get('folder', DEFAULT_FOLDER)}/files"
+
+
 def _target(db: Session, row: ConnectionDTO) -> Target:
     config = row.config or {}
     schedule = get_schedule(db, target_kind=SCHEDULE_KIND, target_id=row.id)
@@ -159,7 +166,8 @@ def _target(db: Session, row: ConnectionDTO) -> Target:
         row.id, row.name, config.get("url", ""), config.get("username", ""), config.get("folder", DEFAULT_FOLDER),
         list(config.get("tiers") or ["settings", "library"]), bool(config.get("include_secrets")),
         int(config.get("keep") or DEFAULT_KEEP), frequency, hour,
-        row.last_check_ok, row.last_check_message, row.last_checked_at, bool(config.get("attachments")))
+        row.last_check_ok, row.last_check_message, row.last_checked_at, bool(config.get("attachments")),
+        attachment_root(config), str(config.get("attachment_from") or ""))
 
 
 def _own(db: Session, account_id: int, target_id: int) -> ConnectionDTO:
@@ -207,6 +215,12 @@ def set_attachments(db: Session, account_id: int, target_id: int, on: bool) -> T
     return get_target(db, account_id, target_id)
 
 
+def finish_attachment_move(db: Session, account_id: int, target_id: int) -> None:
+    """附件都搬到新文件夹了：不再记旧位置。"""
+    row = _own(db, account_id, target_id)
+    update_connection(db, target_id, config={**row.config, "attachment_from": ""})
+
+
 def credentials(db: Session, account_id: int, target_id: int, *, secret_key: str) -> tuple[str, str]:
     """(网盘密码, 备份口令)。"""
     _own(db, account_id, target_id)
@@ -224,7 +238,7 @@ def store_for(db: Session, account_id: int, target_id: int, *, secret_key: str) 
 def create_target(
     db: Session, account_id: int, *, name: str, url: str, username: str, password: str, folder: str,
     tiers: set[str], include_secrets: bool, keep: int, frequency: str, hour: int, passphrase: str,
-    secret_key: str,
+    secret_key: str, attachment_folder: str = "",
 ) -> tuple[Target, str | None]:
     """连得上、写得进才保存。返回 (目标, 系统生成的口令——只此一次；自带口令时为 None)。"""
     name, url, username = name.strip(), url.strip(), username.strip()
@@ -233,14 +247,19 @@ def create_target(
     if any(t.name == name for t in list_targets(db, account_id)):
         raise StorageError(f"已经有叫「{name}」的存储目标了")
     folder = _clean_folder(folder)
+    files_folder = _clean_folder(attachment_folder) if attachment_folder.strip() else f"{folder}/files"
     _check_choices(tiers, keep, frequency, hour)
     generated = None if passphrase.strip() else generate_passphrase()
     secret = _checked_passphrase(passphrase.strip() or generated)
-    probe(open_store(url, username, password), folder)
+    store = open_store(url, username, password)
+    probe(store, folder)
+    if files_folder != folder:
+        probe(store, files_folder)
     row = create_connection(
         db, account_id=account_id, kind=KIND, name=name,
         config={"backend": "webdav", "url": url, "username": username, "folder": folder,
-                "tiers": sorted(tiers), "include_secrets": include_secrets, "keep": keep},
+                "attachment_folder": files_folder, "tiers": sorted(tiers),
+                "include_secrets": include_secrets, "keep": keep},
         secret_plain=json.dumps({"password": password, "passphrase": secret}), secret_key=secret_key)
     record_check_result(db, row.id, ok=True, message="连接正常")
     _set_schedule(db, account_id, row.id, frequency, hour)
@@ -251,6 +270,7 @@ def update_target(
     db: Session, account_id: int, target_id: int, *, tiers: set[str], include_secrets: bool, keep: int,
     frequency: str, hour: int, password: str = "", passphrase: str = "", secret_key: str,
     name: str | None = None, url: str | None = None, username: str | None = None, folder: str | None = None,
+    attachment_folder: str | None = None,
 ) -> Target:
     """改连接信息和备份内容/频率/份数；None、空密码、空口令表示不动。换口令只影响之后的备份。
     记录里存的是「文件夹/文件名」，改文件夹后旧备份仍找得到；换服务器则要旧文件也搬过去。"""
@@ -270,17 +290,27 @@ def update_target(
     # 换了服务器还沿用存着的密码，等于把密码发给新地址
     if urlsplit(connection["url"])[:2] != urlsplit(config.get("url", ""))[:2] and not password:
         raise StorageError("换了服务器地址，请同时重新填网盘密码")
+    old_files = attachment_root(config)
+    new_files = old_files if attachment_folder is None else _clean_folder(attachment_folder)
     reconnect = bool(password) or any(connection[key] != config.get(key) for key in connection)
-    if reconnect:
+    if reconnect or new_files != old_files:
         current = password or credentials(db, account_id, target_id, secret_key=secret_key)[0]
-        probe(open_store(connection["url"], connection["username"], current), connection["folder"])
+        store = open_store(connection["url"], connection["username"], current)
+        probe(store, connection["folder"])
+        if new_files != connection["folder"]:
+            probe(store, new_files)
+    # 附件文件夹改了：旧位置的文件等用户点「搬过去」；再改一次仍记最早那个旧位置（文件还在那里）
+    pending = str(config.get("attachment_from") or "")
+    if new_files != old_files:
+        pending = "" if new_files == pending else (pending or old_files)
     if password or passphrase.strip():
         old_password, old_passphrase = credentials(db, account_id, target_id, secret_key=secret_key)
         new_passphrase = _checked_passphrase(passphrase.strip()) if passphrase.strip() else old_passphrase
         rotate_secret(db, target_id, secret_key=secret_key, secret_plain=json.dumps(
             {"password": password or old_password, "passphrase": new_passphrase}))
     update_connection(db, target_id, name=new_name, config={
-        **config, **connection, "tiers": sorted(tiers), "include_secrets": include_secrets, "keep": keep})
+        **config, **connection, "attachment_folder": new_files, "attachment_from": pending,
+        "tiers": sorted(tiers), "include_secrets": include_secrets, "keep": keep})
     if reconnect:
         record_check_result(db, target_id, ok=True, message="连接正常")
     _set_schedule(db, account_id, target_id, frequency, hour)

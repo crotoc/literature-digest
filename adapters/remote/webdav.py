@@ -24,6 +24,7 @@ import httpx
 from caps.remotestore import (
     CHUNK_SIZE,
     RemoteAuthError,
+    RemoteExists,
     RemoteNotFound,
     RemoteObject,
     RemoteStoreError,
@@ -211,3 +212,21 @@ class WebDavStore:
         return True
 
 
+
+    def move(self, source: str, target: str) -> None:
+        validate_path(source)
+        validate_path(target)
+        headers = {"Destination": self._url(target), "Overwrite": "F"}
+        for attempt in (1, 2):
+            response = self._request("MOVE", self._url(source), headers=headers)
+            if response.status_code in (403, 404, 409) and self.stat(source) is None:
+                raise RemoteNotFound(source)                       # 有的服务器源不存在也回 403
+            if response.status_code in (403, 409) and attempt == 1:   # 上级目录还不存在（SFTPGo 回 403，标准是 409）
+                self._ensure_dirs(target)
+                continue
+            break
+        if response.status_code in (201, 204):
+            return
+        if response.status_code == 412:
+            raise RemoteExists(target)
+        self._raise_for(response, f"移动 {source}")

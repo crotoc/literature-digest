@@ -16,6 +16,7 @@ from typing import BinaryIO
 
 from caps.remotestore import (
     CHUNK_SIZE,
+    RemoteExists,
     RemoteNotFound,
     RemoteObject,
     RemoteStoreError,
@@ -90,3 +91,15 @@ class LocalDirStore:
             return False
         full.unlink()
         return True
+
+    def move(self, source: str, target: str) -> None:
+        src, dst = self._resolve(source), self._resolve(target)
+        if not src.is_file():
+            raise RemoteNotFound(source)
+        if dst.exists():
+            raise RemoteExists(target)
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            os.rename(src, dst)
+        except OSError as exc:
+            raise RemoteStoreError(f"移动失败：{exc}") from exc

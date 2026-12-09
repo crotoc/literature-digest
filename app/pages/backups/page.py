@@ -10,13 +10,12 @@ from datetime import UTC, datetime, timedelta
 from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 
-from app.shell import attachment_sync, storage_targets
 from app.shell import backups as service
+from app.shell import storage_targets
 from app.shell.deps import current_account, db
 from app.shell.migration import AccountScopeError, MigrationError
 from app.shell.settings_tabs import menu_context
 from app.shell.templating import templates
-from app.worker.attachment_job import JOB_KIND_ATTACHMENT_SYNC, enqueue_attachment_sync
 from app.worker.backup_job import (
     JOB_KIND_LOCAL_BACKUP,
     JOB_KIND_REMOTE_BACKUP,
@@ -65,20 +64,6 @@ def _records_context(session, account: AccountDTO) -> dict:
             "fresh_records": fresh, "tasks_active": active}
 
 
-def _attachment_status(session, account: AccountDTO) -> dict | None:
-    """存附件的那个网盘传到哪了。没指定就 None。"""
-    target = storage_targets.attachment_target(session, account.id)
-    if target is None:
-        return None
-    done, total = attachment_sync.status(session, account.id)
-    jobs = list_jobs(session, account_id=account.id, kind=JOB_KIND_ATTACHMENT_SYNC)
-    last = max(jobs, key=lambda j: j.id, default=None)
-    return {"done": done, "total": total, "running": bool(last and last.status in ("queued", "running")),
-            "error": (last.counts or {}).get("error", "") if last else "",
-            "missing": (last.counts or {}).get("missing", 0) if last else 0,
-            "changed": (last.counts or {}).get("changed", 0) if last else 0}
-
-
 def _render(request: Request, session, account: AccountDTO, **extra) -> HTMLResponse:
     context = {
         **menu_context("backups"), **_records_context(session, account),
@@ -87,9 +72,7 @@ def _render(request: Request, session, account: AccountDTO, **extra) -> HTMLResp
         "preview": None, "retry_token": "", "imported_parts": set(),
         "large_upload_bytes": service.LARGE_UPLOAD_BYTES, "free_bytes": service.free_bytes(),
         "targets": storage_targets.list_targets(session, account.id), "new_target": None,
-        "attachment_status": _attachment_status(session, account),
-        "frequencies": storage_targets.FREQUENCIES, "default_folder": storage_targets.DEFAULT_FOLDER,
-        "default_keep": storage_targets.DEFAULT_KEEP,
+        "frequencies": storage_targets.FREQUENCIES,
     }
     context.update(extra)
     return templates.TemplateResponse(request, "backups/index.html", context)
@@ -225,28 +208,6 @@ def _target_action(request: Request, session, account: AccountDTO, action) -> HT
     return _render(request, session, account, **extra)
 
 
-@router.post("/backups/targets", response_class=HTMLResponse)
-def add_target_route(
-    request: Request, name: str = Form(""), url: str = Form(""), username: str = Form(""),
-    password: str = Form(""), folder: str = Form(""), tiers: list[str] = Form([]),
-    include_secrets: str = Form(""), keep: int = Form(storage_targets.DEFAULT_KEEP), frequency: str = Form(""),
-    hour: int = Form(3), passphrase: str = Form(""),
-    account: AccountDTO | None = Depends(current_account), session=Depends(db),
-):
-    if account is None:
-        return RedirectResponse("/login", status_code=303)
-
-    def add():
-        target, generated = storage_targets.create_target(
-            session, account.id, name=name, url=url, username=username, password=password, folder=folder,
-            tiers=set(tiers), include_secrets=bool(include_secrets), keep=keep, frequency=frequency, hour=hour,
-            passphrase=passphrase, secret_key=_target_key())
-        return {"new_target": {"name": target.name, "passphrase": generated},
-                "message": f"已连接「{target.name}」。" + ("请现在就把下面的口令另存一份。" if generated else "")}
-
-    return _target_action(request, session, account, add)
-
-
 @router.post("/backups/targets/{target_id}/update", response_class=HTMLResponse)
 def update_target_route(
     request: Request, target_id: int, tiers: list[str] = Form([]), include_secrets: str = Form(""),
@@ -269,21 +230,6 @@ def update_target_route(
     return _target_action(request, session, account, update)
 
 
-@router.post("/backups/targets/{target_id}/test", response_class=HTMLResponse)
-def test_target_route(
-    request: Request, target_id: int,
-    account: AccountDTO | None = Depends(current_account), session=Depends(db),
-):
-    if account is None:
-        return RedirectResponse("/login", status_code=303)
-
-    def test():
-        ok, message = storage_targets.check_target(session, account.id, target_id, secret_key=_target_key())
-        return {"message": message} if ok else {"error": message}
-
-    return _target_action(request, session, account, test)
-
-
 @router.post("/backups/targets/{target_id}/run", response_class=HTMLResponse)
 def run_target_route(
     request: Request, target_id: int,
@@ -297,39 +243,6 @@ def run_target_route(
         return {"message": "已排队，进度看下面的备份记录。"}
 
     return _target_action(request, session, account, run)
-
-
-@router.post("/backups/targets/{target_id}/attachments", response_class=HTMLResponse)
-def attachments_target_route(
-    request: Request, target_id: int, on: str = Form(""),
-    account: AccountDTO | None = Depends(current_account), session=Depends(db),
-):
-    if account is None:
-        return RedirectResponse("/login", status_code=303)
-
-    def toggle():
-        target = storage_targets.set_attachments(session, account.id, target_id, bool(on))
-        if not on:
-            return {"message": "已停止往网盘传附件。已经传上去的文件不动。"}
-        enqueue_attachment_sync(session, account_id=account.id, verify=True)
-        return {"message": f"附件会存到「{target.name}」，已开始传。服务器上的副本暂时保留。"}
-
-    return _target_action(request, session, account, toggle)
-
-
-@router.post("/backups/targets/{target_id}/delete", response_class=HTMLResponse)
-def delete_target_route(
-    request: Request, target_id: int,
-    account: AccountDTO | None = Depends(current_account), session=Depends(db),
-):
-    if account is None:
-        return RedirectResponse("/login", status_code=303)
-
-    def remove():
-        storage_targets.remove_target(session, account.id, target_id)
-        return {"message": "已删除这个存储目标。网盘上已经备份的文件没有动。"}
-
-    return _target_action(request, session, account, remove)
 
 
 @router.post("/backups/import/chunk")

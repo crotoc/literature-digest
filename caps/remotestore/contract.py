@@ -39,6 +39,10 @@ class RemoteUnavailable(RemoteStoreError):
     """连不上、超时、服务端 5xx：稍后重试可能就好。"""
 
 
+class RemoteExists(RemoteStoreError):
+    """目标路径上已经有文件（`move` 不覆盖）。"""
+
+
 class InvalidRemotePath(RemoteStoreError, ValueError):
     """路径不合法（穿越、绝对路径、空段……）。"""
 
@@ -89,3 +93,7 @@ class RemoteStore(Protocol):
 
     def delete(self, path: str) -> bool:
         """删文件。True=真删了，False=本来就没有。"""
+
+    def move(self, source: str, target: str) -> None:
+        """在远端内部改路径（不下载不重传）。中间目录自动建。
+        `source` 没有抛 `RemoteNotFound`；`target` 已有文件抛 `RemoteExists`，不覆盖。"""

@@ -1,8 +1,8 @@
 """把附件传到账号指定的网盘并记下指针。只管自己是所有者的文库。
 
-指针是相对路径 `files/<文库名>/<命名模板里的文件夹>/<附件现在的文件名>`，实际位置 = 网盘设置里的
-根文件夹 + 指针。服务器上的副本这一步**不删**。已经有指针的跳过（`verify=True` 时核对文件还在不在，
-不在就按原路径补传），所以随时可以重跑。
+指针是相对路径 `<文库名>/<命名模板里的文件夹>/<附件现在的文件名>`，实际位置 = 网盘设置里的
+「附件文件夹」+ 指针（换文件夹只要把文件整体搬过去，指针不用改）。服务器上的副本这一步**不删**。
+已经有指针的跳过（`verify=True` 时核对文件还在不在，不在就按原路径补传），所以随时可以重跑。
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from sqlalchemy.orm import Session
 
 from app.shell import storage_targets
-from caps.remotestore import RemoteAuthError, RemoteStore, RemoteStoreError
+from caps.remotestore import RemoteAuthError, RemoteExists, RemoteNotFound, RemoteStore, RemoteStoreError
 from domain.attachments import AttachmentDTO, list_attachments_for_library, set_remote_location
 from domain.libraries import list_libraries_for_account
 from domain.works import WorkNotFound, get_work
@@ -112,7 +112,7 @@ def sync(
         for attachment in attachments:
             by_work.setdefault(attachment.work_id, []).append(attachment)
         taken = {a.remote_path.lower() for a in attachments if a.remote_path}
-        base = f"files/{_UNSAFE.sub(' ', library.name).strip(' .') or library.id}"
+        base = _UNSAFE.sub(" ", library.name).strip(" .") or str(library.id)
         for work_id, group in by_work.items():
             pending = [a for a in group if verify or not a.remote_path]
             if not pending:
@@ -122,11 +122,12 @@ def sync(
             except WorkNotFound:
                 result.failed += len(pending)
                 continue
+            db.commit()                                  # 读完就放掉事务：下面全是网络请求
             for attachment in pending:
                 here = blob_store.exists(attachment.digest)
                 try:
                     if attachment.remote_path:                       # 核对：文件还在不在
-                        full = f"{target.folder}/{attachment.remote_path}"
+                        full = f"{target.attachment_folder}/{attachment.remote_path}"
                         found = store.stat(full)
                         in_a_row = 0
                         if found is not None:
@@ -144,7 +145,7 @@ def sync(
                         continue
                     folder = attachment_folder(work, attachment, group, naming)
                     wanted = drive_safe("/".join(p for p in (base, folder, attachment.filename) if p))
-                    path = _place(store, target.folder, wanted, attachment, taken, blob_store)
+                    path = _place(store, target.attachment_folder, wanted, attachment, taken, blob_store)
                 except RemoteStoreError as exc:
                     result.failed += 1
                     result.error = str(exc)
@@ -160,4 +161,67 @@ def sync(
                 result.done += 1
                 if progress:
                     progress(result)
+    return result
+
+
+@dataclass
+class MoveResult:
+    total: int = 0
+    moved: int = 0
+    already: int = 0        # 新位置上已经有同样大小的文件（认为是搬过了）
+    missing: int = 0        # 旧位置没有这个文件
+    conflict: int = 0       # 新位置有个大小不同的文件，没覆盖
+    failed: int = 0
+    error: str = ""
+
+
+def relocate(
+    db: Session, account_id: int, *, secret_key: str, progress: Callable[[MoveResult], None] | None = None,
+) -> MoveResult:
+    """附件文件夹改过之后，把旧文件夹里的文件在网盘内部搬到新文件夹（不下载不重传，指针不变）。
+    全部处理完且没有失败，才让设置不再记旧位置。"""
+    target = storage_targets.attachment_target(db, account_id)
+    if target is None or not target.attachment_from:
+        return MoveResult()
+    old, new = target.attachment_from, target.attachment_folder
+    store = storage_targets.store_for(db, account_id, target.id, secret_key=secret_key)
+    result = MoveResult()
+    in_a_row = 0
+    for library in list_libraries_for_account(db, account_id, role="owner"):
+        bind_library(db, library.id)
+        for attachment in list_attachments_for_library(db, library_id=library.id):
+            if not attachment.remote_path:
+                continue
+            result.total += 1
+            source, dest = f"{old}/{attachment.remote_path}", f"{new}/{attachment.remote_path}"
+            try:
+                store.move(source, dest)
+                result.moved += 1
+                in_a_row = 0
+            except RemoteNotFound:
+                found = store.stat(dest)
+                if found is None:
+                    result.missing += 1
+                else:
+                    result.already += found.size == attachment.size
+                    result.conflict += found.size != attachment.size
+                in_a_row = 0
+            except RemoteExists:
+                found = store.stat(dest)
+                same = found is not None and found.size == attachment.size
+                result.already += same
+                result.conflict += not same
+                in_a_row = 0
+            except RemoteStoreError as exc:
+                result.failed += 1
+                result.error = str(exc)
+                in_a_row += 1
+                if isinstance(exc, RemoteAuthError) or in_a_row >= GIVE_UP_AFTER:
+                    return result
+                continue
+            if progress and (result.moved + result.already) % 20 == 0:
+                progress(result)
+    if not result.failed and not result.conflict:
+        storage_targets.finish_attachment_move(db, account_id, target.id)
+        db.commit()
     return result

@@ -225,10 +225,12 @@ def test_add_a_drive_back_up_through_the_worker_and_download(client, monkeypatch
     drive = MemoryRemoteStore()
     monkeypatch.setattr(storage_targets, "open_store", lambda url, username, password: drive)
     _register(client, "alice")
-    added = client.post("/backups/targets", data={
+    added = client.post("/drives", data={
         "name": "nas", "url": "https://dav.example.org", "username": "u", "password": "drive-secret",
-        "folder": "ScholarMind", "tiers": ["settings", "library"], "keep": "3", "frequency": "daily", "hour": "8"})
+        "folder": "ScholarMind/backup"})
     assert "已连接「nas」" in added.text and "只显示这一次" in added.text and "drive-secret" not in added.text
+    client.post("/backups/targets/1/update", data={
+        "tiers": ["settings", "library"], "keep": "3", "frequency": "daily", "hour": "8"})
     queued = client.post("/backups/targets/1/run")
     assert "已排队" in queued.text
 
@@ -243,7 +245,7 @@ def test_add_a_drive_back_up_through_the_worker_and_download(client, monkeypatch
     assert "网盘：nas" in page and "备份成功" in page and len(drive.files) == 1
     download = client.get("/backups/1/download")
     assert download.content == next(iter(drive.files.values()))[0]
-    assert "连接正常" in client.post("/backups/targets/1/test").text
+    assert "连接正常" in client.post("/drives/1/test").text
 
     # 现有的「创建备份」表单选网盘：只导这次勾的内容，不改网盘自己的设置
     queued = client.post("/backups/create", data={"tier_settings": "1", "destination": "1"})
@@ -256,7 +258,7 @@ def test_add_a_drive_back_up_through_the_worker_and_download(client, monkeypatch
         assert list_records(session, account_id=1)[0].tiers == ["settings"]
         assert storage_targets.get_target(session, 1, 1).tiers == ["library", "settings"]
     assert len(drive.files) == 2
-    assert "网盘上已经备份的文件没有动" in client.post("/backups/targets/1/delete").text and len(drive.files) == 2
+    assert "网盘上的文件没有动" in client.post("/drives/1/delete").text and len(drive.files) == 2
 
 
 def test_backup_runs_in_the_background_and_the_job_forgets_the_passphrase(client):
@@ -279,19 +281,3 @@ def test_backup_runs_in_the_background_and_the_job_forgets_the_passphrase(client
         assert "sealed_passphrase" not in job.payload
     client.cookies.clear()
     assert client.get("/backups/records").status_code == 401
-
-
-def test_turning_on_attachments_for_a_drive_queues_a_sync(client, monkeypatch):
-    from app.shell import storage_targets
-    from caps.remotestore.testing import MemoryRemoteStore
-
-    drive = MemoryRemoteStore()
-    monkeypatch.setattr(storage_targets, "open_store", lambda url, username, password: drive)
-    _register(client, "alice")
-    client.post("/backups/targets", data={
-        "name": "nas", "url": "https://dav.example.org", "folder": "s", "tiers": ["settings"], "keep": "3"})
-    assert "附件也存到这个网盘" in client.get("/backups").text
-    on = client.post("/backups/targets/1/attachments", data={"on": "1"}).text
-    assert "附件存在这里" in on and "网盘上 0 / 0 个" in on and "副本暂时保留" in on
-    off = client.post("/backups/targets/1/attachments", data={}).text
-    assert "已停止往网盘传附件" in off and "附件存在这里" not in off

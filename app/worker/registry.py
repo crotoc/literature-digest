@@ -23,8 +23,11 @@ from sqlalchemy.orm import Session
 
 from app.shell.deps import blob_store
 from app.worker.attachment_job import (
+    ATTACHMENT_MOVE_TRANSITIONS,
     ATTACHMENT_SYNC_TRANSITIONS,
+    JOB_KIND_ATTACHMENT_MOVE,
     JOB_KIND_ATTACHMENT_SYNC,
+    run_attachment_move_job,
     run_attachment_sync_job,
 )
 from app.worker.backup_job import (
@@ -185,6 +188,12 @@ _TABLE: tuple[Handler, ...] = (
         run=run_attachment_sync_job,
         transitions=ATTACHMENT_SYNC_TRANSITIONS,
         # 第一次可能要传几个 GB；超时了下一轮接着传。★ 必须 < `loop.LEASE_SECONDS`。
+        timeout_seconds=3600,
+    ),
+    Handler(
+        kind=JOB_KIND_ATTACHMENT_MOVE,
+        run=run_attachment_move_job,
+        transitions=ATTACHMENT_MOVE_TRANSITIONS,
         timeout_seconds=3600,
     ),
     Handler(

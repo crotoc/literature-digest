@@ -1,0 +1,111 @@
+{% extends "settings_layout.html" %}
+{#- 设置页的「网盘」tab。路由和数据在 `app/pages/drives`，外框和左菜单在 shell。 -#}
+{% block title %}网盘 · 设置 · ScholarMind{% endblock %}
+{% block pane %}
+<div class="row g-3" id="drv-root">
+  <div class="col-12">
+    <h3 class="mb-1">网盘</h3>
+    <p class="text-muted mb-0">
+      连接你自己的网盘（WebDAV：坚果云、Nextcloud、群晖、SFTPGo、alist/openlist 等；115、百度网盘经 openlist 或 clouddrive2 接入）。
+      每个网盘有两个互相独立的文件夹：<strong>备份文件夹</strong>放加密的备份包，<strong>附件文件夹</strong>放文献的 PDF 等附件，
+      附件在里面按「附件命名」的规则排好，你在网盘里也看得懂、找得到。
+      可以连多个网盘；<strong>附件同一时刻只存在一个网盘</strong>，备份则每个网盘各自备份。
+    </p>
+  </div>
+
+  {% if message %}<div class="col-12"><div class="alert alert-info mb-0">{{ message }}</div></div>{% endif %}
+  {% if error %}<div class="col-12"><div class="alert alert-danger mb-0">{{ error }}</div></div>{% endif %}
+
+  {% if new_target and new_target.passphrase %}
+    <div class="col-12"><div class="alert alert-warning mb-0">
+      <strong>⚠️「{{ new_target.name }}」的备份口令（只显示这一次）：</strong>
+      <code class="user-select-all">{{ new_target.passphrase }}</code>
+      <div class="small">请现在存到密码管理器。服务器坏了以后，只有靠它才能打开网盘里的备份。</div>
+    </div></div>
+  {% endif %}
+
+  {% for t in targets %}
+    <div class="col-12"><div class="card"><div class="card-body">
+      <div class="d-flex flex-wrap gap-2 align-items-center">
+        <h4 class="card-title mb-0">{{ t.name }}</h4>
+        <span class="badge bg-secondary-lt">WebDAV</span>
+        {% if t.attachments %}<span class="badge bg-azure-lt">附件存在这里</span>{% endif %}
+        <span class="small text-muted text-break">{{ t.url }}</span>
+        <span class="ms-auto d-flex gap-1">
+          <form method="post" action="/drives/{{ t.id }}/test"><button class="btn btn-sm btn-outline-secondary" type="submit">测试连接</button></form>
+          <form method="post" action="/drives/{{ t.id }}/delete" onsubmit="return confirm('删除这个网盘的连接？网盘上的文件不会动，但附件的位置记录会失效，要先把附件改存到别处。');"><button class="btn btn-sm btn-outline-danger" type="submit">删除</button></form>
+        </span>
+      </div>
+      {% if t.last_message %}<div class="small {{ 'text-muted' if t.last_ok else 'text-danger' }} mt-1">{{ t.last_message }}{% if t.last_at %}（{{ t.last_at.strftime('%Y-%m-%d %H:%M') }} UTC）{% endif %}</div>{% endif %}
+
+      <div class="row g-2 mt-1">
+        <div class="col-md-6"><div class="border rounded p-2 h-100">
+          <div class="small text-muted">备份文件夹</div><code>{{ t.folder }}/</code>
+        </div></div>
+        <div class="col-md-6"><div class="border rounded p-2 h-100">
+          <div class="small text-muted">附件文件夹</div><code>{{ t.attachment_folder }}/</code>
+          <div class="small text-muted">里面是 <code>文库名/作者首字母/作者 年份 - 标题.pdf</code> 这样的结构</div>
+        </div></div>
+      </div>
+
+      <div class="d-flex flex-wrap gap-2 align-items-center mt-2">
+        {% if t.attachments and attachment_status %}
+          <span class="small">网盘上 {{ attachment_status.done }} / {{ attachment_status.total }} 个附件{% if attachment_status.running %}，正在传…{% endif %}</span>
+          {% if attachment_status.missing %}<span class="small text-warning">两边都找不到文件 {{ attachment_status.missing }} 个</span>{% endif %}
+          {% if attachment_status.changed %}<span class="small text-warning">网盘上被改过 {{ attachment_status.changed }} 个（没有覆盖）</span>{% endif %}
+          {% if attachment_status.error %}<span class="small text-danger">{{ attachment_status.error }}</span>{% endif %}
+          <form method="post" action="/drives/{{ t.id }}/attachments"><input type="hidden" name="on" value="1"><button class="btn btn-sm btn-outline-primary" type="submit">立即核对并补传</button></form>
+          <form method="post" action="/drives/{{ t.id }}/attachments"><button class="btn btn-sm btn-outline-secondary" type="submit">不再往这里存附件</button></form>
+        {% else %}
+          <form method="post" action="/drives/{{ t.id }}/attachments"
+                onsubmit="return confirm('把你所有文库的附件存到这个网盘？之后新增的也会自动传。{% if attachment_status %}原来存附件的网盘不会再更新，它上面的文件不会被删。{% endif %}');">
+            <input type="hidden" name="on" value="1"><button class="btn btn-sm btn-outline-primary" type="submit">附件存到这个网盘</button></form>
+        {% endif %}
+      </div>
+
+      {% if t.attachments and t.attachment_from %}
+        <div class="alert alert-warning mt-2 mb-0">
+          附件文件夹改了：旧位置 <code>{{ t.attachment_from }}/</code> 里的文件还没搬到新位置。
+          {% if attachment_status and attachment_status.moving %}
+            <strong>正在搬…</strong>
+          {% else %}
+            搬的时候在网盘内部移动，不用重新上传，已经有的文件不会被覆盖。
+            <form method="post" action="/drives/{{ t.id }}/move" class="d-inline"><button class="btn btn-sm btn-warning ms-2" type="submit">搬到新位置</button></form>
+          {% endif %}
+          {% if attachment_status and attachment_status.move_error %}<div class="small text-danger mt-1">{{ attachment_status.move_error }}</div>{% endif %}
+        </div>
+      {% endif %}
+
+      <details class="mt-2"><summary class="small">修改连接和文件夹</summary>
+        <form method="post" action="/drives/{{ t.id }}/update" class="row g-2 mt-1">
+          <div class="col-sm-4"><label class="form-label">名字</label><input class="form-control" name="name" required value="{{ t.name }}"></div>
+          <div class="col-sm-8"><label class="form-label">WebDAV 地址</label><input class="form-control" name="url" type="url" required value="{{ t.url }}"></div>
+          <div class="col-sm-6"><label class="form-label">用户名</label><input class="form-control" name="username" autocomplete="off" value="{{ t.username }}"></div>
+          <div class="col-sm-6"><label class="form-label">新的网盘密码（不改就留空）</label><input class="form-control" type="password" name="password" autocomplete="new-password"></div>
+          <div class="col-sm-6"><label class="form-label">备份文件夹</label><input class="form-control" name="folder" value="{{ t.folder }}"></div>
+          <div class="col-sm-6"><label class="form-label">附件文件夹</label><input class="form-control" name="attachment_folder" value="{{ t.attachment_folder }}"></div>
+          <div class="col-12 form-text">换服务器要重新填密码，旧服务器上的文件不会自动搬过去。改附件文件夹后，页面会提示把旧位置的附件搬过来。备份文件夹改了，以前的备份仍在原处、仍能下载。</div>
+          <div class="col-12"><button class="btn btn-sm btn-primary" type="submit">保存</button></div>
+        </form>
+      </details>
+    </div></div></div>
+  {% endfor %}
+
+  <div class="col-12"><div class="card"><div class="card-body">
+    <details {% if not targets %}open{% endif %}><summary><strong>添加网盘</strong></summary>
+      <form method="post" action="/drives" class="row g-2 mt-1">
+        <div class="col-sm-4"><label class="form-label">名字</label><input class="form-control" name="name" required placeholder="我的坚果云"></div>
+        <div class="col-sm-8"><label class="form-label">WebDAV 地址</label><input class="form-control" name="url" type="url" required placeholder="https://dav.jianguoyun.com/dav/"></div>
+        <div class="col-sm-6"><label class="form-label">用户名</label><input class="form-control" name="username" autocomplete="off"></div>
+        <div class="col-sm-6"><label class="form-label">密码（很多网盘要用「应用密码」）</label><input class="form-control" name="password" type="password" autocomplete="new-password"></div>
+        <div class="col-sm-6"><label class="form-label">备份文件夹</label><input class="form-control" name="folder" value="{{ default_backup_folder }}"></div>
+        <div class="col-sm-6"><label class="form-label">附件文件夹</label><input class="form-control" name="attachment_folder" value="{{ default_files_folder }}"></div>
+        <div class="col-12"><label class="form-label">备份口令（至少 12 个字符；留空由系统生成）</label>
+          <input class="form-control" name="passphrase" type="password" autocomplete="new-password">
+          <div class="form-text">这个网盘上的每份备份都用它加密。系统会加密保存一份，但请自己也另存：服务器坏了就只能靠你手里这份。</div></div>
+        <div class="col-12"><button class="btn btn-primary" type="submit">测试并保存</button></div>
+      </form>
+    </details>
+  </div></div></div>
+</div>
+{% endblock %}

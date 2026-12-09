@@ -6,7 +6,7 @@ from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import BinaryIO
 
-from caps.remotestore.contract import CHUNK_SIZE, RemoteNotFound, RemoteObject, validate_path
+from caps.remotestore.contract import CHUNK_SIZE, RemoteExists, RemoteNotFound, RemoteObject, validate_path
 
 
 class MemoryRemoteStore:
@@ -46,3 +46,12 @@ class MemoryRemoteStore:
     def delete(self, path: str) -> bool:
         validate_path(path)
         return self.files.pop(path, None) is not None
+
+    def move(self, source: str, target: str) -> None:
+        validate_path(source)
+        validate_path(target)
+        if source not in self.files:
+            raise RemoteNotFound(source)
+        if target in self.files:
+            raise RemoteExists(target)
+        self.files[target] = self.files.pop(source)

@@ -1,0 +1,193 @@
+"""设置页的「网盘」tab（`/drives`）。不进顶部导航；外框和左菜单用 `app/shell/settings_tabs`。"""
+
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends, Form, Request
+from fastapi.responses import HTMLResponse, RedirectResponse
+
+from app.shell import attachment_sync, backups, storage_targets
+from app.shell.deps import current_account, db
+from app.shell.settings_tabs import menu_context
+from app.shell.templating import templates
+from app.worker.attachment_job import (
+    JOB_KIND_ATTACHMENT_MOVE,
+    JOB_KIND_ATTACHMENT_SYNC,
+    enqueue_attachment_move,
+    enqueue_attachment_sync,
+)
+from domain.accounts import AccountDTO
+from domain.jobs import list_jobs
+
+router = APIRouter()
+nav = None  # 设置页里的一个 tab，不单独进导航
+
+DEFAULT_BACKUP_FOLDER = f"{storage_targets.DEFAULT_FOLDER}/backup"
+DEFAULT_FILES_FOLDER = f"{storage_targets.DEFAULT_FOLDER}/files"
+
+
+def _key() -> str:
+    return backups.default_paths().secret_key
+
+
+def _job_state(session, account: AccountDTO, kind: str) -> dict:
+    jobs = list_jobs(session, account_id=account.id, kind=kind)
+    last = max(jobs, key=lambda j: j.id, default=None)
+    counts = (last.counts or {}) if last else {}
+    return {"running": bool(last and last.status in ("queued", "running")), "error": counts.get("error", ""),
+            "missing": counts.get("missing", 0), "changed": counts.get("changed", 0),
+            "conflict": counts.get("conflict", 0)}
+
+
+def _attachment_status(session, account: AccountDTO) -> dict | None:
+    """存附件的那个网盘：传到哪了、有没有在搬。没指定就 None。"""
+    target = storage_targets.attachment_target(session, account.id)
+    if target is None:
+        return None
+    done, total = attachment_sync.status(session, account.id)
+    sync = _job_state(session, account, JOB_KIND_ATTACHMENT_SYNC)
+    move = _job_state(session, account, JOB_KIND_ATTACHMENT_MOVE)
+    return {"done": done, "total": total, "running": sync["running"], "error": sync["error"],
+            "missing": sync["missing"], "changed": sync["changed"],
+            "moving": move["running"], "move_error": move["error"], "move_conflict": move["conflict"]}
+
+
+def _render(request: Request, session, account: AccountDTO, **extra) -> HTMLResponse:
+    context = {
+        **menu_context("drives"),
+        "targets": storage_targets.list_targets(session, account.id),
+        "attachment_status": _attachment_status(session, account),
+        "default_backup_folder": DEFAULT_BACKUP_FOLDER, "default_files_folder": DEFAULT_FILES_FOLDER,
+        "new_target": None, "message": None, "error": None,
+    }
+    context.update(extra)
+    return templates.TemplateResponse(request, "drives/index.html", context)
+
+
+def _act(request: Request, session, account: AccountDTO, action) -> HTMLResponse:
+    """跑一个操作；`action` 返回给页面的附加内容。出错回滚并显示原因。"""
+    try:
+        extra = action()
+    except storage_targets.StorageError as exc:
+        session.rollback()
+        return _render(request, session, account, error=str(exc))
+    session.commit()
+    return _render(request, session, account, **extra)
+
+
+@router.get("/drives", response_class=HTMLResponse)
+def drives_page(request: Request, account: AccountDTO | None = Depends(current_account), session=Depends(db)):
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+    return _render(request, session, account)
+
+
+@router.post("/drives", response_class=HTMLResponse)
+def add_drive_route(
+    request: Request, name: str = Form(""), url: str = Form(""), username: str = Form(""),
+    password: str = Form(""), folder: str = Form(DEFAULT_BACKUP_FOLDER),
+    attachment_folder: str = Form(DEFAULT_FILES_FOLDER), passphrase: str = Form(""),
+    account: AccountDTO | None = Depends(current_account), session=Depends(db),
+):
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+
+    def add():
+        target, generated = storage_targets.create_target(
+            session, account.id, name=name, url=url, username=username, password=password, folder=folder,
+            attachment_folder=attachment_folder, tiers={"settings", "library"}, include_secrets=True,
+            keep=storage_targets.DEFAULT_KEEP, frequency="", hour=3, passphrase=passphrase, secret_key=_key())
+        return {"new_target": {"name": target.name, "passphrase": generated},
+                "message": f"已连接「{target.name}」。备份内容和频率到「备份与迁移」里设置。"}
+
+    return _act(request, session, account, add)
+
+
+@router.post("/drives/{target_id}/update", response_class=HTMLResponse)
+def update_drive_route(
+    request: Request, target_id: int, name: str = Form(""), url: str = Form(""), username: str = Form(""),
+    password: str = Form(""), folder: str = Form(""), attachment_folder: str = Form(""),
+    account: AccountDTO | None = Depends(current_account), session=Depends(db),
+):
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+
+    def update():
+        current = storage_targets.get_target(session, account.id, target_id)
+        target = storage_targets.update_target(
+            session, account.id, target_id, tiers=set(current.tiers), include_secrets=current.include_secrets,
+            keep=current.keep, frequency=current.frequency, hour=current.hour, password=password,
+            secret_key=_key(), name=name, url=url, username=username, folder=folder,
+            attachment_folder=attachment_folder)
+        note = ""
+        if target.attachments and target.attachment_from:
+            note = "附件文件夹改了，旧位置的文件还没动，点下面的「搬到新位置」。"
+        return {"message": f"「{target.name}」的设置已保存。{note}"}
+
+    return _act(request, session, account, update)
+
+
+@router.post("/drives/{target_id}/test", response_class=HTMLResponse)
+def test_drive_route(
+    request: Request, target_id: int,
+    account: AccountDTO | None = Depends(current_account), session=Depends(db),
+):
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+
+    def test():
+        ok, message = storage_targets.check_target(session, account.id, target_id, secret_key=_key())
+        return {"message": message} if ok else {"error": message}
+
+    return _act(request, session, account, test)
+
+
+@router.post("/drives/{target_id}/attachments", response_class=HTMLResponse)
+def attachments_drive_route(
+    request: Request, target_id: int, on: str = Form(""),
+    account: AccountDTO | None = Depends(current_account), session=Depends(db),
+):
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+
+    def toggle():
+        target = storage_targets.set_attachments(session, account.id, target_id, bool(on))
+        if not on:
+            return {"message": "已停止往网盘传附件。已经传上去的文件不动。"}
+        enqueue_attachment_sync(session, account_id=account.id, verify=True)
+        return {"message": f"附件会存到「{target.name}」，已开始核对并补传。服务器上的副本暂时保留。"}
+
+    return _act(request, session, account, toggle)
+
+
+@router.post("/drives/{target_id}/move", response_class=HTMLResponse)
+def move_attachments_route(
+    request: Request, target_id: int,
+    account: AccountDTO | None = Depends(current_account), session=Depends(db),
+):
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+
+    def move():
+        target = storage_targets.get_target(session, account.id, target_id)
+        if not (target.attachments and target.attachment_from):
+            raise storage_targets.StorageError("没有需要搬的附件")
+        enqueue_attachment_move(session, account_id=account.id)
+        return {"message": f"已开始把附件从 {target.attachment_from}/ 搬到 {target.attachment_folder}/"
+                           "（在网盘内部移动，不用重新上传）。"}
+
+    return _act(request, session, account, move)
+
+
+@router.post("/drives/{target_id}/delete", response_class=HTMLResponse)
+def delete_drive_route(
+    request: Request, target_id: int,
+    account: AccountDTO | None = Depends(current_account), session=Depends(db),
+):
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+
+    def remove():
+        storage_targets.remove_target(session, account.id, target_id)
+        return {"message": "已删除这个网盘的连接。网盘上的文件没有动。"}
+
+    return _act(request, session, account, remove)
