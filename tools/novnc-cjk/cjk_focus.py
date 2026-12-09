@@ -3,7 +3,7 @@
 
 页面看不到远程浏览器里的焦点，所以这里经 Chrome 的调试端口（9222）轮询当前页的焦点元素：
 进了一个文字输入框（不含密码框）就把 `LDFOCUS:<序号>:<框里现有内容>` 写进 X 的 PRIMARY 选区，x11vnc 会把它
-当剪贴板送到页面，`cjk-input.js` 认到这个串就弹框。同一个输入框进入时通知一次；之后它的内容变了，再发 `LDVAL:` 让页面里的框跟着变。
+当剪贴板送到页面，`cjk-input.js` 认到这个串就弹框。同一个输入框进入时通知一次（页面点了远程画面会请它再通知一次，见 `requested`）；之后它的内容变了，再发 `LDVAL:` 让页面里的框跟着变。
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -68,6 +69,13 @@ def probe(conn) -> tuple[str, str | None]:
             return found["id"], (value if len(value) <= MAX_CHARS else None)
 
 
+def requested() -> str:
+    """页面点了远程画面后发来的 `LDREQ:<时间>`（走 x11vnc 的 CUT_BUFFER0）：请再通知一次当前输入框。"""
+    done = subprocess.run(["xprop", "-root", "-notype", "CUT_BUFFER0"], capture_output=True, timeout=5)
+    found = re.search(rb'= "(LDREQ:[0-9]+)"', done.stdout)
+    return found.group(1).decode("ascii") if found else ""
+
+
 def notify(kind: str, count: int, value: str | None) -> None:
     """`LDFOCUS:`（进了新输入框）或 `LDVAL:`（同一个输入框里内容变了）`<序号>:<当前内容的 base64>`；
     内容没法带就是 `-`，空内容也是 `-`。"""
@@ -82,8 +90,13 @@ def main() -> None:
     seen = ""                      # 上一次通知过的 页面:输入框
     seen_value: str | None = None  # 以及当时看到的内容
     count = 0
+    last_request = requested()     # 启动前留在缓冲区里的旧请求不算
     while True:
         time.sleep(INTERVAL)
+        request = requested()
+        if request != last_request:
+            last_request = request
+            seen = ""              # 当前输入框当作「新进入」，下面会再通知一次
         try:
             targets = pages()
         except OSError:

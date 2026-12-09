@@ -54,6 +54,17 @@ toggle.addEventListener("click", () => {
     if (panel.style.display === "none") { mirrored = false; note.textContent = ""; show(); } else hide();
 });
 
+// 收起之后又点回远程画面：远程输入框其实一直有焦点，没有「新进入」的事件，容器那边不会再通知。
+// 所以点完画面请它再看一眼：当前还有输入框在编辑，就再弹一次。
+function requestRefresh() {
+    if (!autoBox.checked || !UI.rfb || panel.style.display !== "none") return;
+    UI.rfb.clipboardPasteFrom(`LDREQ:${Date.now()}`);
+}
+window.ldCjkRequestRefresh = requestRefresh;
+document.addEventListener("mouseup", (event) => {
+    if (event.target.tagName === "CANVAS") setTimeout(requestRefresh, 250);   // 等远程先处理完这次点击
+});
+
 // 框里没字时转给远程的按键（X11 keysym）
 const FORWARD_KEYS = {
     Backspace: 0xff08, Delete: 0xffff, ArrowLeft: 0xff51, ArrowRight: 0xff53,
