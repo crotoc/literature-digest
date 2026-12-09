@@ -44,6 +44,7 @@ class AttachmentDTO:
     size: int
     content_type: str | None
     created_at: datetime
+    remote_path: str | None = None
 
 
 def _attachment_dto(row: Attachment) -> AttachmentDTO:
@@ -59,6 +60,7 @@ def _attachment_dto(row: Attachment) -> AttachmentDTO:
         size=row.size,
         content_type=row.content_type,
         created_at=row.created_at,
+        remote_path=row.remote_path,
     )
 
 
@@ -197,6 +199,13 @@ def list_work_ids_with_pdf(db: Session, *, library_id: int) -> set[int]:
         .distinct()
     )
     return set(rows)
+
+
+def set_remote_location(db: Session, attachment_id: int, *, remote_path: str) -> None:
+    """记下这个附件在网盘上的相对路径。"""
+    row = _get_attachment_row(db, attachment_id)
+    row.remote_path = remote_path
+    db.flush()
 
 
 def count_references(db: Session, digest: str) -> int:

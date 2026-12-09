@@ -48,6 +48,20 @@
           </span>
         </div>
         {% if t.last_message %}<div class="small {{ 'text-muted' if t.last_ok else 'text-danger' }}">{{ t.last_message }}{% if t.last_at %}（{{ t.last_at.strftime('%Y-%m-%d %H:%M') }} UTC）{% endif %}</div>{% endif %}
+        <div class="d-flex flex-wrap gap-2 align-items-center mt-2">
+          {% if t.attachments and attachment_status %}
+            <span class="badge bg-azure-lt">附件存在这里</span>
+            <span class="small">网盘上 {{ attachment_status.done }} / {{ attachment_status.total }} 个{% if attachment_status.running %}，正在传…{% endif %}</span>
+            {% if attachment_status.missing %}<span class="small text-warning">两边都找不到文件 {{ attachment_status.missing }} 个</span>{% endif %}
+            {% if attachment_status.changed %}<span class="small text-warning">网盘上被改过 {{ attachment_status.changed }} 个（没有覆盖）</span>{% endif %}
+            {% if attachment_status.error %}<span class="small text-danger">{{ attachment_status.error }}</span>{% endif %}
+            <form method="post" action="/backups/targets/{{ t.id }}/attachments"><input type="hidden" name="on" value="1"><button class="btn btn-sm btn-outline-primary" type="submit">立即同步</button></form>
+            <form method="post" action="/backups/targets/{{ t.id }}/attachments"><button class="btn btn-sm btn-outline-secondary" type="submit">停止存附件</button></form>
+          {% else %}
+            <form method="post" action="/backups/targets/{{ t.id }}/attachments" onsubmit="return confirm('把你所有文库的附件传到这个网盘？之后新增的也会自动传。');">
+              <input type="hidden" name="on" value="1"><button class="btn btn-sm btn-outline-primary" type="submit">附件也存到这个网盘</button></form>
+          {% endif %}
+        </div>
         <details class="mt-2"><summary class="small">修改设置</summary>
           <form method="post" action="/backups/targets/{{ t.id }}/update" class="row g-2 mt-1">
             <div class="col-sm-4"><label class="form-label">名字</label><input class="form-control" name="name" required value="{{ t.name }}"></div>

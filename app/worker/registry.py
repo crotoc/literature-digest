@@ -22,6 +22,11 @@ from dataclasses import dataclass, field
 from sqlalchemy.orm import Session
 
 from app.shell.deps import blob_store
+from app.worker.attachment_job import (
+    ATTACHMENT_SYNC_TRANSITIONS,
+    JOB_KIND_ATTACHMENT_SYNC,
+    run_attachment_sync_job,
+)
 from app.worker.backup_job import (
     JOB_KIND_LOCAL_BACKUP,
     JOB_KIND_REMOTE_BACKUP,
@@ -175,6 +180,13 @@ def _build(handlers: tuple[Handler, ...]) -> dict[str, Handler]:
 #: 加一个 kind 就在这里加一行：`Handler(kind=..., run=..., transitions=...)`，
 #: `transitions` 从那个 feature 自己的 contract 里 import，**不要手抄**。
 _TABLE: tuple[Handler, ...] = (
+    Handler(
+        kind=JOB_KIND_ATTACHMENT_SYNC,
+        run=run_attachment_sync_job,
+        transitions=ATTACHMENT_SYNC_TRANSITIONS,
+        # 第一次可能要传几个 GB；超时了下一轮接着传。★ 必须 < `loop.LEASE_SECONDS`。
+        timeout_seconds=3600,
+    ),
     Handler(
         kind=JOB_KIND_LOCAL_BACKUP,
         run=run_local_backup_job,

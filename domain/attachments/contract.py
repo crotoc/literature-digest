@@ -14,6 +14,7 @@ from domain.attachments.service import (
     list_work_ids_with_pdf,
     rename_attachment,
     set_main_attachment,
+    set_remote_location,
 )
 
 __all__ = [
@@ -30,4 +31,5 @@ __all__ = [
     "list_work_ids_with_pdf",
     "rename_attachment",
     "set_main_attachment",
+    "set_remote_location",
 ]

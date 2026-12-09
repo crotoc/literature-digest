@@ -102,11 +102,16 @@ class Units:
 
 
 def supervise(stopping, *, idle_seconds: float, units: Units | None = None) -> None:
+    from app.worker.loop import CLEANUP_SECONDS, sweep_deleted_blobs  # 避免和 loop 互相 import
+
     units = units or Units()
-    next_sweep = 0.0
+    next_sweep = next_cleanup = 0.0
     import time
 
     while not stopping:
+        if time.monotonic() >= next_cleanup:
+            next_cleanup = time.monotonic() + CLEANUP_SECONDS
+            sweep_deleted_blobs()
         try:
             everyone = time.monotonic() >= next_sweep
             if everyone:

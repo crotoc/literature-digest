@@ -236,6 +236,17 @@ def _resolve_filename(*, work: WorkDTO, original_filename: str, naming_template,
     return f"{stem}{ext}" if stem else original_filename
 
 
+def attachment_folder(work: WorkDTO, attachment: AttachmentDTO, siblings, naming_template) -> str:
+    """网盘上放这个附件的文件夹：命名模板里最后一个 `/` 之前的部分。没配模板就不分层。"""
+    patterns = _as_patterns(naming_template)
+    if patterns is None:
+        return ""
+    is_main = attachment.id == _main_id(siblings)
+    pattern = (patterns.main if is_main else patterns.other) or patterns.main
+    path = render_path(pattern, _naming_record(work), attachment.original_filename)
+    return path.rpartition("/")[0]
+
+
 def _dedupe_filename(filename: str, existing_names: set[str]) -> str:
     if filename not in existing_names:
         return filename

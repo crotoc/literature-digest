@@ -42,6 +42,8 @@ from infra.config import settings
 
 KIND = "storage_target"
 SCHEDULE_KIND = "backup"
+SYNC_SCHEDULE_KIND = "attachment_sync"
+SYNC_CRON = "*/10 * * * *"
 DEFAULT_FOLDER = "ScholarMind"
 DEFAULT_KEEP = 7
 MAX_KEEP = 100
@@ -68,6 +70,7 @@ class Target:
     last_ok: bool | None
     last_message: str | None
     last_at: datetime | None
+    attachments: bool = False         # 账号的附件存到这里（最多一个目标）
 
 
 def generate_passphrase() -> str:
@@ -156,7 +159,7 @@ def _target(db: Session, row: ConnectionDTO) -> Target:
         row.id, row.name, config.get("url", ""), config.get("username", ""), config.get("folder", DEFAULT_FOLDER),
         list(config.get("tiers") or ["settings", "library"]), bool(config.get("include_secrets")),
         int(config.get("keep") or DEFAULT_KEEP), frequency, hour,
-        row.last_check_ok, row.last_check_message, row.last_checked_at)
+        row.last_check_ok, row.last_check_message, row.last_checked_at, bool(config.get("attachments")))
 
 
 def _own(db: Session, account_id: int, target_id: int) -> ConnectionDTO:
@@ -182,6 +185,26 @@ def find_target(db: Session, account_id: int, name: str) -> Target:
         if target.name == name.strip():
             return target
     raise StorageError(f"没有叫「{name}」的存储目标")
+
+
+def attachment_target(db: Session, account_id: int) -> Target | None:
+    return next((t for t in list_targets(db, account_id) if t.attachments), None)
+
+
+def set_attachments(db: Session, account_id: int, target_id: int, on: bool) -> Target:
+    """开/关「附件存到这个网盘」。一个账号只能有一个；关掉不动已经传上去的文件和指针。"""
+    _own(db, account_id, target_id)
+    for row in list_connections(db, account_id=account_id, kind=KIND):
+        wanted = on and row.id == target_id
+        if bool((row.config or {}).get("attachments")) == wanted or (not on and row.id != target_id):
+            continue
+        update_connection(db, row.id, config={**row.config, "attachments": wanted})
+        if wanted:
+            upsert_schedule(db, account_id=account_id, target_kind=SYNC_SCHEDULE_KIND, target_id=row.id,
+                            cron=SYNC_CRON, enabled=True)
+        else:
+            delete_schedule(db, target_kind=SYNC_SCHEDULE_KIND, target_id=row.id)
+    return get_target(db, account_id, target_id)
 
 
 def credentials(db: Session, account_id: int, target_id: int, *, secret_key: str) -> tuple[str, str]:
@@ -283,4 +306,5 @@ def remove_target(db: Session, account_id: int, target_id: int) -> None:
     """删配置和定时；网盘上已经备份的文件不动。"""
     _own(db, account_id, target_id)
     delete_schedule(db, target_kind=SCHEDULE_KIND, target_id=target_id)
+    delete_schedule(db, target_kind=SYNC_SCHEDULE_KIND, target_id=target_id)
     delete_connection(db, target_id)

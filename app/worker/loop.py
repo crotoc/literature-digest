@@ -41,6 +41,7 @@ from dataclasses import dataclass
 
 from sqlalchemy.orm import Session
 
+from app.worker.attachment_job import enqueue_due_syncs
 from app.worker.backup_job import enqueue_due_backups
 from app.worker.intent_pipeline import enqueue_due_intents
 from app.worker.registry import INLINE_JOB_KINDS, Handler, handled_kinds, handler_for
@@ -215,7 +216,7 @@ def fire_due_schedules(db: Session) -> int:
     """
     db.commit()  # 进下一步之前先放锁（§12.2）
     try:
-        jobs = enqueue_due_intents(db) + enqueue_due_backups(db)
+        jobs = enqueue_due_intents(db) + enqueue_due_backups(db) + enqueue_due_syncs(db)
     except Exception:
         db.rollback()
         log.exception("排到期的定时任务时炸了，这一轮跳过")
@@ -297,6 +298,23 @@ def tick(db: Session, *, wid: str, stopping: Stopping | None = None) -> TickResu
     return TickResult(lost=lost, scheduled=scheduled, jobs=ran)
 
 
+#: 多久核对一次记过账要删的附件文件
+CLEANUP_SECONDS = 600
+
+
+def sweep_deleted_blobs() -> None:
+    """真删那些记过账、所有文库都不再用的附件文件。出错只记日志。"""
+    from adapters.storage.local_fs import LocalFsBackend  # 延迟 import：适配器可整个拿掉
+    from app.shell.blob_cleanup import marks_dir, sweep
+
+    try:
+        root = settings().blob_root
+        with SessionFactory() as db:
+            sweep(db, LocalFsBackend(root=root), marks_dir(root))
+    except Exception:
+        log.exception("清理已删除的附件文件出错")
+
+
 def run_forever(*, stopping: Stopping | None = None, idle_seconds: float = IDLE_SLEEP_SECONDS) -> None:
     """常驻循环。systemd 跑的就是它（经 `python -m app.worker`）。
 
@@ -314,7 +332,11 @@ def run_forever(*, stopping: Stopping | None = None, idle_seconds: float = IDLE_
         log.info("worker %s 退出了", wid)
         return
 
+    next_cleanup = 0.0
     while not stopping:
+        if time.monotonic() >= next_cleanup:
+            next_cleanup = time.monotonic() + CLEANUP_SECONDS
+            sweep_deleted_blobs()
         try:
             with SessionFactory() as db:
                 result = tick(db, wid=wid, stopping=stopping)

@@ -1,0 +1,161 @@
+"""附件上网盘：路径按命名模板、重名不覆盖、重跑不重传；删除要等所有文库都不用了。"""
+
+import io
+import os
+import time
+
+import pytest
+
+from app.shell import attachment_sync, blob_cleanup, storage_targets
+from app.worker.attachment_job import enqueue_due_syncs
+from caps.bibformats import Person
+from caps.blobstore import BlobStore
+from caps.remotestore import RemoteUnavailable
+from caps.remotestore.testing import MemoryRemoteStore
+from caps.secrets import derive_key
+from domain.accounts import create_account
+from domain.attachments import delete_attachment, list_attachments_for_work
+from domain.libraries import create_library
+from domain.works import create_work
+from features.uploading import add_naming_template, upload_file
+from infra.db import bind_account, bind_library, new_memory_session_factory, new_routed_memory_factory
+
+LocalFsBackend = pytest.importorskip("adapters.storage.local_fs").LocalFsBackend
+KEY = derive_key("sync-test-instance-secret", salt="sync-salt-1", purpose="connections")
+PDF = b"%PDF-1.4\n%sync test\n%%EOF"
+
+
+@pytest.fixture(params=["single", "routed"])
+def db(request):
+    factory = new_memory_session_factory() if request.param == "single" else new_routed_memory_factory()
+    with factory() as session:
+        yield session
+
+
+@pytest.fixture()
+def drive(monkeypatch):
+    store = MemoryRemoteStore()
+    monkeypatch.setattr(storage_targets, "open_store", lambda url, username, password: store)
+    return store
+
+
+@pytest.fixture()
+def blobs(tmp_path):
+    root = tmp_path / "blobs"
+    raw = LocalFsBackend(root=root)
+    marks = blob_cleanup.marks_dir(root)
+    return BlobStore(blob_cleanup.DeferredDeleteBackend(raw, marks)), raw, marks
+
+
+def _setup(db):
+    account = create_account(db, username="alice", email="a@example.org", password="correct-horse-battery")
+    bind_account(db, account.id)
+    add_naming_template(db, account_id=account.id, name="A",
+                        pattern="[FIRSTAUTHOR:1]/[Authors:1] [year] - [Title]",
+                        other_pattern="[FIRSTAUTHOR:1]/[Authors:1] [year] - [Filename]")
+    target, _ = storage_targets.create_target(
+        db, account.id, name="nas", url="https://dav.example.org", username="u", password="p",
+        folder="scholarMind", tiers={"settings"}, include_secrets=False, keep=1, frequency="", hour=3,
+        passphrase="a-long-enough-passphrase", secret_key=KEY)
+    storage_targets.set_attachments(db, account.id, target.id, True)
+    db.commit()
+    return account, target
+
+
+def _paper(db, account, blobs, library_name="文库", content=PDF):
+    library = create_library(db, owner_account_id=account.id, name=library_name).id
+    bind_library(db, library)
+    work = create_work(db, library_id=library, title="A title", year=2026, authors=(Person(family="Wang"),))
+    upload_file(db, library_id=library, work_id=work.id, filename="x.pdf", content=content, blob_store=blobs[0],
+                naming_template=None)
+    db.commit()
+    return library, work
+
+
+def test_paths_follow_the_template_and_nothing_is_overwritten(db, drive, blobs):
+    account, _target = _setup(db)
+    library, work = _paper(db, account, blobs)
+    drive.files["scholarMind/files/文库/W/x.pdf"] = (b"someone else's file", None)
+    result = attachment_sync.sync(db, account.id, secret_key=KEY, blob_store=blobs[0])
+    assert (result.uploaded, result.done, result.total, result.failed) == (1, 1, 1, 0)
+    bind_library(db, library)
+    [attachment] = list_attachments_for_work(db, work.id)
+    assert attachment.remote_path == "files/文库/W/x (1).pdf"          # 相对路径：根文件夹归网盘设置管
+    assert drive.files[f"scholarMind/{attachment.remote_path}"][0] == PDF and blobs[0].exists(attachment.digest)
+    assert drive.files["scholarMind/files/文库/W/x.pdf"][0] == b"someone else's file"
+    again = attachment_sync.sync(db, account.id, secret_key=KEY, blob_store=blobs[0])
+    assert again.uploaded == 0 and len(drive.files) == 2 and enqueue_due_syncs(db) == []
+
+
+def test_an_identical_file_already_there_is_adopted_and_failures_are_counted(db, drive, blobs, monkeypatch):
+    account, _target = _setup(db)
+    library, work = _paper(db, account, blobs)
+    drive.files["scholarMind/files/文库/W/x.pdf"] = (PDF, None)
+    assert attachment_sync.sync(db, account.id, secret_key=KEY, blob_store=blobs[0]).done == 1
+    assert len(drive.files) == 1
+    _paper(db, account, blobs, "另一个", content=PDF + b"2")
+
+    def broken(path, source):
+        raise RemoteUnavailable("连不上")
+
+    monkeypatch.setattr(drive, "put", broken)
+    assert len(enqueue_due_syncs(db, as_of=None)) in (0, 1)
+    result = attachment_sync.sync(db, account.id, secret_key=KEY, blob_store=blobs[0])
+    assert (result.failed, result.done, result.total, result.error) == (1, 1, 2, "连不上")
+
+
+def test_shared_bytes_survive_until_no_library_uses_them(db, blobs):
+    store, raw, marks = blobs
+    account = create_account(db, username="bob", email="b@example.org", password="correct-horse-battery")
+    bind_account(db, account.id)
+    first = _paper(db, account, blobs, "甲")
+    second = _paper(db, account, blobs, "乙")
+    digests = []
+    for library, work in (first, second):
+        bind_library(db, library)
+        [attachment] = list_attachments_for_work(db, work.id)
+        digests.append(attachment.digest)
+    assert digests[0] == digests[1]
+
+    def drop(library, work):
+        bind_library(db, library)
+        [attachment] = list_attachments_for_work(db, work.id)
+        if delete_attachment(db, attachment.id):          # 只看得见自己这个文库（分库时）
+            store.delete(attachment.digest)
+        db.commit()
+
+    def sweep():
+        for mark in marks.glob("*"):
+            os.utime(mark, (time.time() - 7200,) * 2)
+        return blob_cleanup.sweep(db, raw, marks)
+
+    drop(*first)
+    assert sweep() == 0 and store.exists(digests[0])
+    drop(*second)
+    assert blob_cleanup.sweep(db, raw, marks) == 0 and store.exists(digests[0])      # 宽限期内不删
+    assert sweep() == 1 and not store.exists(digests[0])
+    store.put(io.BytesIO(PDF))
+    assert store.exists(digests[0])
+
+
+def test_moving_the_folder_keeps_pointers_valid_and_verify_restores_missing_files(db, drive, blobs):
+    account, target = _setup(db)
+    library, work = _paper(db, account, blobs)
+    attachment_sync.sync(db, account.id, secret_key=KEY, blob_store=blobs[0])
+    storage_targets.update_target(db, account.id, target.id, folder="moved", tiers={"settings"},
+                                  include_secrets=False, keep=1, frequency="", hour=3, secret_key=KEY)
+    db.commit()
+    [(old, content)] = [(p, v) for p, v in drive.files.items() if "/files/" in p]
+    drive.files[old.replace("scholarMind/", "moved/")] = drive.files.pop(old)       # 用户把整个文件夹搬走
+    moved = attachment_sync.sync(db, account.id, secret_key=KEY, blob_store=blobs[0], verify=True)
+    assert (moved.uploaded, moved.missing, moved.changed) == (0, 0, 0)
+    drive.files.clear()
+    assert attachment_sync.sync(db, account.id, secret_key=KEY, blob_store=blobs[0], verify=True).uploaded == 1
+    [path] = drive.files
+    drive.files[path] = (PDF + b"annotated", None)                                  # 在网盘上批注过：不覆盖
+    again = attachment_sync.sync(db, account.id, secret_key=KEY, blob_store=blobs[0], verify=True)
+    assert (again.uploaded, again.changed) == (0, 1) and drive.files[path][0].endswith(b"annotated")
+
+
+def test_characters_that_proxies_reject_never_reach_the_drive():
+    assert attachment_sync.drive_safe("files/a#1/50% off; yes.pdf") == "files/aNo.1/50 pct off, yes.pdf"

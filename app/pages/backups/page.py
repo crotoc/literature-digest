@@ -10,12 +10,13 @@ from datetime import UTC, datetime, timedelta
 from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 
+from app.shell import attachment_sync, storage_targets
 from app.shell import backups as service
-from app.shell import storage_targets
 from app.shell.deps import current_account, db
 from app.shell.migration import AccountScopeError, MigrationError
 from app.shell.settings_tabs import menu_context
 from app.shell.templating import templates
+from app.worker.attachment_job import JOB_KIND_ATTACHMENT_SYNC, enqueue_attachment_sync
 from app.worker.backup_job import (
     JOB_KIND_LOCAL_BACKUP,
     JOB_KIND_REMOTE_BACKUP,
@@ -64,6 +65,20 @@ def _records_context(session, account: AccountDTO) -> dict:
             "fresh_records": fresh, "tasks_active": active}
 
 
+def _attachment_status(session, account: AccountDTO) -> dict | None:
+    """存附件的那个网盘传到哪了。没指定就 None。"""
+    target = storage_targets.attachment_target(session, account.id)
+    if target is None:
+        return None
+    done, total = attachment_sync.status(session, account.id)
+    jobs = list_jobs(session, account_id=account.id, kind=JOB_KIND_ATTACHMENT_SYNC)
+    last = max(jobs, key=lambda j: j.id, default=None)
+    return {"done": done, "total": total, "running": bool(last and last.status in ("queued", "running")),
+            "error": (last.counts or {}).get("error", "") if last else "",
+            "missing": (last.counts or {}).get("missing", 0) if last else 0,
+            "changed": (last.counts or {}).get("changed", 0) if last else 0}
+
+
 def _render(request: Request, session, account: AccountDTO, **extra) -> HTMLResponse:
     context = {
         **menu_context("backups"), **_records_context(session, account),
@@ -72,6 +87,7 @@ def _render(request: Request, session, account: AccountDTO, **extra) -> HTMLResp
         "preview": None, "retry_token": "", "imported_parts": set(),
         "large_upload_bytes": service.LARGE_UPLOAD_BYTES, "free_bytes": service.free_bytes(),
         "targets": storage_targets.list_targets(session, account.id), "new_target": None,
+        "attachment_status": _attachment_status(session, account),
         "frequencies": storage_targets.FREQUENCIES, "default_folder": storage_targets.DEFAULT_FOLDER,
         "default_keep": storage_targets.DEFAULT_KEEP,
     }
@@ -281,6 +297,24 @@ def run_target_route(
         return {"message": "已排队，进度看下面的备份记录。"}
 
     return _target_action(request, session, account, run)
+
+
+@router.post("/backups/targets/{target_id}/attachments", response_class=HTMLResponse)
+def attachments_target_route(
+    request: Request, target_id: int, on: str = Form(""),
+    account: AccountDTO | None = Depends(current_account), session=Depends(db),
+):
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+
+    def toggle():
+        target = storage_targets.set_attachments(session, account.id, target_id, bool(on))
+        if not on:
+            return {"message": "已停止往网盘传附件。已经传上去的文件不动。"}
+        enqueue_attachment_sync(session, account_id=account.id, verify=True)
+        return {"message": f"附件会存到「{target.name}」，已开始传。服务器上的副本暂时保留。"}
+
+    return _target_action(request, session, account, toggle)
 
 
 @router.post("/backups/targets/{target_id}/delete", response_class=HTMLResponse)

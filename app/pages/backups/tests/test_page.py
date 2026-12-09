@@ -279,3 +279,19 @@ def test_backup_runs_in_the_background_and_the_job_forgets_the_passphrase(client
         assert "sealed_passphrase" not in job.payload
     client.cookies.clear()
     assert client.get("/backups/records").status_code == 401
+
+
+def test_turning_on_attachments_for_a_drive_queues_a_sync(client, monkeypatch):
+    from app.shell import storage_targets
+    from caps.remotestore.testing import MemoryRemoteStore
+
+    drive = MemoryRemoteStore()
+    monkeypatch.setattr(storage_targets, "open_store", lambda url, username, password: drive)
+    _register(client, "alice")
+    client.post("/backups/targets", data={
+        "name": "nas", "url": "https://dav.example.org", "folder": "s", "tiers": ["settings"], "keep": "3"})
+    assert "附件也存到这个网盘" in client.get("/backups").text
+    on = client.post("/backups/targets/1/attachments", data={"on": "1"}).text
+    assert "附件存在这里" in on and "网盘上 0 / 0 个" in on and "副本暂时保留" in on
+    off = client.post("/backups/targets/1/attachments", data={}).text
+    assert "已停止往网盘传附件" in off and "附件存在这里" not in off

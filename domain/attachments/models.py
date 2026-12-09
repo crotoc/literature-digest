@@ -46,4 +46,8 @@ class Attachment(Base):
     size: Mapped[int] = mapped_column()
     content_type: Mapped[str | None] = mapped_column(String(128))
 
+    #: 网盘上的副本：**相对**文库所有者「存附件的网盘」根文件夹的路径。空 = 只在服务器上。
+    #: 不存网盘编号和根文件夹：换服务器、搬文件夹、换网盘都只改网盘设置，指针不用动。
+    remote_path: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+
     created_at: Mapped[datetime] = mapped_column(insert_default=_utcnow)

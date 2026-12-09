@@ -56,8 +56,10 @@ def blob_store() -> BlobStore:
     global _blob_store
     if _blob_store is None:
         from adapters.storage.local_fs import LocalFsBackend
-
-        _blob_store = BlobStore(LocalFsBackend(root=settings().blob_root))
+        from app.shell.blob_cleanup import DeferredDeleteBackend, marks_dir
+        root = settings().blob_root
+        # 删除只记账：别的文库可能还在用同一个文件，见 blob_cleanup
+        _blob_store = BlobStore(DeferredDeleteBackend(LocalFsBackend(root=root), marks_dir(root)))
     return _blob_store
 
 
