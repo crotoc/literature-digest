@@ -3,7 +3,7 @@
 
 页面看不到远程浏览器里的焦点，所以这里经 Chrome 的调试端口（9222）轮询当前页的焦点元素：
 进了一个文字输入框（不含密码框）就把 `LDFOCUS:<序号>:<框里现有内容>` 写进 X 的 PRIMARY 选区，x11vnc 会把它
-当剪贴板送到页面，`cjk-input.js` 认到这个串就弹框。同一个输入框只通知一次。
+当剪贴板送到页面，`cjk-input.js` 认到这个串就弹框。同一个输入框进入时通知一次；之后它的内容变了，再发 `LDVAL:` 让页面里的框跟着变。
 """
 
 from __future__ import annotations
@@ -68,10 +68,11 @@ def probe(conn) -> tuple[str, str | None]:
             return found["id"], (value if len(value) <= MAX_CHARS else None)
 
 
-def notify(count: int, value: str | None) -> None:
-    """`LDFOCUS:<序号>:<输入框当前内容的 base64>`；内容没法带就是 `-`。"""
-    body = "-" if value is None else base64.b64encode(value.encode()).decode("ascii")
-    subprocess.run(["xclip", "-i", "-selection", "primary"], input=f"LDFOCUS:{time.time_ns()}-{count}:{body}".encode(),
+def notify(kind: str, count: int, value: str | None) -> None:
+    """`LDFOCUS:`（进了新输入框）或 `LDVAL:`（同一个输入框里内容变了）`<序号>:<当前内容的 base64>`；
+    内容没法带就是 `-`，空内容也是 `-`。"""
+    body = "-" if not value else base64.b64encode(value.encode()).decode("ascii")
+    subprocess.run(["xclip", "-i", "-selection", "primary"], input=f"{kind}:{time.time_ns()}-{count}:{body}".encode(),
                    timeout=2,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 
@@ -79,6 +80,7 @@ def notify(count: int, value: str | None) -> None:
 def main() -> None:
     conns: dict[str, websocket.WebSocket] = {}
     seen = ""                      # 上一次通知过的 页面:输入框
+    seen_value: str | None = None  # 以及当时看到的内容
     count = 0
     while True:
         time.sleep(INTERVAL)
@@ -102,8 +104,12 @@ def main() -> None:
                 break
         if current and current != seen:
             count += 1
-            notify(count, content)
+            notify("LDFOCUS", count, content)
+        elif current and content is not None and content != seen_value:
+            count += 1
+            notify("LDVAL", count, content)
         seen = current
+        seen_value = content
 
 
 if __name__ == "__main__":

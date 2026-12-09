@@ -1,6 +1,12 @@
-// noVNC 页面上的「中文输入」框。在**你自己电脑**上用自己的输入法打字，回车送进远程桌面
-// （粘贴到远程当前光标处）。要先在远程画面里点一下目标输入框。配套 cjk_paste.py。
+// noVNC 页面上的「中文输入」框，两种用法：
+//  1. 远程浏览器里光标进了文字输入框 → 自动弹出，框里是那个输入框现有的内容，两边**实时同步**：
+//     你在框里改（语音、键盘都行），停顿一下远程输入框就跟着变；在远程里直接敲字，框里也跟着变。
+//     回车 = 立刻同步并收起，键盘交还远程画面（要提交表单，再在远程里按回车）。
+//  2. 手动点右下角按钮打开 → 打字或粘贴，回车把整段粘贴到远程当前光标处。
+// 配套 cjk_focus.py（报告焦点和内容）、cjk_paste.py（把框里的内容写回远程）。
 import UI from "./ui.js";
+
+const SYNC_DELAY_MS = 600;     // 停手这么久才同步，免得边说边改时远程输入框乱跳
 
 const toggle = document.createElement("button");
 toggle.type = "button";
@@ -27,17 +33,26 @@ auto.append(autoBox, " 光标一进输入框就自动弹出（Esc 收起并回�
 panel.append(box, note, auto);
 document.body.append(panel, toggle);
 
+// 框里的内容是否和远程输入框实时同步（自动弹出时是；手动打开时不是）
+let mirrored = false;
+let lastSent = "";             // 最近一次和远程对上的内容
+let timer = null;
+let composing = false;         // 输入法正在组字时不同步
+
 function show() {
     panel.style.display = "block";
     box.focus();
 }
 
 function hide() {
+    flush();
     panel.style.display = "none";
     if (UI.rfb) UI.rfb.focus();   // 键盘交还远程画面
 }
 
-toggle.addEventListener("click", () => (panel.style.display === "none" ? show() : hide()));
+toggle.addEventListener("click", () => {
+    if (panel.style.display === "none") { mirrored = false; note.textContent = ""; show(); } else hide();
+});
 
 // 框里没字时转给远程的按键（X11 keysym）
 const FORWARD_KEYS = {
@@ -45,48 +60,52 @@ const FORWARD_KEYS = {
     ArrowUp: 0xff52, ArrowDown: 0xff54, Home: 0xff50, End: 0xff57,
 };
 
-// 弹出时带进来的远程输入框原有内容；null = 框里本来没字（或太长没带），发送时只是粘贴
-let original = null;
-
-function clearRemote() {
-    const rfb = UI.rfb;
-    rfb.sendKey(0xffe3, "ControlLeft", true);
-    rfb.sendKey(0x61, "KeyA", true);
-    rfb.sendKey(0x61, "KeyA", false);
-    rfb.sendKey(0xffe3, "ControlLeft", false);
-    rfb.sendKey(0xff08);
-}
-
 let seq = 0;
-function send() {
-    const text = box.value;
-    if (!UI.rfb) { note.textContent = "还没连上远程桌面"; return; }
-    if (original !== null && text === original) { box.value = ""; original = null; if (autoBox.checked) hide(); return; }
-    if (original !== null && !text) {          // 把原有内容删光了
-        clearRemote();
-        box.value = ""; original = null;
-        note.textContent = "已清空远程输入框";
-        if (autoBox.checked) hide();
-        return;
-    }
-    if (!text) return;
+// 走剪贴板送一段文字给容器里的 cjk_paste.py；replace=true 是「替换远程输入框的全部内容」
+function transmit(text, replace) {
     const bytes = new TextEncoder().encode(text);
     let binary = "";
     for (const b of bytes) binary += String.fromCharCode(b);
     seq += 1;
-    const mode = original !== null ? "R" : "";   // R = 替换远程输入框里的全部内容
-    UI.rfb.clipboardPasteFrom(`LDCJK:${mode}${Date.now()}-${seq}:${btoa(binary)}`);
+    const body = text ? btoa(binary) : "-";
+    UI.rfb.clipboardPasteFrom(`LDCJK:${replace ? "R" : ""}${Date.now()}-${seq}:${body}`);
+}
+
+function flush() {
+    clearTimeout(timer);
+    timer = null;
+    if (!mirrored || !UI.rfb || box.value === lastSent) return;
+    lastSent = box.value;
+    transmit(box.value, true);
+    note.textContent = "已同步到远程输入框";
+}
+
+function schedule() {
+    if (!mirrored || composing) return;
+    clearTimeout(timer);
+    timer = setTimeout(flush, SYNC_DELAY_MS);
+}
+
+// 手动打开时的老用法：整段粘贴到远程光标处
+function paste() {
+    const text = box.value;
+    if (!text) return;
+    if (!UI.rfb) { note.textContent = "还没连上远程桌面"; return; }
+    transmit(text, false);
     box.value = "";
-    original = null;
     note.textContent = `已发送 ${[...text].length} 个字`;
     if (autoBox.checked) hide();
 }
+
+box.addEventListener("input", schedule);
+box.addEventListener("compositionstart", () => { composing = true; });
+box.addEventListener("compositionend", () => { composing = false; schedule(); });
 
 for (const type of ["keydown", "keyup", "keypress"]) {
     box.addEventListener(type, (event) => {
         event.stopPropagation();   // 别让 noVNC 把这里的按键也送到远程
         if (type === "keydown" && event.key === "Escape") hide();
-        // 框里是空的时候，删除键和方向键直接作用到远程（删掉刚送进去的字、挪光标）
+        // 框里是空的时候，删除键和方向键直接作用到远程（挪光标、删字）
         const forwarded = FORWARD_KEYS[event.key];
         if (type === "keydown" && forwarded && !box.value && UI.rfb && !event.isComposing) {
             event.preventDefault();
@@ -94,33 +113,44 @@ for (const type of ["keydown", "keyup", "keypress"]) {
         }
         if (type === "keydown" && event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
             event.preventDefault();
-            if (event.ctrlKey || event.metaKey || event.shiftKey) box.setRangeText("\n", box.selectionStart, box.selectionEnd, "end");
-            else send();                // 回车发送；Ctrl/⌘/Shift+回车换行
+            if (event.ctrlKey || event.metaKey || event.shiftKey) {
+                box.setRangeText("\n", box.selectionStart, box.selectionEnd, "end");   // 回车发送；Ctrl/⌘/Shift+回车换行
+                schedule();
+            } else if (mirrored) hide();     // 内容早就同步了，回车只是收起
+            else paste();
         }
     });
 }
 
-// 反方向：远程复制出来的中文是 UTF-8 字节被当成单字节读的，这里改回来
+function decode(body) {
+    if (body === "-" || !body) return "";
+    return new TextDecoder().decode(Uint8Array.from(atob(body), (c) => c.charCodeAt(0)));
+}
+
+// 远程那边的消息走剪贴板过来。另外：远程复制出来的中文是 UTF-8 字节被当成单字节读的，这里改回来
 let hooked = null;
 setInterval(() => {
     if (!UI.rfb || UI.rfb === hooked) return;
     hooked = UI.rfb;
     hooked.addEventListener("clipboard", (event) => {
         const raw = event.detail.text;
-        if (raw.startsWith("LDFOCUS:")) {      // 远程浏览器里光标进了输入框
+        if (raw.startsWith("LDFOCUS:")) {      // 远程浏览器里光标进了输入框：带入现有内容并开始同步
             if (!autoBox.checked) return;
-            const body = raw.split(":", 3)[2] || "-";
-            original = null;
-            box.value = "";
-            if (body !== "-") {                 // 把远程输入框里现有的内容带进来，方便改
-                try {
-                    const text = new TextDecoder().decode(Uint8Array.from(atob(body), (c) => c.charCodeAt(0)));
-                    if (text) { box.value = text; original = text; }
-                } catch (e) { /* 内容没带过来：当作空框 */ }
-            }
-            note.textContent = original !== null ? "已带入输入框里现有的内容，改完回车会替换整段" : "";
+            try { box.value = decode(raw.split(":", 3)[2]); } catch (e) { box.value = ""; }
+            mirrored = true;
+            lastSent = box.value;
+            clearTimeout(timer);
+            note.textContent = box.value ? "已带入输入框里现有的内容；改动会实时同步" : "改动会实时同步到远程输入框";
             show();
             box.setSelectionRange(box.value.length, box.value.length);
+            return;
+        }
+        if (raw.startsWith("LDVAL:")) {        // 远程输入框的内容变了（在远程里直接敲字）
+            if (!mirrored || document.activeElement === box) return;    // 你正在框里改，以框为准
+            try {
+                const text = decode(raw.split(":", 3)[2]);
+                if (text !== box.value) { box.value = text; lastSent = text; }
+            } catch (e) { /* 没带过来：下次再同步 */ }
             return;
         }
         if ([...raw].some((c) => c.charCodeAt(0) > 255)) return;
