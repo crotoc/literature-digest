@@ -2116,3 +2116,23 @@ def test_sidebar_draws_fifty_tags_and_finds_the_rest_by_search():
     assert [f.name for f in sidebar_view(side, q="bra")["sidebar_folders"]] == ["Brain"]    # 子文件夹也搜得到
     assert [f.name for f in first["sidebar_folders"]] == ["Aging"]
 
+
+
+def test_download_when_server_copy_is_gone_and_no_drive_says_why(client):
+    """服务器上的字节没了、又没有可取回的网盘：给一句人话的 404，不是 500。"""
+    from app.shell.deps import blob_store
+    from caps.blobstore import key_for
+
+    _register(client, username="gone6", email="gone6@example.org")
+    work_id = _import_sample(client)
+    library_url = str(client.get("/library").url).replace("http://testserver", "")
+    upload = client.post(f"{library_url}works/{work_id}/attachments/upload",
+                         files={"file": ("notes.txt", b"hello attachment", "text/plain")})
+    attachment_id = re.search(r"attachments/(\d+)/download", upload.text).group(1)
+    store = client.app.dependency_overrides.get(blob_store, blob_store)()
+    store._backend.delete(key_for(__import__("hashlib").sha256(b"hello attachment").hexdigest()))
+
+    response = client.get(f"{library_url}works/{work_id}/attachments/{attachment_id}/download")
+
+    assert response.status_code == 404
+    assert "网盘" in response.text

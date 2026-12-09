@@ -28,6 +28,8 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, Response
 
+from app.shell.attachment_fetch import AttachmentUnavailable, ensure_local, ensure_works_local
+from app.shell.backups import default_paths
 from app.shell.deps import blob_store, db
 from app.shell.files import blob_response
 from app.shell.templating import templates
@@ -40,6 +42,7 @@ from features.exporting import (
 from features.pdf_reading import VIEWABLE_CONTENT_TYPES
 from features.sharing import MAX_ZIP_BYTES, attachment_in_share, open_share, zip_total_bytes
 from features.uploading import download_attachment
+from infra.db import bind_account, bind_library
 
 router = APIRouter()
 
@@ -79,7 +82,16 @@ def shared_attachment(
     allowed = attachment_in_share(session, token=token, attachment_id=attachment_id)
     if allowed is None:
         raise HTTPException(status_code=404, detail="这个附件不在这条分享链接里")
-    _, attachment = allowed
+    share, attachment = allowed
+
+    # 字节不在服务器上时，用分享者自己的网盘取回来（取完再切回文库库）
+    try:
+        bind_account(session, share.account_id)
+        ensure_local(session, share.account_id, attachment, blob_store=store, secret_key=default_paths().secret_key)
+    except AttachmentUnavailable as error:
+        raise HTTPException(status_code=404, detail=str(error)) from None
+    finally:
+        bind_library(session, share.library_id)
 
     _, stream = download_attachment(session, attachment_id, blob_store=store)
     response = blob_response(
@@ -131,6 +143,14 @@ def shared_export(
                 detail=f"附件一共 {total // (1024 * 1024)} MB，超过打包上限，"
                 f"请在页面上单独下载需要的那几份",
             )
+        try:
+            bind_account(session, view.share.account_id)
+            ensure_works_local(session, view.share.account_id, work_ids, blob_store=store,
+                               secret_key=default_paths().secret_key)
+        except AttachmentUnavailable as error:
+            raise HTTPException(status_code=404, detail=f"打包失败：{error}") from None
+        finally:
+            bind_library(session, view.share.library_id)
         body = export_with_attachments_zip(
             session,
             library_id=view.share.library_id,

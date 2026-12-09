@@ -11,6 +11,8 @@ from fastapi.responses import PlainTextResponse, RedirectResponse, Response
 
 from app.pages.library.guards import _require_library, _require_work_in_library
 from app.pages.library.state import ListState, _back_to_list_with_error, list_state
+from app.shell.attachment_fetch import AttachmentUnavailable, ensure_works_local
+from app.shell.backups import default_paths
 from app.shell.deps import blob_store, current_account, db
 from caps.bibformats import SUPPORTED_FORMATS
 from domain.accounts import AccountDTO
@@ -66,6 +68,10 @@ def export_library_route(
         # 平级打进一个 ZIP，不是"Zotero RIS 含附件相对路径关联"（那个
         # 需要 Record 多一个专用字段约定，见 features/exporting 的
         # README 刻意裁剪范围）。
+        try:
+            ensure_works_local(session, account.id, work_ids, blob_store=store, secret_key=default_paths().secret_key)
+        except AttachmentUnavailable as error:
+            raise HTTPException(status_code=404, detail=f"导出失败：{error}") from None
         zip_body = export_with_attachments_zip(
             session, library_id=library_id, work_ids=work_ids, format=format, blob_store=store
         )
@@ -140,6 +146,10 @@ def export_selection_route(
         )
 
     if with_attachments:
+        try:
+            ensure_works_local(session, account.id, work_ids, blob_store=store, secret_key=default_paths().secret_key)
+        except AttachmentUnavailable as error:
+            raise HTTPException(status_code=404, detail=f"导出失败：{error}") from None
         zip_body = export_with_attachments_zip(
             session, library_id=library_id, work_ids=work_ids, format=format, blob_store=store
         )

@@ -16,6 +16,8 @@ from app.pages.library.guards import (
     _require_work_in_library,
 )
 from app.pages.library.state import ListState, _back_to_list, _back_to_list_with_error, list_state
+from app.shell.attachment_fetch import AttachmentUnavailable, ensure_local
+from app.shell.backups import default_paths
 from app.shell.deps import blob_store, current_account, db
 from app.shell.files import blob_response
 from domain.accounts import AccountDTO
@@ -33,6 +35,14 @@ from features.uploading import (
 )
 
 router = APIRouter()
+
+
+def _fetch_or_404(session, account, attachment, store) -> None:
+    """服务器上没有这个附件的字节时，先从网盘取回来；取不回来给用户一句人话。"""
+    try:
+        ensure_local(session, account.id, attachment, blob_store=store, secret_key=default_paths().secret_key)
+    except AttachmentUnavailable as error:
+        raise HTTPException(status_code=404, detail=str(error)) from None
 
 
 @router.post("/l/{slug_and_id}/works/{work_id}/attachments/upload")
@@ -143,6 +153,7 @@ def download_attachment_route(
     _require_work_in_library(session, library_id, work_id)
     attachment = _require_attachment_in_library(session, library_id, attachment_id)
 
+    _fetch_or_404(session, account, attachment, store)
     _, stream = download_attachment(session, attachment_id, blob_store=store)
     # 分块 + Content-Length + Range 全在 `app/shell/files.blob_response` 里，
     # 别退回 `StreamingResponse(stream)`——那样会按"行"迭代二进制文件，
@@ -212,6 +223,7 @@ def view_attachment_route(
     _require_work_in_library(session, library_id, work_id)
     attachment = _require_attachment_in_library(session, library_id, attachment_id)
 
+    _fetch_or_404(session, account, attachment, store)
     try:
         _, stream = open_for_view(session, attachment_id, blob_store=store)
     except NotViewable:
