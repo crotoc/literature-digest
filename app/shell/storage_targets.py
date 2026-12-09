@@ -73,7 +73,8 @@ class Target:
     attachments: bool = False         # 账号的附件存到这里（最多一个目标）
     attachment_folder: str = ""       # 附件放的文件夹，和备份文件夹各是各的
     attachment_from: str = ""         # 附件文件夹改过、旧位置的文件还没搬时，旧位置在哪
-    attachment_evict: bool = False    # 附件传到网盘、核对过之后，服务器上不留副本
+    attachment_evict: bool = False    # 附件传到网盘、核对过之后，服务器上只留一个有上限的缓存
+    attachment_cache_mb: int = 1024   # 缓存上限（MB）；0 表示一传好就删
 
 
 def generate_passphrase() -> str:
@@ -151,6 +152,9 @@ def _set_schedule(db: Session, account_id: int, target_id: int, frequency: str, 
                     cron=cron, enabled=True)
 
 
+DEFAULT_CACHE_MB = 1024
+
+
 def attachment_root(config: dict) -> str:
     """附件文件夹。没单独设过的沿用旧规则：备份文件夹下的 `files`（早期传上去的文件就在那里）。"""
     return config.get("attachment_folder") or f"{config.get('folder', DEFAULT_FOLDER)}/files"
@@ -168,7 +172,8 @@ def _target(db: Session, row: ConnectionDTO) -> Target:
         list(config.get("tiers") or ["settings", "library"]), bool(config.get("include_secrets")),
         int(config.get("keep") or DEFAULT_KEEP), frequency, hour,
         row.last_check_ok, row.last_check_message, row.last_checked_at, bool(config.get("attachments")),
-        attachment_root(config), str(config.get("attachment_from") or ""), bool(config.get("attachment_evict")))
+        attachment_root(config), str(config.get("attachment_from") or ""), bool(config.get("attachment_evict")),
+        int(config.get("attachment_cache_mb", DEFAULT_CACHE_MB)))
 
 
 def _own(db: Session, account_id: int, target_id: int) -> ConnectionDTO:
@@ -216,10 +221,15 @@ def set_attachments(db: Session, account_id: int, target_id: int, on: bool) -> T
     return get_target(db, account_id, target_id)
 
 
-def set_attachment_evict(db: Session, account_id: int, target_id: int, on: bool) -> Target:
-    """开/关「附件传上网盘后，服务器上不留副本」。只是个开关，不立刻删任何东西。"""
+def set_attachment_evict(db: Session, account_id: int, target_id: int, on: bool, cache_mb: int | None = None) -> Target:
+    """开/关「附件传上网盘后，服务器只留有上限的缓存」，并设缓存上限。只改设置，不立刻删任何东西。"""
     row = _own(db, account_id, target_id)
-    update_connection(db, target_id, config={**row.config, "attachment_evict": bool(on)})
+    if cache_mb is not None and cache_mb < 0:
+        raise StorageError("缓存上限不能是负数")
+    config = {**row.config, "attachment_evict": bool(on)}
+    if cache_mb is not None:
+        config["attachment_cache_mb"] = int(cache_mb)
+    update_connection(db, target_id, config=config)
     return get_target(db, account_id, target_id)
 
 

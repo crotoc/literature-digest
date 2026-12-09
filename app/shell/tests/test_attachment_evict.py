@@ -8,9 +8,9 @@ from domain.accounts import create_account
 from infra.db import bind_account, bind_library
 
 
-def _on(db, account):
+def _on(db, account, cache_mb=0):
     [target] = storage_targets.list_targets(db, account.id)
-    storage_targets.set_attachment_evict(db, account.id, target.id, True)
+    storage_targets.set_attachment_evict(db, account.id, target.id, True, cache_mb)
     db.commit()
 
 
@@ -81,3 +81,40 @@ def test_another_account_without_the_switch_keeps_the_file(db, drive, blobs):
     db.commit()
     result = attachment_evict.evict(db, account.id, blob_store=blobs[0])
     assert result.freed == 0
+
+
+def test_cache_keeps_the_most_recently_used_within_the_limit(db, drive, blobs):
+    import os
+    account, _ = _setup(db)
+    libs = []
+    for i, name in enumerate(("甲", "乙", "丙")):
+        libs.append(_paper(db, account, blobs, name, content=PDF + bytes([i]) * 600_000)[0])
+    attachment_sync.sync(db, account.id, secret_key=KEY, blob_store=blobs[0])
+    digests = [next(iter(_digests(db, lib))) for lib in libs]
+    for age, digest in enumerate(digests):                 # 甲最旧，丙最新
+        path = blobs[1]._root / key_for(digest)
+        os.utime(path, (1000 + age, 1000 + age))
+    _on(db, account, cache_mb=0)
+    [target] = storage_targets.list_targets(db, account.id)
+    # 每个约 0.6 MB，上限 1 MB：只够留最近用过的那一个
+    from domain.connections import get_connection, update_connection
+    row = get_connection(db, target.id)
+    update_connection(db, target.id, config={**row.config, "attachment_cache_mb": 1})
+    db.commit()
+    result = attachment_evict.evict(db, account.id, blob_store=blobs[0])
+    assert result.freed == 2
+    assert blobs[0].exists(digests[2]) and not blobs[0].exists(digests[0]) and not blobs[0].exists(digests[1])
+
+
+def test_opening_a_cached_file_marks_it_recently_used(db, drive, blobs):
+    import os
+    account, _ = _setup(db)
+    library, _w = _paper(db, account, blobs)
+    attachment_sync.sync(db, account.id, secret_key=KEY, blob_store=blobs[0])
+    [digest] = _digests(db, library)
+    path = blobs[1]._root / key_for(digest)
+    os.utime(path, (1000, 1000))
+    from domain.attachments import list_attachments_for_library
+    [attachment] = list_attachments_for_library(db, library_id=library)
+    attachment_fetch.ensure_local(db, account.id, attachment, blob_store=blobs[0], secret_key=KEY)
+    assert blobs[0].last_used(digest) > 1000

@@ -89,3 +89,16 @@ def test_other_accounts_cannot_touch_my_drive(client, drive):
     _register(client, "bob")
     assert "找不到这个存储目标" in client.post("/drives/1/delete").text
     assert "找不到这个存储目标" in client.post("/drives/1/attachments", data={"on": "1"}).text
+
+
+def test_cache_setting_is_saved_and_validated(client, drive):
+    _register(client, "alice")
+    client.post("/drives", data=ADD)
+    client.post("/drives/1/attachments", data={"on": "1"})
+    page = client.post("/drives/1/evict", data={"on": "1", "cache_mb": "2048"})
+    assert "已保存" in page.text
+    target = _target(client)
+    assert (target.attachment_evict, target.attachment_cache_mb) == (True, 2048)
+    assert "整数" in client.post("/drives/1/evict", data={"on": "1", "cache_mb": "abc"}).text
+    client.post("/drives/1/evict", data={})
+    assert _target(client).attachment_evict is False

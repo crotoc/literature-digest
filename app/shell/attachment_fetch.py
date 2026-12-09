@@ -45,6 +45,7 @@ class _IterStream:
 def ensure_local(db: Session, account_id: int, attachment: AttachmentDTO, *, blob_store, secret_key: str) -> bool:
     """保证附件的字节在服务器上。返回 True 表示这次是从网盘取回来的。"""
     if blob_store.exists(attachment.digest):
+        blob_store.touch(attachment.digest)          # 记一笔「刚用过」，缓存清理按它排
         return False
     target = storage_targets.attachment_target(db, account_id)
     if not attachment.remote_path or target is None:
@@ -60,6 +61,10 @@ def ensure_local(db: Session, account_id: int, attachment: AttachmentDTO, *, blo
     except BlobStoreError:
         raise AttachmentUnavailable("网盘上的文件和记录的内容对不上，没有使用") from None
     log.info("附件 %s 从网盘取回：%s", attachment.id, path)
+    if target.attachment_evict:
+        # 取回的文件进了缓存，排一次同步让缓存超上限时清理（函数内导入：shell 不在加载时依赖 worker）
+        from app.worker.attachment_job import enqueue_attachment_sync
+        enqueue_attachment_sync(db, account_id=account_id)
     return True
 
 

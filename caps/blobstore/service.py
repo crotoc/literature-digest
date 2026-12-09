@@ -255,6 +255,17 @@ class BlobStore:
         """
         return self._backend.delete(key_for(digest))
 
+    def last_used(self, digest: str) -> float:
+        """最近一次用到的时间（后端不记就当最旧 0）。给本地缓存按「最久没用」清理用。"""
+        mtime = getattr(self._backend, "mtime", None)
+        return (mtime(key_for(digest)) or 0.0) if mtime else 0.0
+
+    def touch(self, digest: str) -> None:
+        """记一笔「刚用过」。后端不支持就什么都不做。"""
+        touch = getattr(self._backend, "touch", None)
+        if touch:
+            touch(key_for(digest))
+
     def evict(self, digest: str) -> bool:
         """立刻从本地删掉这份内容，**绕过**后端可能有的「先记账、过后再核对」。
 

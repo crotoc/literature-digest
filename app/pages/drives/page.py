@@ -161,18 +161,21 @@ def attachments_drive_route(
 
 @router.post("/drives/{target_id}/evict", response_class=HTMLResponse)
 def evict_drive_route(
-    request: Request, target_id: int, on: str = Form(""),
+    request: Request, target_id: int, on: str = Form(""), cache_mb: str = Form(""),
     account: AccountDTO | None = Depends(current_account), session=Depends(db),
 ):
     if account is None:
         return RedirectResponse("/login", status_code=303)
 
     def toggle():
-        storage_targets.set_attachment_evict(session, account.id, target_id, bool(on))
+        if cache_mb.strip() and not cache_mb.strip().isdigit():
+            raise storage_targets.StorageError("缓存上限要填一个整数（MB）")
+        storage_targets.set_attachment_evict(
+            session, account.id, target_id, bool(on), int(cache_mb) if cache_mb.strip() else None)
         if not on:
             return {"message": "已关闭。之后传上去的附件会继续留在服务器上；已经删掉的副本打开时会从网盘取回。"}
         enqueue_attachment_sync(session, account_id=account.id)
-        return {"message": "已开启。稍后后台会删掉已经安全传到网盘的附件副本。"}
+        return {"message": "已保存。稍后后台会把超出缓存上限的、已经安全传到网盘的附件副本删掉。"}
 
     return _act(request, session, account, toggle)
 

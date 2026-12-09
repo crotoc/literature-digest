@@ -68,6 +68,19 @@ class LocalFsBackend:
         except FileNotFoundError:
             return None
 
+    def mtime(self, key: str) -> float | None:
+        """最近一次用到的时间（写入或 `touch`）。"""
+        try:
+            return (self._root / key).stat().st_mtime
+        except FileNotFoundError:
+            return None
+
+    def touch(self, key: str) -> None:
+        try:
+            os.utime(self._root / key)
+        except FileNotFoundError:
+            pass
+
     def delete(self, key: str) -> bool:
         try:
             (self._root / key).unlink()

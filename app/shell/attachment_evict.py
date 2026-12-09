@@ -7,6 +7,9 @@
 2. 那个账号的附件网盘开着「不在服务器留副本」。
 
 有一个文库查不了就整轮放弃，什么都不删。删掉之后读取走 `attachment_fetch` 从网盘取回。
+
+满足条件的文件里，最近用过的留在服务器上当缓存，直到占满设置的上限（0 就是一传好就删），
+超出的按最久没用的先删。「用过」= 写入或被打开过（`attachment_fetch` 每次命中都记一笔）。
 """
 
 from __future__ import annotations
@@ -29,7 +32,7 @@ log = logging.getLogger(__name__)
 class EvictResult:
     freed: int = 0          # 删掉了几个文件
     freed_bytes: int = 0
-    kept: int = 0           # 还有别处没传好 / 没开开关，先留着
+    kept: int = 0           # 留在服务器上的（别处没传好 / 没开开关 / 在缓存额度内）
 
 
 def _allows(db: Session, account_id: int, cache: dict[int, bool]) -> bool:
@@ -65,11 +68,19 @@ def evict(db: Session, account_id: int, *, blob_store) -> EvictResult:
                 if not attachment.remote_path or not _allows(db, owner_id, allowed):
                     safe.discard(attachment.digest)
                 bind_library(db, library.id)
+    # 缓存：安全可删的里面，最近用过的留着，直到占满上限；剩下的删
+    budget = target.attachment_cache_mb * 1024 * 1024
+    kept_bytes = 0
+    for digest in sorted(safe, key=blob_store.last_used, reverse=True):
+        size = candidates[digest] or 0
+        if kept_bytes + size <= budget:
+            kept_bytes += size
+            safe.discard(digest)
     for digest in safe:
         if blob_store.evict(digest):
             result.freed += 1
             result.freed_bytes += candidates[digest] or 0
-    result.kept = len(candidates) - len(safe)
+    result.kept = len(candidates) - result.freed
     if result.freed:
         log.info("释放了服务器上 %d 个附件副本（%d 字节）", result.freed, result.freed_bytes)
     return result
