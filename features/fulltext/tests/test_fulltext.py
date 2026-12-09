@@ -896,7 +896,9 @@ def test_no_pdf_tries_the_proxy_before_bothering_the_user(
 
     command = next_command_for_job(db, job_id, account_id=ACCOUNT)
     assert command.op == "open_hidden"
-    assert command.url == "http://proxy.library.vanderbilt.edu/login?url=" + ARTICLE_URL
+    # `_proxy_target_url` 先试直拼主机名（`_direct_proxy_url`），不是 `/login?url=`
+    # 那条重定向——同一条资源，直拼更快也更稳（见 `_direct_proxy_url` 的说明）。
+    assert command.url == "https://example-com.proxy.library.vanderbilt.edu/article/1"
     assert command.hint == "fresh"
 
     # 代理页上找到了 PDF → 正常往下走，用户全程没被打扰
@@ -931,7 +933,8 @@ def test_a_fake_pdf_link_falls_back_to_the_proxy_instead_of_giving_up(
     # 用完了：不是直接失败，而是**当场**换代理从头来一遍（不回一个 wait 让扩展白跑一轮）。
     proxied = next_command_for_job(db, job_id, account_id=ACCOUNT)
     assert (proxied.op, proxied.hint) == ("open_hidden", "fresh")
-    assert proxied.url.startswith(VU_PROXY.split("$@")[0])
+    # 直拼主机名那条（`_direct_proxy_url`），不是 `/login?url=` 那条重定向。
+    assert proxied.url == "https://example-com.proxy.library.vanderbilt.edu/article/1"
     assert get_job(db, job_id).reason == REASON_FETCHING  # 回到"等扩展去开那一页"
 
 
@@ -1101,12 +1104,13 @@ def test_a_pdf_fetched_through_the_proxy_records_the_session_as_alive(
 
     status = proxy_test_status(db, ACCOUNT)
     assert status.ok is True
-    # ~~"写观察步看到的那个主机"~~ → **写取件实际走的那条代理路的主机**。
-    # 原来这里断言 `example-com.proxy.…`，那是这个 fixture 恰好在套代理**之后**
-    # 又观察了一次才成立的；观察步排在套代理之前时它会写出一个不在代理域的主机
-    # （见下面那条判别测试）。判据改成「落地主机在代理域上」——这才是这一栏要
-    # 回答的事，两个方向（ok=True / ok=False）也才对称。
-    assert status.landed_host == "proxy.library.vanderbilt.edu"
+    # **写取件实际走的那条代理路的主机。** `_current_target_url` 现在先拼直改写
+    # 主机名那条（`_direct_proxy_url`），不是 `/login?url=` 那条重定向——同一个
+    # `example.com` 落地主机本来就该是 `example-com.proxy.library.vanderbilt.edu`，
+    # 不是代理自己的裸主机名（旧断言 `proxy.library.vanderbilt.edu` 只是
+    # `/login?url=` 那条路**恰好**把代理自己的主机名留在了地址里，不是这一栏
+    # 本该回答的事）。
+    assert status.landed_host == "example-com.proxy.library.vanderbilt.edu"
 
 
 def test_a_direct_fetch_says_nothing_about_the_proxy_session(

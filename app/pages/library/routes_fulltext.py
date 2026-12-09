@@ -17,7 +17,7 @@ from app.pages.library.state import (
     _back_to_list_with_notice,
     list_state,
 )
-from app.shell.deps import blob_store, current_account, db
+from app.shell.deps import blob_store, current_account, current_account_or_api, db
 from domain.accounts import AccountDTO
 from domain.attachments import list_attachments_for_work
 from features.fulltext import initiate_fulltext_download, latest_states_for_works, request_resume
@@ -32,7 +32,7 @@ def initiate_fulltext_download_route(
     work_id: int,
     source_url: str = Form(""),
     state: ListState = Depends(list_state),
-    account: AccountDTO | None = Depends(current_account),
+    account: AccountDTO | None = Depends(current_account_or_api),
     session=Depends(db),
     store=Depends(blob_store),
 ) -> RedirectResponse:
@@ -47,6 +47,11 @@ def initiate_fulltext_download_route(
     成功/失败都是重定向回列表 + 一条提示，不是 4xx：取不到 PDF 是"这次没
     取到"（付费墙、没有 OA 版本、没有标识符），不是页面坏了。和
     `refresh_metadata_route` 同一套处理方式。
+
+    ★ 认证改成 `current_account_or_api`（见其头注释）：带 `Authorization:
+    Bearer <token>` 调这条路由也认——单篇取件 + 下面那条 `resume` 是自动化
+    下载流水线必须触达的两步，`app/api/v1` 的 `cmd=fulltext` 只有批量入口，
+    撞墙即判失败，不会像这条单篇路由一样在卡片上留出"去解决"的余地。
     """
     if account is None:
         return RedirectResponse("/login", status_code=303)
@@ -91,7 +96,7 @@ def resume_fulltext_job_route(
     work_id: int,
     job_id: int,
     state: ListState = Depends(list_state),
-    account: AccountDTO | None = Depends(current_account),
+    account: AccountDTO | None = Depends(current_account_or_api),
     session=Depends(db),
 ) -> RedirectResponse:
     """卡片上「去解决」/「去登录」：告诉扩展"现在可以抢我的窗口了"。
@@ -103,6 +108,9 @@ def resume_fulltext_job_route(
 
     状态机本身在 `features/fulltext.request_resume` 里，这里只做"是不是你的
     库、是不是你的文献"这两道校验再转发——和这一层其它路由一样不碰 job 表。
+
+    ★ 同样改成 `current_account_or_api`——见 `initiate_fulltext_download_route`
+    的头注释，这条是那条流水线的另一半，不能只改一处。
     """
     if account is None:
         return RedirectResponse("/login", status_code=303)

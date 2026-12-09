@@ -13,7 +13,17 @@ from sqlalchemy.orm import Session
 from caps.authn import SESSION_PURPOSE, TokenExpired, TokenInvalid, unsign
 from caps.blobstore import BlobStore
 from caps.httpfetch import default_resolve
-from domain.accounts import AccountDTO, AccountNotFound, SessionNotFound, SessionRevoked
+from domain.accounts import (
+    AccountDTO,
+    AccountNotFound,
+    InvalidCredentials,
+    SessionNotFound,
+    SessionRevoked,
+    TokenNotFound,
+    TokenRevoked,
+    get_account,
+    verify_api_token,
+)
 from features.accounts_auth import resume_session
 from infra.config import settings
 from infra.db import SessionFactory, bind_account
@@ -151,6 +161,43 @@ def current_account(request: Request, session: Session = Depends(db)) -> Account
         return account
     except (TokenExpired, TokenInvalid, SessionNotFound, SessionRevoked, AccountNotFound):
         return None
+
+
+def current_account_or_api(request: Request, session: Session = Depends(db)) -> AccountDTO | None:
+    """跟 `current_account` 同一个契约（认不出来就回 `None`，不抛异常），但没有
+    有效登录 cookie 时再退一步认 `Authorization: Bearer <token>`（或
+    `X-Api-Key: <token>`）——跟 `app/api/deps.get_api_account` 认的是同一条
+    token、同一张 `api_tokens` 表，这里只是换一种"认不出来"的报法：回 `None`
+    交给页面自己决定重定向到 `/login` 还是别的，不是抛 401（页面路由本来就是
+    这么处理"没登录"的，保持一致）。
+
+    ★ **只给"既要给人在浏览器里点、也要给脚本/自动化带 token 调"的页面路由
+    用**（目前是 `routes_fulltext.py` 的 `initiate`/`resume`）——这两个本来就是
+    自动化下载流水线天然要触达的两步（排队 + "现在可以解验证码了"），而后者
+    `app/api/v1` 压根没有对应的 API（`cmd=fulltext` 批量接口撞墙就直接判失败，
+    不会把单篇交给人工），之前只能靠 session cookie，等于自动化脚本必须先伪造
+    一个登录态——改成认 API token 之后，拿着 token 的调用方不用再碰 cookie。
+    大多数页面路由只服务浏览器里的人，继续用 `current_account` 就够，不要
+    无差别替换成这个。
+    """
+    account = current_account(request, session)
+    if account is not None:
+        return account
+    token = ""
+    auth_header = request.headers.get("Authorization", "")
+    if auth_header.startswith("Bearer "):
+        token = auth_header[7:]
+    elif not auth_header:
+        token = request.headers.get("X-Api-Key", "")
+    if not token:
+        return None
+    try:
+        api_token_dto = verify_api_token(session, token)
+        account = get_account(session, api_token_dto.account_id)
+    except (TokenNotFound, TokenRevoked, InvalidCredentials, AccountNotFound):
+        return None
+    bind_account(session, account.id)
+    return account
 
 
 def current_session_id(request: Request) -> int | None:

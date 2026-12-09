@@ -54,6 +54,7 @@
 import {
   CHALLENGE_COOKIES,
   CHALLENGE_MODES,
+  CHALLENGE_PATTERNS,
   extractFromHtml,
   hostOf,
   hostnameOf,
@@ -664,6 +665,180 @@ async function runProxySettle(loginUrl) {
   }
 }
 
+// ── 挑战页恢复：唯一入口是 `recoverFromChallenge`，下面这几个都是它的零件 ──
+//
+// **这一整块是 2026-12-08 从"打补丁"改成"理顺"的结果**——原来同一套"搬 cookie
+// 再 fetch，必要时先让真实导航跑一遍"的逻辑在三个调用处（`open_visible` 的
+// 快路径、`cookies.onChanged`、`awaiting_resume` 的定期重爬）各写了一份，改一处
+// 漏改另一处的风险一直都在。现在改成**只有一份判定逻辑**（`recoverFromChallenge`），
+// 三个调用处只负责"什么时候该叫它、手里有没有现成标签页"。
+//
+// 根因链（都是这次实测挖出来的，不是设计推演）：
+// 1. **Cloudflare 这类挑战，后台 fetch 和真实导航是两件分开判定的事**：用户在
+//    可见标签页里解完 Cloudflare 的 "Just a moment..."，标签页上看到的是真实
+//    PDF；但扩展背着他重爬发出的 `fetch(url, {credentials:"include"})` 连续
+//    6 次都原样拿回同一张挑战页（job 6/5831 事故）。
+// 2. 第一版以为是"要不要走真实导航"的问题，加了背景标签页等它过关——**这一步
+//    本身有效**（dlog 真的看到"挑战页过了"），但**紧接着的 fetch 依然 403**。
+// 3. 查 Paperpile 真实代码（`/root/ld2-tenancy/refs/
+//    paperpile-extension-reverse-engineering.md` 第 155-171 行）才挖到真正
+//    根因：Chrome 的分区 cookie（CHIPS）——真实导航落下的清关 cookie 存在
+//    "顶层站点 = 那个网站自己"这个分区里，扩展 `fetch()` 的顶层站点是扩展
+//    本身，天生读的是**默认（未分区）分区**，看不到那一份。Paperpile 自己在
+//    解谜 tab 判定 `"solved"` 之后会先调 `copyPartitionedCookiesForUrl(url)`
+//    再重试 fetch，不是靠"再开一个标签页"或者"再 fetch 一次"解决的。
+// 4. 补了"搬 cookie"这一步后，实测又踩到第二层：**Cloudflare 每过一次关就
+//    重签一次清关 cookie，旧值作废**——只在"刚过关那一刻"搬一次，等真正重试
+//    fetch 时搬过去的可能已经是旧值。所以搬 cookie 必须紧贴在每一次 fetch
+//    **之前**做，不能只做一次。
+// 5. 另有一个纯 UX 事故：第一版不管三七二十一都开一个新的背景标签页去走真实
+//    导航，而 `awaiting_resume` 这条路本来就有一个用户正在盯着解验证码的可见
+//    标签页——于是用户眼前出现了两份一样的 Cloudflare 验证码。**手里已经有
+//    标签页就原地等它，没有才自己开一个**，这条规则和文件头 1143-1146 行"别
+//    乱开新窗口"的教训是同一类。
+
+// 等真实导航把挑战页跑过去，最多等这么久（原地等现成标签页、或自己开一个
+// 背景标签页，两条路共用同一个超时和轮询间隔）。
+const CHALLENGE_SETTLE_TIMEOUT_MS = 20000;
+const CHALLENGE_SETTLE_POLL_MS = 500;
+
+/** 标题看起来还停在挑战页上——复用 `extract.js` 判"正文是不是挑战页"那张词表，
+ * 不另起一张（文件头的教训：两份判据必然漂移）。 */
+function looksLikeChallengeTitle(title) {
+  return CHALLENGE_PATTERNS.some((re) => re.test(String(title || "")));
+}
+
+/**
+ * 把 `url` 分区 cookie 里现在最新的那份，原样搬一份到扩展 `fetch()` 能读到的
+ * **默认（未分区）分区**。每次要重试 fetch 之前都要调用这个——不是只调一次
+ * （见本节头注释第 4 点：Cloudflare 每过一次关就重签一次清关 cookie，旧值
+ * 立刻作废，这个函数的职责就是"保证扩展手里永远是最新那份"）。
+ */
+async function copyPartitionedCookiesForUrl(url) {
+  let topLevelSite;
+  try {
+    topLevelSite = new URL(url).origin;
+  } catch (error) {
+    return 0;
+  }
+  let partitioned;
+  try {
+    partitioned = await chrome.cookies.getAll({ url, partitionKey: { topLevelSite } });
+  } catch (error) {
+    // 这个 Chrome 版本/这个 cookie 压根没分区——没什么可搬的，不算错误。
+    await dlog("读分区 cookie 失败（可能本来就没分区）", (error && error.message) || String(error));
+    return 0;
+  }
+  let copied = 0;
+  for (const cookie of partitioned) {
+    try {
+      const scheme = cookie.secure ? "https://" : "http://";
+      await chrome.cookies.set({
+        url: scheme + cookie.domain.replace(/^\./, "") + cookie.path,
+        name: cookie.name,
+        value: cookie.value,
+        domain: cookie.domain,
+        path: cookie.path,
+        secure: cookie.secure,
+        httpOnly: cookie.httpOnly,
+        sameSite: cookie.sameSite,
+        expirationDate: cookie.expirationDate,
+        // 不传 partitionKey：写进**默认（未分区）分区**——扩展 `fetch()` 读的就是这一份。
+      });
+      copied += 1;
+    } catch (error) {
+      await dlog("搬分区 cookie", cookie.name, "失败", (error && error.message) || String(error));
+    }
+  }
+  if (copied) {
+    await dlog("搬了", copied, "条分区 cookie 到默认分区", hostOf(url));
+  }
+  return copied;
+}
+
+/**
+ * 原地等一个**已经存在**的标签页自己走出挑战页——不创建、不关闭任何标签页。
+ * 给"这条 job 已经有一个可见标签页"（`open_visible` 开的那个）的场景用。
+ */
+async function waitForTabChallengeToClear(tabId, timeoutMs) {
+  for (let waited = 0; waited < timeoutMs; waited += CHALLENGE_SETTLE_POLL_MS) {
+    let tab;
+    try {
+      tab = await chrome.tabs.get(tabId);
+    } catch (error) {
+      return false; // 标签页没了
+    }
+    if (tab.status === "complete" && !looksLikeChallengeTitle(tab.title)) {
+      return true;
+    }
+    await new Promise((resolve) => setTimeout(resolve, CHALLENGE_SETTLE_POLL_MS));
+  }
+  return false;
+}
+
+/** 同一个地址同一时刻只开一个背景标签页去"跑一遍真实导航"，别让并发调用
+ * 各开一个互相打架。只给**没有现成标签页**的场景用（见 `recoverFromChallenge`）。 */
+const challengeSettling = new Map();
+
+async function openHiddenTabAndWaitForChallengeClear(url) {
+  if (challengeSettling.has(url)) {
+    return challengeSettling.get(url);
+  }
+  const promise = runHiddenTabChallengeSettle(url).finally(() => challengeSettling.delete(url));
+  challengeSettling.set(url, promise);
+  return promise;
+}
+
+async function runHiddenTabChallengeSettle(url) {
+  let tabId;
+  try {
+    tabId = (await chrome.tabs.create({ url, active: false })).id;
+    await dlog("没有现成标签页，开一个背景标签页跑一次真实导航", tabId, url);
+    const cleared = await waitForTabChallengeToClear(tabId, CHALLENGE_SETTLE_TIMEOUT_MS);
+    await dlog(cleared ? "背景标签页过了挑战页" : "背景标签页到点还没过去", hostOf(url));
+    return cleared;
+  } catch (error) {
+    await dlog("背景标签页出错", (error && error.message) || String(error));
+    return false;
+  } finally {
+    if (tabId !== undefined) {
+      try {
+        await chrome.tabs.remove(tabId);
+      } catch (e) {
+        /* 已经没了 */
+      }
+    }
+  }
+}
+
+/**
+ * **挑战页恢复的唯一入口。** 三个调用处（`open_visible` 的"清关 cookie 已经在
+ * 那儿了"快路径、`cookies.onChanged`、`awaiting_resume` 的定期重爬）全部改成
+ * 调这一个函数，不再各自写一份"搬 cookie / 等真实导航 / 再 fetch"。
+ *
+ * @param job - {job_id, title}
+ * @param url - 要取字节的地址
+ * @param existingTabId - 这条 job 已经有的可见标签页 id；没有就传 `undefined`
+ *   （纯后台链路，比如第一次 `open_hidden` 还没轮到人出场）。
+ * @returns `crawlAndReport` 的返回值：`{status: "uploaded"|"reported", observation}`
+ */
+async function recoverFromChallenge(job, url, existingTabId) {
+  await copyPartitionedCookiesForUrl(url);
+  let outcome = await crawlAndReport(job, url);
+  if (outcome.status === "uploaded" || !looksLikeChallengeTitle(outcome.observation && outcome.observation.title)) {
+    return outcome; // 成了，或者挡路的根本不是挑战页（不归这个函数管）
+  }
+  // 还是撞在挑战页上：让真实导航再跑一次。有现成标签页就原地等它（别让用户
+  // 看见第二份一样的验证码），没有才自己开一个背景标签页。
+  if (existingTabId !== undefined) {
+    await waitForTabChallengeToClear(existingTabId, CHALLENGE_SETTLE_TIMEOUT_MS);
+  } else {
+    await openHiddenTabAndWaitForChallengeClear(url);
+  }
+  await copyPartitionedCookiesForUrl(url);
+  return crawlAndReport(job, url);
+}
+
 /**
  * **取一页，并把"这一页长什么样"记下来。规则路径和通用兜底共用这一个。**
  *
@@ -979,7 +1154,21 @@ async function crawlForPdf(startUrl) {
     // 的站点会在它们之间来回弹，弹到步数上限才报 LOOP。真实案例（Science/Atypon）：
     // `/doi/pdf/<doi>` 的 meta 指向 `/doi/pdfdirect/<doi>`，而 pdfdirect 那页的 meta
     // 又指回 `/doi/pdf/<doi>`，两边都是 200 的 HTML 付费墙页，谁也不是字节。
-    const next = page.observation.found_pdf_links.find((href) => !visited.has(href));
+    //
+    // ★ 候选要先套回代理，再拿去跟 `visited` 比、再拿去取——**和 `crawlByRules`
+    //   同一条理由**（见那边调 `reproxifiedUrl` 处的注释）：`found_pdf_links` 是从
+    //   页面正文扫出来的，常常是裸的出版商绝对地址，原样取会**跳出代理域**（实测
+    //   work 1642：Atypon 规则链试完都没拿到字节，兜底捡到的候选就是裸
+    //   `www.neurology.org/doi/pdfdirect/...`，取它必然撞上这台机器自己过不去的
+    //   Cloudflare，而同一条地址套回代理域`www-neurology-org.proxy.library.
+    //   vanderbilt.edu/doi/pdfdirect/...`其实已经是能用的那版——跟 `crawlByRules`
+    //   规则链里 `meta`/`match`/`fn` 抽出来的地址要套、这里扫出来的地址**同样要套**，
+    //   没道理只修一半）。`reproxifiedUrl` 在 `page.url` 不像代理域时是无操作，
+    //   不走代理的 job 行为不变。先套完再去比 `visited`，不然"套过的"和"原始的"
+    //   是两个字符串，判环那条逻辑会失效。
+    const next = page.observation.found_pdf_links
+      .map((href) => reproxifiedUrl(href, page.url))
+      .find((href) => !visited.has(href));
     if (!next) {
       // 候选全都走过了（或一个都没有）= 这条链到头了。
       if (page.observation.found_pdf_links.length) {
@@ -1180,18 +1369,6 @@ async function runCommand(job, command) {
       if (command.challenge_type && canSolveChallenge(command.challenge_type)) {
         watch.challengeType = command.challenge_type;
         watch.host = hostnameOf(command.url);
-        // 清关 cookie 可能早就有效（比如上一次就解过），这种情况
-        // `chrome.cookies.onChanged` 不会再触发——它只认"变化"，不认"已经在
-        // 那儿"。所以订阅之前先查一遍现状，已经有就先试一次；`resolveChallengeTab`
-        // 没拿到字节的话会自己把 watch 放回去接着等下一次 cookie 变化。
-        const already = (await chrome.cookies.getAll({})).some(
-          (c) => matchesChallengeDomain(watch.host, c.domain) && matchesChallengeCookie(command.challenge_type, c.name)
-        );
-        if (already) {
-          await dlog("job", jobId, "清关 cookie 已经在那儿了，先试一次");
-          await resolveChallengeTab(jobId, tabId, watch);
-          return true;
-        }
       }
       if (watch.pattern || watch.challengeType) {
         await TAB_WATCHES.set(tabId, watch);
@@ -1200,6 +1377,31 @@ async function runCommand(job, command) {
           watch.pattern ? "导航命中 " + watch.pattern : "",
           watch.challengeType ? "清关 cookie（" + watch.challengeType + "）" : ""
         );
+      }
+      if (watch.challengeType) {
+        // **不管先猜一眼有没有用，直接试一次。** 原来这里先拿
+        // `chrome.cookies.getAll({})` 猜清关 cookie 是不是已经在了，猜中了才试——
+        // 但那个调用不带 `partitionKey`，天生看不见**分区** cookie；而清关 cookie
+        // 恰恰经常是分区的（CHIPS，这个模块开头那整段的主题）。猜不中就只订阅
+        // `watch`，指望 `tabs.onUpdated`/`cookies.onChanged` 以后来叫它——可这两个
+        // 都是**事件**，各自有自己的错过窗口：
+        //   · `tabs.onUpdated("complete")`：实测（work 1642，代理会话已经有效，
+        //     整页几乎瞬间加载完）这个标签页在上面 `TAB_WATCHES.set` 落地之前就
+        //     已经导航完成了——那一次`complete`事件早就打过、错过了，往后这个
+        //     标签页不再导航，事件也不会再来第二次，`awaiting_resume` 就此永远
+        //     吊着（旧的"猜 cookie"快路径原本是防这个的后手，可惜猜不中分区
+        //     cookie，等于防线形同虚设）。
+        //   · `cookies.onChanged`：分区清关 cookie 是**导航前**就已经写好的，
+        //     不会再"变化"一次让这个监听器逮到。
+        // `resolveChallengeTab` 本身就知道怎么处理"没成"（放回 watch 接着等下一次
+        // 事件）——所以直接无条件调它一次，比赌一个可能已经永远不会来的事件稳。
+        const resolved = await resolveChallengeTab(jobId, tabId, watch);
+        if (resolved) {
+          await dlog("job", jobId, "打开标签页那一下就直接拿到字节了，不用打扰用户");
+          return true;
+        }
+        // 没能一步到位，这才是真的需要人动手——往下走，和 `pattern` 那条分支
+        // 一样通知用户。
       }
       notify(
         command.op === "open_visible" ? "需要你完成人机验证" : "需要你登录",
@@ -1250,11 +1452,16 @@ async function runCommand(job, command) {
       if (!recheckUrl) {
         return true;
       }
-      const outcome = await crawlAndReport(job, recheckUrl);
-      // **一次唤醒只复查一次。** 返回 false 的话这一轮剩下的命令额度（8 条）会全花在
-      // 反复重爬同一个地址上——人还在登录，几百毫秒重试一次毫无意义，只是在敲出版商。
-      // 只有真拿到字节时才接着拉，好让服务端那条 `done` 把标签页收掉。
-      return outcome !== "uploaded";
+      // 挑战页恢复的全套逻辑（搬分区 cookie / 必要时让真实导航再跑一次 / 重试
+      // fetch）都在 `recoverFromChallenge` 里，这里只负责把"有没有现成标签页"
+      // 传过去——不归它管的情况（压根不是挑战页卡住的）它会原样把第一次
+      // fetch 的结果带回来，行为不变。
+      const outcome = await recoverFromChallenge(job, recheckUrl, watchedTabId);
+      // **一次唤醒最多复查两次。** 返回 false 的话这一轮剩下的命令额度（8 条）
+      // 会全花在反复重爬同一个地址上——人还在登录，几百毫秒重试一次毫无意义，
+      // 只是在敲出版商。只有真拿到字节时才接着拉，好让服务端那条 `done` 把
+      // 标签页收掉。
+      return outcome.status !== "uploaded";
     }
   }
 }
@@ -1264,8 +1471,11 @@ async function runCommand(job, command) {
  * （`open_hidden` / `fetch` / `awaiting_resume` 期间的复查）——它们本来就是同一件事：
  * "从这个地址给我把 PDF 弄回来，弄不到就告诉我是什么挡住了"。
  *
- * 返回 `"uploaded"`（字节已上传，服务端马上会回 done）或 `"reported"`（没拿到，
- * 已把最后一眼回报上去，由服务端决定下一步）。调用方自己决定这一轮要不要接着拉。
+ * 返回 `{status, observation}`——`status` 是 `"uploaded"`（字节已上传，服务端
+ * 马上会回 done）或 `"reported"`（没拿到，已把最后一眼回报上去，由服务端决定
+ * 下一步）；`observation` 是这一眼看到的页面（`"uploaded"` 时没有，置 `null`）。
+ * 调用方自己决定这一轮要不要接着拉——`runCommand` 的 `awaiting_resume` 复查
+ * 还要用 `observation.title` 判断"是不是又撞上了挑战页"，所以不能只回一个字符串。
  */
 async function crawlAndReport(job, url) {
   const jobId = job.job_id;
@@ -1280,7 +1490,7 @@ async function crawlAndReport(job, url) {
       if (result && result.status === "success") {
         notify("取到了", job.title);
         await notifyOpenTabs();
-        return "uploaded"; // 服务端这就会回 done，那条分支会把人用的标签页收掉
+        return { status: "uploaded", observation: null }; // 服务端这就会回 done，那条分支会把人用的标签页收掉
       }
     }
     // 服务端没收下（校验没过），或者头几个字节不是 %PDF-。按"没拿到"回报，
@@ -1295,7 +1505,7 @@ async function crawlAndReport(job, url) {
   });
   await dlog("job", jobId, "上报观察，errors =", (outcome.errors || []).join(",") || "无");
   await notifyOpenTabs();
-  return "reported";
+  return { status: "reported", observation: outcome.observation };
 }
 
 /**
@@ -1319,9 +1529,17 @@ async function crawlAndReport(job, url) {
  */
 const resolvingTabs = new Set();
 
+/**
+ * 返回值：这一次有没有真的拿到字节（`"uploaded"`）。
+ *
+ * `open_visible` 刚开标签页那一下要用这个结果决定"要不要通知用户"——已经
+ * 解决了就别打扰人，没解决才告诉他需要他动手（见该处调用）。其余两个调用处
+ * （`tabs.onUpdated`/`cookies.onChanged`）不看返回值，纯粹是事件触发，没有
+ * "要不要通知"这个决定要做。
+ */
 async function resolveChallengeTab(jobId, tabId, watch) {
   if (resolvingTabs.has(tabId)) {
-    return; // 已经有一条链在处理这个标签页了，这次直接让它去
+    return false; // 已经有一条链在处理这个标签页了，这次直接让它去
   }
   resolvingTabs.add(tabId);
   try {
@@ -1331,7 +1549,7 @@ async function resolveChallengeTab(jobId, tabId, watch) {
         liveUrl = (await chrome.tabs.get(tabId)).url;
       } catch (error) {
         await TAB_WATCHES.delete(tabId); // 标签页已经不在了
-        return;
+        return false;
       }
       if (/^https?:\/\//.test(liveUrl || "")) {
         break;
@@ -1340,15 +1558,24 @@ async function resolveChallengeTab(jobId, tabId, watch) {
       await new Promise((resolve) => setTimeout(resolve, 200));
     }
     if (!liveUrl) {
-      return; // 标签页还没落地到一个真实地址，watch 原样留着，下次再试
+      return false; // 标签页还没落地到一个真实地址，watch 原样留着，下次再试
     }
-    const outcome = await crawlAndReport({ job_id: jobId, title: "" }, liveUrl);
-    if (outcome === "uploaded") {
+    // 这次是被"清关 cookie 出现了"直接叫醒的——`tabId` 就是用户正在盯着解
+    // 验证码的那个可见标签页。挑战页恢复的全套逻辑在 `recoverFromChallenge`
+    // 里，这里直接把这个标签页传过去，不额外开一个（见它的头注释：这正是
+    // "开两个一样验证码"那次事故修复的地方）。
+    const result = watch && watch.challengeType
+      ? await recoverFromChallenge({ job_id: jobId, title: "" }, liveUrl, tabId)
+      : await crawlAndReport({ job_id: jobId, title: "" }, liveUrl);
+    if (result.status === "uploaded") {
       await TAB_WATCHES.delete(tabId);
       poll();
-    } else if (watch) {
+      return true;
+    }
+    if (watch) {
       await TAB_WATCHES.set(tabId, watch); // 这次没解开，继续等下一次 cookie 变化
     }
+    return false;
   } finally {
     resolvingTabs.delete(tabId);
   }

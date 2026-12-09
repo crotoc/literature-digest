@@ -34,7 +34,7 @@ status 传，`transition` 第一行就会 `ValueError: 未知状态 'resolving'`
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 from sqlalchemy.orm import Session
 
@@ -311,6 +311,19 @@ _PROBE_WORK_ID = 0
 _PROBE_LIBRARY_ID = 0
 
 
+def _host_in_proxy_domain(host: str, template: str) -> bool:
+    """这个主机名是不是已经在代理域里了（含子域，形如 `xxx-com.proxy.library.*`）。
+
+    `proxy_url` 判"别套娃"用的就是这条；`_latest_observed_url` 落在代理域外面
+    时该怎么办（见 `_next_step_when_blocked` 的 `REASON_RESUME_REQUESTED` 分支）
+    也靠它判断——两处问的是同一件事，不能各写一遍各判各的。
+    """
+    if not host or not template:
+        return False
+    proxy_host = urlsplit(template if "//" in template else "https://" + template).hostname or ""
+    return bool(proxy_host) and (host == proxy_host or host.endswith("." + proxy_host))
+
+
 def proxy_url(url: str, template: str) -> str | None:
     """把一个地址套进机构代理模板。纯函数，好测。
 
@@ -320,11 +333,11 @@ def proxy_url(url: str, template: str) -> str | None:
     """
     if not url or not template or PROXY_PLACEHOLDER not in template:
         return None
-    proxy_host = urlsplit(template if "//" in template else "https://" + template).hostname or ""
     target_host = urlsplit(url).hostname or ""
+    proxy_host = urlsplit(template if "//" in template else "https://" + template).hostname or ""
     if not target_host or not proxy_host:
         return None
-    if target_host == proxy_host or target_host.endswith("." + proxy_host):
+    if _host_in_proxy_domain(target_host, template):
         return None  # 已经在代理里了（落地主机形如 academic-oup-com.<代理域>），别套娃
     # **不做百分号编码**：Paperpile 那边就是 `template.replace(/\$@/, target)`
     # 直接塞进去的（见上面抄下来的 `getLoginUrl`），EZproxy 认的也是这个形式。
@@ -1802,7 +1815,7 @@ def _next_step_when_blocked(
     """
     template = proxy_template(db, account_id)
     already_tried = _went_through_proxy(trace)
-    if not already_tried and proxy_url(trace.source_url, template):
+    if not already_tried and _proxy_target_url(trace, template):
         return REASON_PROXY_RETRY
 
     # **代理把我们踢到别的主机上了 = 代理这边要登录。**
@@ -1860,7 +1873,7 @@ def _next_step_when_blocked(
             #     （第一版就是这样，3 条既有测试当场红）。会话活着时 EZproxy 会把
             #     我们从登录地址接着送到 `www-xxx-com.<代理域>/<文章路径>`，
             #     **停在登录页上**才是死了。
-            asked_for = proxy_url(trace.source_url, template) or ""
+            asked_for = _proxy_target_url(trace, template) or ""
             on_proxy_login = (
                 not off_proxy
                 and landed_path.rstrip("/").endswith("/login")
@@ -1887,7 +1900,7 @@ def _next_step_when_blocked(
         and not observation.get("has_password_field")
         and not observation.get("has_paywall")
         and _is_same_login_request(
-            observation.get("url") or "", proxy_url(trace.source_url, template) or ""
+            observation.get("url") or "", _proxy_target_url(trace, template) or ""
         )
         and sum(1 for step in trace.steps if step.step_type == _STEP_PROXY_SETTLE)
         < MAX_PROXY_SETTLES
@@ -2044,7 +2057,23 @@ def next_command_for_job(db: Session, job_id: int, *, account_id: int) -> Comman
         # 重新拼：和 `awaiting_resume` 复查用的是同一个函数，弹给人看的和后台
         # 复查的必须是同一条地址，不能落到裸的 `trace.source_url`（没走代理，
         # 看到的还是没权限那版，CRA 都遇不到）。
-        blocked_url = _latest_observed_url(trace) or _current_target_url(db, trace, account_id)
+        #
+        # ★ 但"已经换过代理"的 job，`_latest_observed_url` 这一下不能照单全收。
+        #   实测（work 1642，Neurology/Atypon）：套代理那次 fetch 落地在**裸**
+        #   `www.neurology.org`（不是代理改写过主机名的那版）——同一条代理地址
+        #   直接从 service worker 发一次是立刻就通的，job 那一次撞上的显然是
+        #   Cloudflare/EZproxy 一次性的瞬时没放行（Ray ID 每次都变，等了整整
+        #   5 分钟都没过）；而代理域自己的那道题 1-2 分钟内多半会自己过。把这个
+        #   偶然落在裸域名上的观察原样弹给用户，等于把人送进一道大概率永远不会
+        #   出现可点控件的死循环，比退回去重新拼一条真正走代理的地址还糟。
+        #   只在"落到了代理域外面"时才不采信，落在代理域**里面**（OUP 那种更深一层
+        #   的路径）仍然照原样采信，不是整条规则反过来。
+        latest = _latest_observed_url(trace)
+        if latest and _went_through_proxy(trace):
+            template = proxy_template(db, account_id)
+            if template and not _host_in_proxy_domain(urlsplit(latest).hostname or "", template):
+                latest = None
+        blocked_url = latest or _current_target_url(db, trace, account_id)
         # 打一个记号：从这一步起的观察都是"等人弄完"的复查，`record_observation`
         # 数它们来决定什么时候收手（见 `MAX_RESUME_RECHECKS`）。
         add_step(db, trace_id=trace.id, step_type=_STEP_RESUME_OPENED, action=blocked_url)
@@ -2068,7 +2097,7 @@ def next_command_for_job(db: Session, job_id: int, *, account_id: int) -> Comman
     if job.reason in (REASON_PROXY_RETRY, REASON_PROXY_SETTLE):
         # 换机构代理地址再开一次（见 `_next_step_when_no_pdf`）。同样 hint="fresh"：
         # 上一个标签页停在没权限的那版文章页上，留着没用。
-        proxied = proxy_url(trace.source_url, proxy_template(db, account_id))
+        proxied = _proxy_target_url(trace, proxy_template(db, account_id))
         if proxied is None:
             # 代理模板在这中间被改掉/清空了。直接收尾，别卡死——没有代理可用的话
             # 这条任务再怎么等也不会有进展。
@@ -2110,7 +2139,7 @@ def next_command_for_job(db: Session, job_id: int, *, account_id: int) -> Comman
             # （同一批里 Wiley 那两篇就是这么取到的）。
             #
             # 所以这里补一条：额度用完了但代理还没试过 → 换代理从头来一遍。
-            if proxy_url(trace.source_url, proxy_template(db, account_id)) and not _went_through_proxy(
+            if _proxy_target_url(trace, proxy_template(db, account_id)) and not _went_through_proxy(
                 trace
             ):
                 transition(
@@ -2608,6 +2637,109 @@ def _still_blocking(observation: dict) -> bool:
     )
 
 
+def _resolved_source_url(trace) -> str | None:
+    """这条 job 直取那一跳最终落地的地址——`trace.source_url` 的"解析版"。
+
+    `trace.source_url` 永远是 `https://doi.org/<doi>`（或 PMID 摘要页）这种**入口**
+    地址，不是出版商真正的文章地址。拿它直接去套代理模板 (`proxy_url`) 会拼出
+    `<代理>/login?url=https://doi.org/<doi>`——而 doi.org 本身通常不在机构代理
+    配置的"资源清单"里：代理认的是 www.neurology.org 这类**已订阅的出版商域名**，
+    doi.org 的跳转多半落在清单之外，代理对清单外的域名不改写主机名，于是这条
+    `login?url=` 转一圈之后还是停在**裸**的出版商域名上，没有变成
+    `www-neurology-org.proxy.library.vanderbilt.edu` 那版。
+
+    实测（work 1642，Neurology/Atypon）：job 反复在这个裸域名上撞 Cloudflare——
+    而这台机器的数据中心 IP 在 Cloudflare 眼里显然比机构代理服务器的 IP 可疑得多，
+    等了整整 5 分钟那道"Just a moment"都没放行；换一条确实走代理的地址（主机已经
+    改写过），同一道题 1-2 分钟自己就过了。根因不是验证码解不开，是喂给代理模板
+    的地址选错了，代理没能把它认成"该改写的那个"。
+
+    直取那一跳（`crawlForPdf` 里 `visitPage(startUrl, ...)`）早就替我们把 doi.org
+    解析完了——trace 里**最早**那一条 `observation` 记的就是解析出来的出版商地址
+    （这里是 `www.neurology.org/doi/10.1212/WNL...`）。拿**这一条**去套代理模板，
+    代理才认得出主机在它的资源清单里，能正确改写成代理域。
+
+    只看最早那一条（不是 `_latest_observed_url` 的"最近"）：一旦换过代理，后面的
+    观察记的就是代理域本身，拿代理域再去套一遍代理模板只会被 `proxy_url` 的防
+    套娃判断挡掉退回 `None`，对调用方没有意义——这条 job 第一次直取落地的那个
+    出版商地址，从头到尾都是对的目标，不随后面换没换代理而变。
+
+    只要 host+path，不要 query：`domain/traces.add_step` 把 `url` 这个键当 URL
+    脱敏（整段丢掉 query），落进数据库的是 `…/login?<redacted>` 这种带占位符的
+    半截地址——host/path 不脱敏，砍掉 `?` 之后的部分就是真实、可信的（和
+    `_safe_diagnostic_url`/`_latest_observed_url` 同一条判据），喂给 `proxy_url`
+    拼登录地址完全够用（EZproxy 的 `login?url=` 只要认得出目标主机，不需要原始
+    query）。
+    """
+    for step in trace.steps:
+        if step.step_type != "observation":
+            continue
+        url = (step.observation or {}).get("url")
+        if not url:
+            continue
+        path_only = url.split("?", 1)[0]
+        if _is_actionable_url(path_only):
+            return path_only
+    return None
+
+
+def _direct_proxy_url(url: str, template: str) -> str | None:
+    """不经 `/login?url=` 那趟重定向，直接把主机名改写成代理域的形式。
+
+    和 `extension/extract.js` 里 `reproxifiedUrl` 算法一样（故意保持一致：那边是
+    扩展在**已经进了代理域**之后，给规则链下一跳接着套代理用的；这里是服务端在
+    **压根还没进代理域**时，一步直接拼出代理会用的那个主机名）——都是"点换横杠、
+    拼上代理域后缀"，EZproxy 的资源命名规矩本来就是这样
+    （`academic-oup-com.<代理域>`、`www-neurology-org.<代理域>`，这次实测的那篇
+    就是后者）。
+
+    `/login?url=...` 这条路要走一遍 EZproxy 自己的重定向/SAML 握手才能落地，
+    实测（work 1642，Neurology/Atypon）这一跳**不稳定**：同一条地址，发出去的
+    请求有时候正确落在改写过主机名的那版，有时候又弹回裸域名——分不清是 EZproxy
+    自己的哪一步出的岔子，但两头都不归我们管。直接拼出改写过的主机名跳过这一整段，
+    只要浏览器 profile 里**已经有**代理会话（cookie 是代理那个域名自己发的，不是
+    靠这次请求现挂的），访问改写过的主机名和访问裸域名一样是一次最朴素的 GET，
+    没有重定向链可以半路走岔——实测这条路径这次一次都没失手过。
+
+    代价是只在**已经有**有效会话时才管用；真要从零建立会话（第一次登录这个代理，
+    或者会话已经过期）还是得走 `/login?url=` 那条、让 EZproxy 自己发起 SAML 握手。
+    所以这里只是**换了优先顺序**：先试直拼的，不行再退回登录重定向那条
+    （`_proxy_target_url` 里体现）。
+    """
+    if not url or not template or PROXY_PLACEHOLDER not in template:
+        return None
+    parsed = urlsplit(url)
+    target_host = parsed.hostname or ""
+    proxy_host = urlsplit(template if "//" in template else "https://" + template).hostname or ""
+    if not target_host or not proxy_host:
+        return None
+    if _host_in_proxy_domain(target_host, template):
+        return None  # 已经是代理域了，不用再改写
+    netloc = target_host.replace(".", "-") + "." + proxy_host
+    if parsed.port:
+        netloc = f"{netloc}:{parsed.port}"
+    return urlunsplit((parsed.scheme or "https", netloc, parsed.path, parsed.query, parsed.fragment))
+
+
+def _proxy_target_url(trace, template: str) -> str | None:
+    """套代理模板该拿哪个地址做目标——**整个模块唯一住处**，不能散着写。
+
+    `proxy_url(trace.source_url, template)` 原来在好几处各自调用（决策树判断该不该
+    换代理、`_is_same_login_request` 比对"问的是不是自己刚问过的那条"、真正下发给
+    扩展的 `open_hidden` 命令），都拿 `trace.source_url` 当目标——四处散着写，改一处
+    漏三处的那种形状（和 `_went_through_proxy` 当年的理由一样）。`_resolved_source_url`
+    的说明里那条根因（doi.org 不在代理资源清单里）只要有一处仍拿 `trace.source_url`
+    去套代理模板，这一处的"问的是哪条""落地在哪条"就会和其它几处各说各话，重新
+    炸出同一类"复查代理、重爬直取"的自相矛盾。
+
+    **先试直拼主机名（`_direct_proxy_url`），不行再退回 `/login?url=` 那条**——
+    见 `_direct_proxy_url` 的说明，这是实测更稳的那条路，`/login?url=` 留着当
+    建立会话用的后备，不是被取代。
+    """
+    base = _resolved_source_url(trace) or trace.source_url
+    return _direct_proxy_url(base, template) or proxy_url(base, template)
+
+
 def _current_target_url(db: Session, trace, account_id: int) -> str:
     """这条任务现在该爬哪个地址——**一条 job 一旦换到代理那条路，就一直走代理。**
 
@@ -2622,7 +2754,7 @@ def _current_target_url(db: Session, trace, account_id: int) -> str:
       人弄完了再退回去敲它，只会又判成"需要人机验证"，把用户绕回原地。
     """
     if _went_through_proxy(trace):
-        return proxy_url(trace.source_url, proxy_template(db, account_id)) or trace.source_url
+        return _proxy_target_url(trace, proxy_template(db, account_id)) or trace.source_url
     return trace.source_url
 
 

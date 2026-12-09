@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "literature-digest 取件助手",
-  "version": "0.1.95",
+  "version": "0.1.105",
   "description": "服务端直取不到的 PDF，用你自己的浏览器登录态取回来：后台直接把文章页取回来找 PDF（不开标签页），遇到人机验证/需要登录时在卡片上给你一个按钮、你点了才打开那一页。只上报页面元数据，不上传 cookie、不上传页面正文。",
   "permissions": [
     "tabs",
