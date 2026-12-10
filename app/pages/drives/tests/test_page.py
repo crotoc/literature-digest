@@ -102,3 +102,18 @@ def test_cache_setting_is_saved_and_validated(client, drive):
     assert "整数" in client.post("/drives/1/evict", data={"on": "1", "cache_mb": "abc"}).text
     client.post("/drives/1/evict", data={})
     assert _target(client).attachment_evict is False
+
+
+def test_migrate_needs_another_drive_and_queues_a_job(client, drive):
+    from app.worker.attachment_job import JOB_KIND_ATTACHMENT_MIGRATE
+    _register(client, "alice")
+    client.post("/drives", data=ADD)
+    assert "没有存附件的网盘" in client.post("/drives/1/migrate").text
+    client.post("/drives/1/attachments", data={"on": "1"})
+    client.post("/drives", data={**ADD, "name": "nas2"})
+    assert "已开始把附件从「nas」复制到「nas2」" in client.post("/drives/2/migrate").text
+    assert "附件已经在这个网盘上了" in client.post("/drives/1/migrate").text
+    for session in client.app.dependency_overrides[db_dependency]():
+        bind_account(session, 1)
+        [job] = list_jobs(session, account_id=1, kind=JOB_KIND_ATTACHMENT_MIGRATE)
+        assert job.payload == {"dest_id": 2}

@@ -63,6 +63,13 @@
           <form method="post" action="/drives/{{ t.id }}/attachments"
                 onsubmit="return confirm('把你所有文库的附件存到这个网盘？之后新增的也会自动传。{% if attachment_status %}原来存附件的网盘不会再更新，它上面的文件不会被删。{% endif %}');">
             <input type="hidden" name="on" value="1"><button class="btn btn-sm btn-outline-primary" type="submit">附件存到这个网盘</button></form>
+          {% if attachment_status %}
+            {% if attachment_status.migrating %}<span class="small">正在迁移附件到网盘…</span>{% else %}
+            <form method="post" action="/drives/{{ t.id }}/migrate"
+                  onsubmit="return confirm('把现在网盘上的全部附件复制到这个网盘（要下载再上传，可能比较久），全部成功后自动切换到这里。旧网盘上的文件不会删。开始？');">
+              <button class="btn btn-sm btn-outline-primary" type="submit">把现有附件迁到这个网盘</button></form>{% endif %}
+            {% if attachment_status.migrate_error %}<span class="small text-danger">{{ attachment_status.migrate_error }}</span>{% endif %}
+          {% endif %}
         {% endif %}
       </div>
 

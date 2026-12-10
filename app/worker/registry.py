@@ -23,12 +23,15 @@ from sqlalchemy.orm import Session
 
 from app.shell.deps import blob_store
 from app.worker.attachment_job import (
+    ATTACHMENT_MIGRATE_TRANSITIONS,
     ATTACHMENT_MOVE_TRANSITIONS,
     ATTACHMENT_SYNC_TRANSITIONS,
     ATTACHMENT_TIDY_TRANSITIONS,
+    JOB_KIND_ATTACHMENT_MIGRATE,
     JOB_KIND_ATTACHMENT_MOVE,
     JOB_KIND_ATTACHMENT_SYNC,
     JOB_KIND_ATTACHMENT_TIDY,
+    run_attachment_migrate_job,
     run_attachment_move_job,
     run_attachment_sync_job,
     run_attachment_tidy_job,
@@ -198,6 +201,12 @@ _TABLE: tuple[Handler, ...] = (
         run=run_attachment_move_job,
         transitions=ATTACHMENT_MOVE_TRANSITIONS,
         timeout_seconds=3600,
+    ),
+    Handler(
+        kind=JOB_KIND_ATTACHMENT_MIGRATE,
+        run=run_attachment_migrate_job,
+        transitions=ATTACHMENT_MIGRATE_TRANSITIONS,
+        timeout_seconds=3600,       # 超时了重点一次接着传：新网盘上已有的会跳过
     ),
     Handler(
         kind=JOB_KIND_ATTACHMENT_TIDY,

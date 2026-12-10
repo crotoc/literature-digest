@@ -38,7 +38,12 @@ from fastapi.responses import JSONResponse
 
 from app.pages.activity.attention import attention_sections
 from app.shell.deps import current_account, db
-from app.worker.attachment_job import JOB_KIND_ATTACHMENT_MOVE, JOB_KIND_ATTACHMENT_SYNC, JOB_KIND_ATTACHMENT_TIDY
+from app.worker.attachment_job import (
+    JOB_KIND_ATTACHMENT_MIGRATE,
+    JOB_KIND_ATTACHMENT_MOVE,
+    JOB_KIND_ATTACHMENT_SYNC,
+    JOB_KIND_ATTACHMENT_TIDY,
+)
 from app.worker.backup_job import JOB_KIND_LOCAL_BACKUP, JOB_KIND_REMOTE_BACKUP
 from app.worker.intent_pipeline import JOB_KIND_RUN_INTENT
 from domain.accounts import AccountDTO
@@ -76,6 +81,7 @@ JOB_KIND_LABELS = {
     JOB_KIND_ATTACHMENT_SYNC: "附件传到网盘",
     JOB_KIND_ATTACHMENT_MOVE: "附件在网盘里搬位置",
     JOB_KIND_ATTACHMENT_TIDY: "按命名规则整理网盘文件名",
+    JOB_KIND_ATTACHMENT_MIGRATE: "附件迁到另一个网盘",
 }
 
 

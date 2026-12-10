@@ -10,9 +10,11 @@ from app.shell.deps import current_account, db
 from app.shell.settings_tabs import menu_context
 from app.shell.templating import templates
 from app.worker.attachment_job import (
+    JOB_KIND_ATTACHMENT_MIGRATE,
     JOB_KIND_ATTACHMENT_MOVE,
     JOB_KIND_ATTACHMENT_SYNC,
     JOB_KIND_ATTACHMENT_TIDY,
+    enqueue_attachment_migrate,
     enqueue_attachment_move,
     enqueue_attachment_sync,
     enqueue_attachment_tidy,
@@ -49,8 +51,10 @@ def _attachment_status(session, account: AccountDTO) -> dict | None:
     sync = _job_state(session, account, JOB_KIND_ATTACHMENT_SYNC)
     move = _job_state(session, account, JOB_KIND_ATTACHMENT_MOVE)
     tidy = _job_state(session, account, JOB_KIND_ATTACHMENT_TIDY)
+    migrate = _job_state(session, account, JOB_KIND_ATTACHMENT_MIGRATE)
     return {"done": done, "total": total, "running": sync["running"], "error": sync["error"],
             "missing": sync["missing"], "changed": sync["changed"],
+            "migrating": migrate["running"], "migrate_error": migrate["error"], "migrate_conflict": migrate["conflict"],
             "tidying": tidy["running"], "tidy_error": tidy["error"], "tidy_missing": tidy["missing"],
             "moving": move["running"], "move_error": move["error"], "move_conflict": move["conflict"]}
 
@@ -182,6 +186,28 @@ def evict_drive_route(
         return {"message": "已保存。稍后后台会把超出缓存上限的、已经安全传到网盘的附件副本删掉。"}
 
     return _act(request, session, account, toggle)
+
+
+@router.post("/drives/{target_id}/migrate", response_class=HTMLResponse)
+def migrate_attachments_route(
+    request: Request, target_id: int,
+    account: AccountDTO | None = Depends(current_account), session=Depends(db),
+):
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+
+    def migrate():
+        target = storage_targets.get_target(session, account.id, target_id)
+        current = storage_targets.attachment_target(session, account.id)
+        if current is None:
+            raise storage_targets.StorageError("现在没有存附件的网盘，直接点「附件存到这个网盘」就行")
+        if current.id == target.id:
+            raise storage_targets.StorageError("附件已经在这个网盘上了")
+        enqueue_attachment_migrate(session, account_id=account.id, dest_id=target.id)
+        return {"message": f"已开始把附件从「{current.name}」复制到「{target.name}」，全部成功后自动切换。"
+                           "旧网盘上的文件不会删。"}
+
+    return _act(request, session, account, migrate)
 
 
 @router.post("/drives/{target_id}/tidy", response_class=HTMLResponse)

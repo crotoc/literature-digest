@@ -324,3 +324,83 @@ def tidy(
                 if progress and result.moved % 20 == 0:
                     progress(result)
     return result
+
+
+@dataclass
+class MigrateResult:
+    total: int = 0
+    copied: int = 0         # 这次复制过去的
+    already: int = 0        # 新网盘上本来就有同样大小的
+    missing: int = 0        # 旧网盘上取不到
+    conflict: int = 0       # 新网盘该位置有个大小不同的文件，没覆盖
+    failed: int = 0
+    error: str = ""
+    switched: bool = False
+
+
+def migrate(
+    db: Session, account_id: int, dest_id: int, *, secret_key: str, blob_store,
+    progress: Callable[[MigrateResult], None] | None = None,
+) -> MigrateResult:
+    """把附件从当前的附件网盘整个复制到另一个网盘（指针是相对路径，不用改），全部成功才把
+    「附件存在这里」切到新网盘。旧网盘上的文件不删。可以中断重来：新网盘上已有的同样大小的文件跳过。"""
+    import tempfile
+    source_target = storage_targets.attachment_target(db, account_id)
+    if source_target is None:
+        raise storage_targets.StorageError("现在没有存附件的网盘，不用迁移")
+    dest_target = storage_targets.get_target(db, account_id, dest_id)
+    if dest_target.id == source_target.id:
+        raise storage_targets.StorageError("新网盘就是现在存附件的网盘")
+    source = storage_targets.store_for(db, account_id, source_target.id, secret_key=secret_key)
+    dest = storage_targets.store_for(db, account_id, dest_target.id, secret_key=secret_key)
+    result = MigrateResult()
+    in_a_row = 0
+    for library in list_libraries_for_account(db, account_id, role="owner"):
+        bind_library(db, library.id)
+        attachments = [a for a in list_attachments_for_library(db, library_id=library.id) if a.remote_path]
+        db.commit()
+        for attachment in attachments:
+            result.total += 1
+            src = f"{source_target.attachment_folder}/{attachment.remote_path}"
+            dst = f"{dest_target.attachment_folder}/{attachment.remote_path}"
+            try:
+                found = dest.stat(dst)
+                if found is not None:
+                    if found.size == attachment.size:
+                        result.already += 1
+                    else:
+                        result.conflict += 1
+                    in_a_row = 0
+                    continue
+                with tempfile.TemporaryFile() as spool:
+                    if blob_store.exists(attachment.digest):
+                        with blob_store.open(attachment.digest) as local:
+                            while chunk := local.read(1 << 20):
+                                spool.write(chunk)
+                    else:
+                        for chunk in source.get(src):
+                            spool.write(chunk)
+                    spool.seek(0)
+                    dest.put(dst, spool)
+                stored = dest.stat(dst)
+                if stored is None or stored.size != attachment.size:
+                    raise RemoteStoreError("复制后新网盘上的文件大小对不上")
+                result.copied += 1
+                in_a_row = 0
+            except RemoteNotFound:
+                result.missing += 1
+                continue
+            except RemoteStoreError as exc:
+                result.failed += 1
+                result.error = str(exc)
+                in_a_row += 1
+                if isinstance(exc, RemoteAuthError) or in_a_row >= GIVE_UP_AFTER:
+                    return result
+                continue
+            if progress and result.copied % 10 == 0:
+                progress(result)
+    if not (result.failed or result.conflict or result.missing):
+        storage_targets.set_attachments(db, account_id, dest_target.id, True)
+        db.commit()
+        result.switched = True
+    return result

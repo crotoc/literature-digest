@@ -240,3 +240,61 @@ def test_tidy_never_overwrites_a_file_it_does_not_own(db, drive, blobs):
     [after] = list_attachments_for_work(db, work.id)
     assert result.moved == 1 and after.remote_path == "文库/L/x (1).pdf"
     assert drive.files["scholarMind/files/文库/L/x.pdf"][0] == b"someone else's file"
+
+
+def _second_drive(db, account, monkeypatch):
+    other = MemoryRemoteStore()
+    stores = {"https://other.example.org": other}
+    real = storage_targets.open_store
+    monkeypatch.setattr(storage_targets, "open_store",
+                        lambda url, username, password: stores.get(url) or real(url, username, password))
+    target, _ = storage_targets.create_target(
+        db, account.id, name="b", url="https://other.example.org", username="u", password="p",
+        folder="B", tiers={"settings"}, include_secrets=False, keep=1, frequency="", hour=3,
+        passphrase="a-long-enough-passphrase", secret_key=KEY, attachment_folder="B/files")
+    db.commit()
+    return target, other
+
+
+def test_migrate_copies_everything_then_switches_and_keeps_the_old_files(db, drive, blobs, monkeypatch):
+    account, first = _setup(db)
+    library, work = _paper(db, account, blobs)
+    attachment_sync.sync(db, account.id, secret_key=KEY, blob_store=blobs[0])
+    second, other = _second_drive(db, account, monkeypatch)
+    result = attachment_sync.migrate(db, account.id, second.id, secret_key=KEY, blob_store=blobs[0])
+    assert (result.copied, result.switched) == (1, True)
+    assert storage_targets.attachment_target(db, account.id).id == second.id
+    [(path, (data, _))] = other.files.items()
+    assert path.startswith("B/files/") and data == PDF
+    assert any(p.startswith("scholarMind/files/") for p in drive.files)          # 旧网盘上的没删
+    again = attachment_sync.migrate  # 已经切过去，再迁回去会重新复制到旧网盘上已有的位置：全是 already
+    back = again(db, account.id, first.id, secret_key=KEY, blob_store=blobs[0])
+    assert (back.copied, back.already, back.switched) == (0, 1, True)
+
+
+def test_migrate_does_not_switch_when_something_could_not_be_copied(db, drive, blobs, monkeypatch):
+    account, first = _setup(db)
+    library, work = _paper(db, account, blobs)
+    attachment_sync.sync(db, account.id, secret_key=KEY, blob_store=blobs[0])
+    second, other = _second_drive(db, account, monkeypatch)
+    bind_library(db, library)
+    [attachment] = list_attachments_for_work(db, work.id)
+    other.files[f"B/files/{attachment.remote_path}"] = (b"different size content!", None)
+    result = attachment_sync.migrate(db, account.id, second.id, secret_key=KEY, blob_store=blobs[0])
+    assert (result.conflict, result.switched) == (1, False)
+    assert storage_targets.attachment_target(db, account.id).id == first.id
+    assert other.files[f"B/files/{attachment.remote_path}"][0] == b"different size content!"
+
+
+def test_migrate_reads_from_the_old_drive_when_the_server_copy_is_gone(db, drive, blobs, monkeypatch):
+    from caps.blobstore import key_for
+    account, _first = _setup(db)
+    library, work = _paper(db, account, blobs)
+    attachment_sync.sync(db, account.id, secret_key=KEY, blob_store=blobs[0])
+    bind_library(db, library)
+    [attachment] = list_attachments_for_work(db, work.id)
+    blobs[1].delete(key_for(attachment.digest))
+    second, other = _second_drive(db, account, monkeypatch)
+    result = attachment_sync.migrate(db, account.id, second.id, secret_key=KEY, blob_store=blobs[0])
+    assert (result.copied, result.switched) == (1, True)
+    assert next(iter(other.files.values()))[0] == PDF

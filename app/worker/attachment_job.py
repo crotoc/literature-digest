@@ -14,9 +14,11 @@ from domain.schedules import list_due_schedules, mark_run
 JOB_KIND_ATTACHMENT_SYNC = "attachment_sync"
 JOB_KIND_ATTACHMENT_MOVE = "attachment_move"
 JOB_KIND_ATTACHMENT_TIDY = "attachment_tidy"
+JOB_KIND_ATTACHMENT_MIGRATE = "attachment_migrate"
 ATTACHMENT_SYNC_TRANSITIONS = {"queued": {"running"}, "running": {"succeeded", "failed"}}
 ATTACHMENT_MOVE_TRANSITIONS = ATTACHMENT_SYNC_TRANSITIONS
 ATTACHMENT_TIDY_TRANSITIONS = ATTACHMENT_SYNC_TRANSITIONS
+ATTACHMENT_MIGRATE_TRANSITIONS = ATTACHMENT_SYNC_TRANSITIONS
 
 
 def enqueue_attachment_sync(db: Session, *, account_id: int, verify: bool = False) -> JobDTO:
@@ -126,3 +128,35 @@ def run_attachment_tidy_job(db: Session, job: JobDTO) -> None:
     db.commit()
     if result.failed:
         raise storage_targets.StorageError(result.error or "有文件没改成名")
+
+
+def enqueue_attachment_migrate(db: Session, *, account_id: int, dest_id: int) -> JobDTO:
+    """把附件整个复制到另一个网盘。已经有一个在排队或跑就沿用它。"""
+    for state in ("queued", "running"):
+        for job in list_jobs(db, account_id=account_id, kind=JOB_KIND_ATTACHMENT_MIGRATE, status=state):
+            return job
+    return create_job(db, account_id=account_id, kind=JOB_KIND_ATTACHMENT_MIGRATE, payload={"dest_id": dest_id})
+
+
+def run_attachment_migrate_job(db: Session, job: JobDTO) -> None:
+    def report(result) -> None:
+        update_counts(db, job.id, {"total": result.total, "done": result.copied + result.already})
+        db.commit()
+
+    try:
+        result = attachment_sync.migrate(
+            db, job.account_id, int(job.payload["dest_id"]), secret_key=backups.default_paths().secret_key,
+            blob_store=blob_store(), progress=report)
+    except storage_targets.StorageError as exc:
+        update_counts(db, job.id, {"error": str(exc)})
+        db.commit()
+        raise
+    counts = {"total": result.total, "done": result.copied + result.already, "copied": result.copied,
+              "missing": result.missing, "conflict": result.conflict, "failed": result.failed}
+    if result.error:
+        counts["error"] = result.error
+    update_counts(db, job.id, counts)
+    db.commit()
+    if not result.switched:
+        raise storage_targets.StorageError(
+            result.error or f"没有切换：缺失 {result.missing} 个、新网盘上有大小不同的文件 {result.conflict} 个")
