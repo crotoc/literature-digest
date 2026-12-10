@@ -50,9 +50,9 @@ if (saveUrl) {
     const button = document.createElement("button");
     button.className = "toolbarButton";
     button.type = "button";
-    button.textContent = "保存到文献库";
-    button.title = "把批注保存进这个 PDF（网盘上的文件也会更新）";
-    button.style.cssText = "width:auto;padding:0 10px;font-size:13px;color:#fff;background:#2b8a3e;border-radius:4px;margin-right:6px";
+    button.textContent = "保存";
+    button.title = "保存到文献库：把批注写进这个 PDF（网盘上的文件也会更新）";
+    button.style.cssText = "flex:none;width:auto;min-width:56px;white-space:nowrap;padding:0 12px;font-size:14px;line-height:28px;color:#fff;background:#2b8a3e;border-radius:4px;margin-right:6px";
     button.addEventListener("click", () => save(button));
     right.prepend(button);
   });
