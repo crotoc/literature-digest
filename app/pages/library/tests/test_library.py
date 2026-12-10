@@ -2136,3 +2136,53 @@ def test_download_when_server_copy_is_gone_and_no_drive_says_why(client):
 
     assert response.status_code == 404
     assert "网盘" in response.text
+
+
+def _upload_pdf(client, library_url, work_id, data):
+    upload = client.post(f"{library_url}works/{work_id}/attachments/upload",
+                         files={"file": ("paper.pdf", data, "application/pdf")})
+    return re.search(r"attachments/(\d+)/download", upload.text).group(1)
+
+
+def test_annotate_opens_the_viewer_and_saving_replaces_the_content(client):
+    import hashlib
+    from urllib.parse import parse_qs, urlparse
+
+    _register(client, username="note7", email="note7@example.org")
+    work_id = _import_sample(client)
+    library_url = str(client.get("/library").url).replace("http://testserver", "")
+    original = b"%PDF-1.4\n%original\n%%EOF"
+    attachment_id = _upload_pdf(client, library_url, work_id, original)
+    base = f"{library_url}works/{work_id}/attachments/{attachment_id}"
+
+    opened = client.get(f"{base}/annotate", follow_redirects=False)
+    assert opened.status_code == 303 and opened.headers["location"].startswith("/static/pdfjs/web/viewer.html?")
+    query = parse_qs(urlparse(opened.headers["location"]).query)
+    assert query["saveUrl"] == [f"{base}/annotated"] and query["base"] == [hashlib.sha256(original).hexdigest()]
+
+    annotated = original + b"\n%highlight"
+    saved = client.post(f"{base}/annotated", files={"file": ("a.pdf", annotated, "application/pdf")},
+                        data={"base_digest": query["base"][0]})
+    assert saved.status_code == 200 and saved.json()["changed"] is True
+    assert saved.json()["digest"] == hashlib.sha256(annotated).hexdigest()
+    assert client.get(f"{base}/download").content == annotated
+
+    stale = client.post(f"{base}/annotated", files={"file": ("a.pdf", annotated + b"x", "application/pdf")},
+                        data={"base_digest": query["base"][0]})
+    assert stale.status_code == 409 and "已经变了" in stale.json()["detail"]
+    junk = client.post(f"{base}/annotated", files={"file": ("a.pdf", b"not a pdf", "application/pdf")},
+                       data={"base_digest": saved.json()["digest"]})
+    assert junk.status_code == 415
+
+
+def test_annotate_is_pdf_only_and_needs_login(client):
+    assert client.post("/l/x-1/works/1/attachments/1/annotated", files={"file": ("a.pdf", b"x")},
+                       data={"base_digest": ""}).status_code in (401, 303)
+    _register(client, username="note8", email="note8@example.org")
+    work_id = _import_sample(client)
+    library_url = str(client.get("/library").url).replace("http://testserver", "")
+    upload = client.post(f"{library_url}works/{work_id}/attachments/upload",
+                         files={"file": ("n.txt", b"hello", "text/plain")})
+    attachment_id = re.search(r"attachments/(\d+)/download", upload.text).group(1)
+    assert client.get(f"{library_url}works/{work_id}/attachments/{attachment_id}/annotate",
+                      follow_redirects=False).status_code == 415

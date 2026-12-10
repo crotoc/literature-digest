@@ -7,8 +7,10 @@ Range）——直接把文件对象交给 StreamingResponse 会按**行**迭代�
 
 from __future__ import annotations
 
+from urllib.parse import quote, urlencode
+
 from fastapi import APIRouter, Depends, Form, HTTPException, Request, UploadFile
-from fastapi.responses import RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 
 from app.pages.library.guards import (
     _require_attachment_in_library,
@@ -16,6 +18,7 @@ from app.pages.library.guards import (
     _require_work_in_library,
 )
 from app.pages.library.state import ListState, _back_to_list, _back_to_list_with_error, list_state
+from app.shell.attachment_annotate import AnnotateConflict, AnnotateRejected, replace_content
 from app.shell.attachment_fetch import AttachmentUnavailable, ensure_local
 from app.shell.backups import default_paths
 from app.shell.deps import blob_store, current_account, db
@@ -238,3 +241,52 @@ def view_attachment_route(
         content_type=attachment.content_type,
         inline=True,
     )
+
+
+@router.get("/l/{slug_and_id}/works/{work_id}/attachments/{attachment_id}/annotate")
+def annotate_attachment_route(
+    slug_and_id: str,
+    work_id: int,
+    attachment_id: int,
+    account: AccountDTO | None = Depends(current_account),
+    session=Depends(db),
+):
+    """打开带批注功能的阅读器。批注写进 PDF 本身，保存时由下面的 `annotated` 接口换掉附件内容。"""
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+    library_id = _require_library(session, account.id, slug_and_id)
+    _require_work_in_library(session, library_id, work_id)
+    attachment = _require_attachment_in_library(session, library_id, attachment_id)
+    if attachment.content_type != "application/pdf":
+        raise HTTPException(status_code=415, detail="只有 PDF 可以批注")
+    base = quote(f"/l/{slug_and_id}/works/{work_id}/attachments/{attachment_id}")
+    query = urlencode({"file": f"{base}/view", "saveUrl": f"{base}/annotated", "base": attachment.digest})
+    return RedirectResponse(f"/static/pdfjs/web/viewer.html?{query}", status_code=303)
+
+
+@router.post("/l/{slug_and_id}/works/{work_id}/attachments/{attachment_id}/annotated")
+def save_annotated_route(
+    slug_and_id: str,
+    work_id: int,
+    attachment_id: int,
+    file: UploadFile,
+    base_digest: str = Form(""),
+    account: AccountDTO | None = Depends(current_account),
+    session=Depends(db),
+    store=Depends(blob_store),
+):
+    if account is None:
+        raise HTTPException(status_code=401, detail="请先登录")
+    library_id = _require_library(session, account.id, slug_and_id)
+    _require_work_in_library(session, library_id, work_id)
+    _require_attachment_in_library(session, library_id, attachment_id)
+    try:
+        saved = replace_content(
+            session, account.id, attachment_id, file.file, base_digest=base_digest, blob_store=store,
+            secret_key=default_paths().secret_key)
+    except AnnotateConflict as error:
+        return JSONResponse({"detail": str(error)}, status_code=409)
+    except AnnotateRejected as error:
+        return JSONResponse({"detail": str(error)}, status_code=415)
+    return {"digest": saved.attachment.digest, "size": saved.attachment.size, "changed": saved.changed,
+            "warning": saved.warning}

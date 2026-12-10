@@ -22,8 +22,9 @@ from infra.db import bind_account, bind_library
 
 log = logging.getLogger(__name__)
 
-#: 记账后至少等这么久：同样内容的新上传是「先落字节、后提交记录」，立刻清会删掉它
-GRACE_SECONDS = 3600
+#: 记账后至少等这么久：同样内容的新上传是「先落字节、后提交记录」，立刻清会删掉它；
+#: 批注保存换掉旧版本后，这段时间也是出错时的后悔窗口（7 天）
+GRACE_SECONDS = 7 * 24 * 3600
 
 
 def marks_dir(blob_root: Path) -> Path:

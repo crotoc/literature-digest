@@ -296,6 +296,10 @@
                           {% if attachment.content_type in viewable_content_types %}
                             <a class="attachment-action" target="_blank" title="在线查看" aria-label="在线查看 {{ attachment.filename }}"
                                href="/l/{{ slug_and_id }}/works/{{ card.work.id }}/attachments/{{ attachment.id }}/view">👁</a>
+                            {% if attachment.content_type == "application/pdf" %}
+                              <a class="attachment-action" target="_blank" title="批注（保存后写进 PDF）" aria-label="批注 {{ attachment.filename }}"
+                                 href="/l/{{ slug_and_id }}/works/{{ card.work.id }}/attachments/{{ attachment.id }}/annotate">✎</a>
+                            {% endif %}
                           {% endif %}
                           <a class="attachment-action" title="下载" aria-label="下载 {{ attachment.filename }}"
                              href="/l/{{ slug_and_id }}/works/{{ card.work.id }}/attachments/{{ attachment.id }}/download">⬇</a>
