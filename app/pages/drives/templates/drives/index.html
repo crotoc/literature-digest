@@ -55,6 +55,9 @@
           {% if attachment_status.changed %}<span class="small text-warning">网盘上被改过 {{ attachment_status.changed }} 个（没有覆盖）</span>{% endif %}
           {% if attachment_status.error %}<span class="small text-danger">{{ attachment_status.error }}</span>{% endif %}
           <form method="post" action="/drives/{{ t.id }}/attachments"><input type="hidden" name="on" value="1"><button class="btn btn-sm btn-outline-primary" type="submit">立即核对并补传</button></form>
+          {% if attachment_status.tidying %}<span class="small">正在整理文件名…</span>{% else %}
+          <form method="post" action="/drives/{{ t.id }}/tidy" onsubmit="return confirm('按现在的文献信息和命名规则，把网盘上已传的文件改成该有的名字（只在网盘内部改名，不重传）？');"><button class="btn btn-sm btn-outline-primary" type="submit">按命名规则整理文件名</button></form>{% endif %}
+          {% if attachment_status.tidy_error %}<span class="small text-danger">{{ attachment_status.tidy_error }}</span>{% endif %}
           <form method="post" action="/drives/{{ t.id }}/attachments"><button class="btn btn-sm btn-outline-secondary" type="submit">不再往这里存附件</button></form>
         {% else %}
           <form method="post" action="/drives/{{ t.id }}/attachments"

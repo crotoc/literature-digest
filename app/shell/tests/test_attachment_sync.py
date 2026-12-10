@@ -202,3 +202,41 @@ def test_verify_restores_files_that_vanished_and_leaves_edited_ones_alone(db, dr
 
 def test_characters_that_proxies_reject_never_reach_the_drive():
     assert attachment_sync.drive_safe("files/a#1/50% off; yes.pdf") == "files/aNo.1/50 pct off, yes.pdf"
+
+
+def test_tidy_renames_files_on_the_drive_after_the_metadata_changes(db, drive, blobs):
+    from domain.works import update_work
+    account, _target = _setup(db)
+    library, work = _paper(db, account, blobs)
+    attachment_sync.sync(db, account.id, secret_key=KEY, blob_store=blobs[0])
+    bind_library(db, library)
+    [before] = list_attachments_for_work(db, work.id)
+    assert before.remote_path.startswith("文库/W/")
+    update_work(db, work.id, authors=(Person(family="Li"),))
+    db.commit()
+    result = attachment_sync.tidy(db, account.id, secret_key=KEY)
+    assert (result.moved, result.failed) == (1, 0)
+    bind_library(db, library)
+    [after] = list_attachments_for_work(db, work.id)
+    assert after.remote_path.startswith("文库/L/")
+    assert f"scholarMind/files/{before.remote_path}" not in drive.files
+    assert f"scholarMind/files/{after.remote_path}" in drive.files
+    again = attachment_sync.tidy(db, account.id, secret_key=KEY)
+    assert (again.moved, again.same) == (0, 1)
+
+
+def test_tidy_never_overwrites_a_file_it_does_not_own(db, drive, blobs):
+    from domain.works import update_work
+    account, _target = _setup(db)
+    library, work = _paper(db, account, blobs)
+    attachment_sync.sync(db, account.id, secret_key=KEY, blob_store=blobs[0])
+    bind_library(db, library)
+    [before] = list_attachments_for_work(db, work.id)
+    update_work(db, work.id, authors=(Person(family="Li"),))
+    db.commit()
+    drive.files["scholarMind/files/文库/L/x.pdf"] = (b"someone else's file", None)
+    result = attachment_sync.tidy(db, account.id, secret_key=KEY)
+    bind_library(db, library)
+    [after] = list_attachments_for_work(db, work.id)
+    assert result.moved == 1 and after.remote_path == "文库/L/x (1).pdf"
+    assert drive.files["scholarMind/files/文库/L/x.pdf"][0] == b"someone else's file"

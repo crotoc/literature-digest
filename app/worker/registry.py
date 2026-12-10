@@ -25,10 +25,13 @@ from app.shell.deps import blob_store
 from app.worker.attachment_job import (
     ATTACHMENT_MOVE_TRANSITIONS,
     ATTACHMENT_SYNC_TRANSITIONS,
+    ATTACHMENT_TIDY_TRANSITIONS,
     JOB_KIND_ATTACHMENT_MOVE,
     JOB_KIND_ATTACHMENT_SYNC,
+    JOB_KIND_ATTACHMENT_TIDY,
     run_attachment_move_job,
     run_attachment_sync_job,
+    run_attachment_tidy_job,
 )
 from app.worker.backup_job import (
     JOB_KIND_LOCAL_BACKUP,
@@ -194,6 +197,12 @@ _TABLE: tuple[Handler, ...] = (
         kind=JOB_KIND_ATTACHMENT_MOVE,
         run=run_attachment_move_job,
         transitions=ATTACHMENT_MOVE_TRANSITIONS,
+        timeout_seconds=3600,
+    ),
+    Handler(
+        kind=JOB_KIND_ATTACHMENT_TIDY,
+        run=run_attachment_tidy_job,
+        transitions=ATTACHMENT_TIDY_TRANSITIONS,
         timeout_seconds=3600,
     ),
     Handler(

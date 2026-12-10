@@ -225,3 +225,102 @@ def relocate(
         storage_targets.finish_attachment_move(db, account_id, target.id)
         db.commit()
     return result
+
+
+@dataclass
+class TidyResult:
+    total: int = 0
+    moved: int = 0          # 在网盘内部改了名/换了文件夹
+    same: int = 0           # 本来就是该有的名字
+    missing: int = 0        # 网盘上找不到这个文件，没动
+    failed: int = 0
+    error: str = ""
+
+
+def _free_name(store: RemoteStore, root: str, wanted: str, taken: set[str], current: str) -> str:
+    """`wanted` 或带 `(1)`、`(2)` 的变体里第一个没被占的；自己现在的名字不算被占。"""
+    stem, dot, ext = wanted.rpartition(".")
+    if not dot or "/" in ext:
+        stem, ext = wanted, ""
+    number = 0
+    while True:
+        path = wanted if not number else f"{stem} ({number}){'.' + ext if ext else ''}"
+        number += 1
+        if path == current:
+            return path
+        if path.lower() in taken:
+            continue
+        if store.stat(f"{root}/{path}") is None:
+            return path
+
+
+def tidy(
+    db: Session, account_id: int, *, secret_key: str, progress: Callable[[TidyResult], None] | None = None,
+) -> TidyResult:
+    """按**现在**的文献信息和命名规则，把网盘上已传的文件改成该有的名字（网盘内部移动，不重传）。
+    改了题目/作者、换了命名模板之后用。移动成功才改指针；不碰不是系统传上去的文件。"""
+    from features.uploading import attachment_folder, resolve_naming_template
+    target = storage_targets.attachment_target(db, account_id)
+    if target is None:
+        raise storage_targets.StorageError("还没有指定存附件的网盘")
+    store = storage_targets.store_for(db, account_id, target.id, secret_key=secret_key)
+    naming = resolve_naming_template(db, account_id=account_id)
+    root = target.attachment_folder
+    result = TidyResult()
+    in_a_row = 0
+    for library in list_libraries_for_account(db, account_id, role="owner"):
+        bind_library(db, library.id)
+        attachments = list_attachments_for_library(db, library_id=library.id)
+        by_work: dict[int, list[AttachmentDTO]] = {}
+        for attachment in attachments:
+            by_work.setdefault(attachment.work_id, []).append(attachment)
+        taken = {a.remote_path.lower() for a in attachments if a.remote_path}
+        base = _UNSAFE.sub(" ", library.name).strip(" .") or str(library.id)
+        for work_id, group in by_work.items():
+            if not any(a.remote_path for a in group):
+                continue
+            try:
+                work = get_work(db, work_id, include_deleted=True)
+            except WorkNotFound:
+                continue
+            db.commit()
+            for attachment in group:
+                if not attachment.remote_path:
+                    continue
+                result.total += 1
+                folder = attachment_folder(work, attachment, group, naming)
+                wanted = drive_safe("/".join(p for p in (base, folder, attachment.filename) if p))
+                current = attachment.remote_path
+                taken.discard(current.lower())
+                try:
+                    path = _free_name(store, root, wanted, taken, current)
+                    if path != current:
+                        try:
+                            store.move(f"{root}/{current}", f"{root}/{path}")
+                        except RemoteExists:                       # 被占了（不是系统传的），换下一个名字
+                            taken.add(path.lower())
+                            path = _free_name(store, root, wanted, taken, current)
+                            store.move(f"{root}/{current}", f"{root}/{path}")
+                except RemoteNotFound:
+                    result.missing += 1
+                    taken.add(current.lower())
+                    continue
+                except RemoteStoreError as exc:
+                    result.failed += 1
+                    result.error = str(exc)
+                    taken.add(current.lower())
+                    in_a_row += 1
+                    if isinstance(exc, RemoteAuthError) or in_a_row >= GIVE_UP_AFTER:
+                        return result
+                    continue
+                in_a_row = 0
+                taken.add(path.lower())
+                if path == current:
+                    result.same += 1
+                    continue
+                set_remote_location(db, attachment.id, remote_path=path)
+                db.commit()
+                result.moved += 1
+                if progress and result.moved % 20 == 0:
+                    progress(result)
+    return result

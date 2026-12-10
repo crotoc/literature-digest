@@ -13,8 +13,10 @@ from domain.schedules import list_due_schedules, mark_run
 
 JOB_KIND_ATTACHMENT_SYNC = "attachment_sync"
 JOB_KIND_ATTACHMENT_MOVE = "attachment_move"
+JOB_KIND_ATTACHMENT_TIDY = "attachment_tidy"
 ATTACHMENT_SYNC_TRANSITIONS = {"queued": {"running"}, "running": {"succeeded", "failed"}}
 ATTACHMENT_MOVE_TRANSITIONS = ATTACHMENT_SYNC_TRANSITIONS
+ATTACHMENT_TIDY_TRANSITIONS = ATTACHMENT_SYNC_TRANSITIONS
 
 
 def enqueue_attachment_sync(db: Session, *, account_id: int, verify: bool = False) -> JobDTO:
@@ -94,3 +96,33 @@ def run_attachment_move_job(db: Session, job: JobDTO) -> None:
     if result.failed or result.conflict:
         raise storage_targets.StorageError(
             result.error or f"有 {result.conflict} 个文件在新位置已经有一个大小不同的文件，没有覆盖")
+
+
+def enqueue_attachment_tidy(db: Session, *, account_id: int) -> JobDTO:
+    """按现在的命名规则整理网盘上的文件名。已经有一个在排队或跑就沿用它。"""
+    for state in ("queued", "running"):
+        for job in list_jobs(db, account_id=account_id, kind=JOB_KIND_ATTACHMENT_TIDY, status=state):
+            return job
+    return create_job(db, account_id=account_id, kind=JOB_KIND_ATTACHMENT_TIDY, payload={})
+
+
+def run_attachment_tidy_job(db: Session, job: JobDTO) -> None:
+    def report(result) -> None:
+        update_counts(db, job.id, {"total": result.total, "done": result.moved + result.same})
+        db.commit()
+
+    try:
+        result = attachment_sync.tidy(
+            db, job.account_id, secret_key=backups.default_paths().secret_key, progress=report)
+    except storage_targets.StorageError as exc:
+        update_counts(db, job.id, {"error": str(exc)})
+        db.commit()
+        raise
+    counts = {"total": result.total, "done": result.moved + result.same, "moved": result.moved,
+              "missing": result.missing, "failed": result.failed}
+    if result.error:
+        counts["error"] = result.error
+    update_counts(db, job.id, counts)
+    db.commit()
+    if result.failed:
+        raise storage_targets.StorageError(result.error or "有文件没改成名")
