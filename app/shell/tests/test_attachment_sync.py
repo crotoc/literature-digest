@@ -298,3 +298,65 @@ def test_migrate_reads_from_the_old_drive_when_the_server_copy_is_gone(db, drive
     result = attachment_sync.migrate(db, account.id, second.id, secret_key=KEY, blob_store=blobs[0])
     assert (result.copied, result.switched) == (1, True)
     assert next(iter(other.files.values()))[0] == PDF
+
+
+def _synced_one(db, drive, blobs):
+    account, _target = _setup(db)
+    library, work = _paper(db, account, blobs)
+    attachment_sync.sync(db, account.id, secret_key=KEY, blob_store=blobs[0])
+    bind_library(db, library)
+    [attachment] = list_attachments_for_work(db, work.id)
+    return account, library, work, attachment
+
+
+def test_check_index_leaves_good_files_alone(db, drive, blobs):
+    account, *_ = _synced_one(db, drive, blobs)
+    result = attachment_sync.check_index(db, account.id, secret_key=KEY, blob_store=blobs[0])
+    assert (result.total, result.ok, result.refound, result.changed, result.lost) == (1, 1, 0, [], 0)
+
+
+def test_check_index_finds_a_file_that_was_renamed_on_the_drive(db, drive, blobs):
+    account, library, work, attachment = _synced_one(db, drive, blobs)
+    old = f"scholarMind/files/{attachment.remote_path}"
+    drive.files["scholarMind/files/我自己整理的/随便取的名字.pdf"] = drive.files.pop(old)
+    result = attachment_sync.check_index(db, account.id, secret_key=KEY, blob_store=blobs[0])
+    assert (result.refound, result.lost, result.missing) == (1, 0, 0)
+    bind_library(db, library)
+    [after] = list_attachments_for_work(db, work.id)
+    assert after.remote_path == "我自己整理的/随便取的名字.pdf"
+
+
+def test_check_index_does_not_take_a_different_file_of_the_same_size(db, drive, blobs):
+    account, library, work, attachment = _synced_one(db, drive, blobs)
+    old = f"scholarMind/files/{attachment.remote_path}"
+    drive.files.pop(old)
+    drive.files["scholarMind/files/别的/another.pdf"] = (b"X" * attachment.size, None)
+    result = attachment_sync.check_index(db, account.id, secret_key=KEY, blob_store=blobs[0])
+    assert (result.refound, result.missing) == (0, 1)                 # 服务器上还有，同步会重传
+    bind_library(db, library)
+    assert list_attachments_for_work(db, work.id)[0].remote_path == attachment.remote_path
+
+
+def test_check_index_reports_a_changed_file_and_only_accepts_when_asked(db, drive, blobs):
+    account, library, work, attachment = _synced_one(db, drive, blobs)
+    path = f"scholarMind/files/{attachment.remote_path}"
+    drive.files[path] = (PDF + b"\n%annotated by another tool", None)
+    result = attachment_sync.check_index(db, account.id, secret_key=KEY, blob_store=blobs[0])
+    assert result.changed == [attachment.id] and result.accepted == 0
+    bind_library(db, library)
+    assert list_attachments_for_work(db, work.id)[0].digest == attachment.digest
+    accepted = attachment_sync.check_index(db, account.id, secret_key=KEY, blob_store=blobs[0], accept_changed=True)
+    assert accepted.accepted == 1
+    bind_library(db, library)
+    [after] = list_attachments_for_work(db, work.id)
+    assert after.digest != attachment.digest and after.size == len(PDF + b"\n%annotated by another tool")
+    assert blobs[0].exists(after.digest)
+
+
+def test_check_index_says_lost_when_neither_side_has_it(db, drive, blobs):
+    from caps.blobstore import key_for
+    account, library, work, attachment = _synced_one(db, drive, blobs)
+    drive.files.pop(f"scholarMind/files/{attachment.remote_path}")
+    blobs[1].delete(key_for(attachment.digest))
+    result = attachment_sync.check_index(db, account.id, secret_key=KEY, blob_store=blobs[0])
+    assert (result.lost, result.missing) == (1, 0)

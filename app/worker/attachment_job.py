@@ -15,10 +15,12 @@ JOB_KIND_ATTACHMENT_SYNC = "attachment_sync"
 JOB_KIND_ATTACHMENT_MOVE = "attachment_move"
 JOB_KIND_ATTACHMENT_TIDY = "attachment_tidy"
 JOB_KIND_ATTACHMENT_MIGRATE = "attachment_migrate"
+JOB_KIND_ATTACHMENT_CHECK = "attachment_check"
 ATTACHMENT_SYNC_TRANSITIONS = {"queued": {"running"}, "running": {"succeeded", "failed"}}
 ATTACHMENT_MOVE_TRANSITIONS = ATTACHMENT_SYNC_TRANSITIONS
 ATTACHMENT_TIDY_TRANSITIONS = ATTACHMENT_SYNC_TRANSITIONS
 ATTACHMENT_MIGRATE_TRANSITIONS = ATTACHMENT_SYNC_TRANSITIONS
+ATTACHMENT_CHECK_TRANSITIONS = ATTACHMENT_SYNC_TRANSITIONS
 
 
 def enqueue_attachment_sync(db: Session, *, account_id: int, verify: bool = False) -> JobDTO:
@@ -160,3 +162,32 @@ def run_attachment_migrate_job(db: Session, job: JobDTO) -> None:
     if not result.switched:
         raise storage_targets.StorageError(
             result.error or f"没有切换：缺失 {result.missing} 个、新网盘上有大小不同的文件 {result.conflict} 个")
+
+
+def enqueue_attachment_check(db: Session, *, account_id: int, accept_changed: bool = False) -> JobDTO:
+    """核对网盘上的文件和记录，把挪走/改名的按内容找回。`accept_changed`：接受网盘上被改过的新版本。"""
+    for state in ("queued", "running"):
+        for job in list_jobs(db, account_id=account_id, kind=JOB_KIND_ATTACHMENT_CHECK, status=state):
+            return job
+    return create_job(db, account_id=account_id, kind=JOB_KIND_ATTACHMENT_CHECK,
+                      payload={"accept_changed": accept_changed})
+
+
+def run_attachment_check_job(db: Session, job: JobDTO) -> None:
+    try:
+        result = attachment_sync.check_index(
+            db, job.account_id, secret_key=backups.default_paths().secret_key, blob_store=blob_store(),
+            accept_changed=bool(job.payload.get("accept_changed")))
+    except storage_targets.StorageError as exc:
+        update_counts(db, job.id, {"error": str(exc)})
+        db.commit()
+        raise
+    counts = {"total": result.total, "done": result.ok + result.refound + result.accepted, "ok": result.ok,
+              "refound": result.refound, "changed": len(result.changed), "missing": result.missing,
+              "lost": result.lost, "accepted": result.accepted, "failed": result.failed}
+    if result.error:
+        counts["error"] = result.error
+    update_counts(db, job.id, counts)
+    db.commit()
+    if result.failed:
+        raise storage_targets.StorageError(result.error or "核对时有文件出错")

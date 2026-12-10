@@ -10,10 +10,12 @@ from app.shell.deps import current_account, db
 from app.shell.settings_tabs import menu_context
 from app.shell.templating import templates
 from app.worker.attachment_job import (
+    JOB_KIND_ATTACHMENT_CHECK,
     JOB_KIND_ATTACHMENT_MIGRATE,
     JOB_KIND_ATTACHMENT_MOVE,
     JOB_KIND_ATTACHMENT_SYNC,
     JOB_KIND_ATTACHMENT_TIDY,
+    enqueue_attachment_check,
     enqueue_attachment_migrate,
     enqueue_attachment_move,
     enqueue_attachment_sync,
@@ -33,13 +35,13 @@ def _key() -> str:
     return backups.default_paths().secret_key
 
 
-def _job_state(session, account: AccountDTO, kind: str) -> dict:
+def _job_state(session, account: AccountDTO, kind: str, extra=()) -> dict:
     jobs = list_jobs(session, account_id=account.id, kind=kind)
     last = max(jobs, key=lambda j: j.id, default=None)
     counts = (last.counts or {}) if last else {}
     return {"running": bool(last and last.status in ("queued", "running")), "error": counts.get("error", ""),
             "missing": counts.get("missing", 0), "changed": counts.get("changed", 0),
-            "conflict": counts.get("conflict", 0)}
+            "conflict": counts.get("conflict", 0), **{key: counts.get(key, 0) for key in extra}}
 
 
 def _attachment_status(session, account: AccountDTO) -> dict | None:
@@ -52,8 +54,12 @@ def _attachment_status(session, account: AccountDTO) -> dict | None:
     move = _job_state(session, account, JOB_KIND_ATTACHMENT_MOVE)
     tidy = _job_state(session, account, JOB_KIND_ATTACHMENT_TIDY)
     migrate = _job_state(session, account, JOB_KIND_ATTACHMENT_MIGRATE)
+    check = _job_state(session, account, JOB_KIND_ATTACHMENT_CHECK, extra=("refound", "lost", "accepted"))
     return {"done": done, "total": total, "running": sync["running"], "error": sync["error"],
             "missing": sync["missing"], "changed": sync["changed"],
+            "checking": check["running"], "check_error": check["error"], "check_changed": check["changed"],
+            "check_refound": check["refound"], "check_lost": check["lost"], "check_missing": check["missing"],
+            "check_accepted": check["accepted"],
             "migrating": migrate["running"], "migrate_error": migrate["error"], "migrate_conflict": migrate["conflict"],
             "tidying": tidy["running"], "tidy_error": tidy["error"], "tidy_missing": tidy["missing"],
             "moving": move["running"], "move_error": move["error"], "move_conflict": move["conflict"]}
@@ -186,6 +192,26 @@ def evict_drive_route(
         return {"message": "已保存。稍后后台会把超出缓存上限的、已经安全传到网盘的附件副本删掉。"}
 
     return _act(request, session, account, toggle)
+
+
+@router.post("/drives/{target_id}/check", response_class=HTMLResponse)
+def check_attachments_route(
+    request: Request, target_id: int, accept: str = Form(""),
+    account: AccountDTO | None = Depends(current_account), session=Depends(db),
+):
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+
+    def check():
+        target = storage_targets.get_target(session, account.id, target_id)
+        if not target.attachments:
+            raise storage_targets.StorageError("附件没有存在这个网盘上")
+        enqueue_attachment_check(session, account_id=account.id, accept_changed=bool(accept))
+        if accept:
+            return {"message": "已开始接受网盘上被改过的新版本（只更新记录，不会写回网盘）。"}
+        return {"message": "已开始核对：文件被挪走或改过名的会按内容找回，被改过内容的会列出来等你决定。"}
+
+    return _act(request, session, account, check)
 
 
 @router.post("/drives/{target_id}/migrate", response_class=HTMLResponse)

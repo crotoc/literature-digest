@@ -10,13 +10,13 @@ from __future__ import annotations
 import hashlib
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from sqlalchemy.orm import Session
 
 from app.shell import storage_targets
 from caps.remotestore import RemoteAuthError, RemoteExists, RemoteNotFound, RemoteStore, RemoteStoreError
-from domain.attachments import AttachmentDTO, list_attachments_for_library, set_remote_location
+from domain.attachments import AttachmentDTO, list_attachments_for_library, set_content, set_remote_location
 from domain.libraries import list_libraries_for_account
 from domain.works import WorkNotFound, get_work
 from infra.db import bind_library
@@ -404,3 +404,100 @@ def migrate(
         db.commit()
         result.switched = True
     return result
+
+
+@dataclass
+class CheckResult:
+    total: int = 0
+    ok: int = 0
+    refound: int = 0        # 文件被挪过/改过名，按内容在网盘上找回来了，指针已改
+    changed: list[int] = field(default_factory=list)   # 路径上有文件但内容变了（附件 id），等用户决定
+    missing: int = 0        # 网盘上找不到，服务器上有（同步时会重传）
+    lost: int = 0           # 网盘和服务器上都没有
+    accepted: int = 0       # 用户选了接受新版本的
+    failed: int = 0
+    error: str = ""
+
+
+def _digest_of(store: RemoteStore, path: str) -> tuple[str, int]:
+    seen, size = hashlib.sha256(), 0
+    for chunk in store.get(path):
+        seen.update(chunk)
+        size += len(chunk)
+    return seen.hexdigest(), size
+
+
+def check_index(
+    db: Session, account_id: int, *, secret_key: str, blob_store, accept_changed: bool = False,
+    progress: Callable[[CheckResult], None] | None = None,
+) -> CheckResult:
+    """核对网盘上的文件和记录对不对得上，把被挪走/改名的文件按内容找回来。
+
+    - 指针处有文件且大小一致 → 正常（不下载；要逐字节核对用同步里的「核对」）。
+    - 否则在网盘上**没有任何记录指着**的文件里，找大小一样的，下载算 sha256，对上了就把指针改过去。
+    - 指针处有文件但内容变了、又没找回 → 记下来；`accept_changed` 才接受网盘上的新版本
+      （更新记录里的哈希和大小，旧字节交给「记账后再删」）。接受是**网盘 → 记录**，从不写回网盘。
+    """
+    target = storage_targets.attachment_target(db, account_id)
+    if target is None:
+        raise storage_targets.StorageError("还没有指定存附件的网盘")
+    store = storage_targets.store_for(db, account_id, target.id, secret_key=secret_key)
+    root = target.attachment_folder
+    prefix = root + "/"
+    listing = {o.path[len(prefix):]: o.size for o in store.list(root) if o.path.startswith(prefix)}
+    result = CheckResult()
+    everything: list[tuple[int, AttachmentDTO]] = []
+    for library in list_libraries_for_account(db, account_id, role="owner"):
+        bind_library(db, library.id)
+        for a in list_attachments_for_library(db, library_id=library.id):
+            if a.remote_path:
+                everything.append((library.id, a))
+    db.commit()
+    claimed = {a.remote_path for _, a in everything}
+    unclaimed: dict[int, list[str]] = {}
+    for path, size in listing.items():
+        if path not in claimed:
+            unclaimed.setdefault(size, []).append(path)
+    for library_id, attachment in everything:
+        result.total += 1
+        path = attachment.remote_path
+        if listing.get(path) == attachment.size:
+            result.ok += 1
+            continue
+        try:
+            found = next((c for c in unclaimed.get(attachment.size, [])
+                          if _digest_of(store, f"{root}/{c}")[0] == attachment.digest), None)
+            if found is not None:
+                unclaimed[attachment.size].remove(found)
+                bind_library(db, library_id)
+                set_remote_location(db, attachment.id, remote_path=found)
+                db.commit()
+                result.refound += 1
+            elif path in listing:                                      # 路径上的文件变了
+                if accept_changed:
+                    stored = blob_store.put(store_stream(store, f"{root}/{path}")).blob
+                    bind_library(db, library_id)
+                    set_content(db, attachment.id, digest=stored.digest, size=stored.size)
+                    db.commit()
+                    blob_store.delete(attachment.digest)               # 记账：没人用了才真删
+                    result.accepted += 1
+                else:
+                    result.changed.append(attachment.id)
+            elif blob_store.exists(attachment.digest):
+                result.missing += 1
+            else:
+                result.lost += 1
+        except RemoteStoreError as exc:
+            result.failed += 1
+            result.error = str(exc)
+            if isinstance(exc, RemoteAuthError):
+                return result
+        if progress and (result.refound + result.accepted) % 10 == 0:
+            progress(result)
+    return result
+
+
+def store_stream(store: RemoteStore, path: str):
+    """把网盘上的文件做成可 `read` 的流，给 `BlobStore.put` 用。"""
+    from app.shell.attachment_fetch import _IterStream
+    return _IterStream(store.get(path))

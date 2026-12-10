@@ -59,7 +59,8 @@ def ensure_local(db: Session, account_id: int, attachment: AttachmentDTO, *, blo
     except (RemoteStoreError, storage_targets.StorageError) as error:
         raise AttachmentUnavailable(f"从网盘取回失败：{error}") from error
     except BlobStoreError:
-        raise AttachmentUnavailable("网盘上的文件和记录的内容对不上，没有使用") from None
+        raise AttachmentUnavailable(
+            "网盘上的文件和记录的内容对不上，没有使用。可能被别的工具改过，到设置→网盘点「检查索引」") from None
     log.info("附件 %s 从网盘取回：%s", attachment.id, path)
     if target.attachment_evict:
         # 取回的文件进了缓存，排一次同步让缓存超上限时清理（函数内导入：shell 不在加载时依赖 worker）

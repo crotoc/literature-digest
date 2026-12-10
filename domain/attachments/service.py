@@ -208,6 +208,16 @@ def set_remote_location(db: Session, attachment_id: int, *, remote_path: str) ->
     db.flush()
 
 
+def set_content(db: Session, attachment_id: int, *, digest: str, size: int) -> AttachmentDTO:
+    """这条附件的内容换成另一份（网盘上的文件被别的工具改过、用户选择接受新版本时）。
+    不碰旧 digest 的字节：旧的有没有别人用、该不该清，是调用方的事。"""
+    row = _get_attachment_row(db, attachment_id)
+    row.digest = digest
+    row.size = size
+    db.flush()
+    return _attachment_dto(row)
+
+
 def count_references(db: Session, digest: str) -> int:
     """这个 digest 现在被多少条附件记录引用着——`caps/blobstore` 的内容去重
     意味着同一个 digest 可能同时被好几篇文献、好几个附件引用，删除任何一个

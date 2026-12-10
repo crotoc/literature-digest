@@ -117,3 +117,16 @@ def test_migrate_needs_another_drive_and_queues_a_job(client, drive):
         bind_account(session, 1)
         [job] = list_jobs(session, account_id=1, kind=JOB_KIND_ATTACHMENT_MIGRATE)
         assert job.payload == {"dest_id": 2}
+
+
+def test_check_index_button_queues_a_job(client, drive):
+    from app.worker.attachment_job import JOB_KIND_ATTACHMENT_CHECK
+    _register(client, "alice")
+    client.post("/drives", data=ADD)
+    assert "附件没有存在" in client.post("/drives/1/check").text
+    client.post("/drives/1/attachments", data={"on": "1"})
+    assert "已开始核对" in client.post("/drives/1/check").text
+    for session in client.app.dependency_overrides[db_dependency]():
+        bind_account(session, 1)
+        [job] = list_jobs(session, account_id=1, kind=JOB_KIND_ATTACHMENT_CHECK)
+        assert job.payload == {"accept_changed": False}

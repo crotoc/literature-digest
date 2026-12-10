@@ -15,6 +15,7 @@ from domain.attachments.contract import (
     list_work_ids_with_pdf,
     rename_attachment,
     set_main_attachment,
+    set_content,
     set_remote_location,
 )
 
@@ -33,5 +34,6 @@ __all__ = [
     "list_work_ids_with_pdf",
     "rename_attachment",
     "set_main_attachment",
+    "set_content",
     "set_remote_location",
 ]
