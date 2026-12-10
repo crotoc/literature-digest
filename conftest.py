@@ -14,6 +14,5 @@ os.environ.setdefault("APP_SECRET_SALT", "test-salt-123456")
 os.environ.setdefault("DATABASE_URL", f"sqlite:///{_TMP}/test.sqlite3")
 os.environ.setdefault("BLOB_ROOT", f"{_TMP}/blobs")
 os.environ.setdefault("LOG_FILE", f"{_TMP}/app.log")
-# `.env` 里可能已经切成分库、指着真实数据目录；测试一律从单库默认值和临时目录出发
-os.environ.setdefault("TENANCY", "single")
+# `.env` 里的 DATA_ROOT 指着真实数据目录；测试一律用临时目录
 os.environ.setdefault("DATA_ROOT", f"{_TMP}/data")

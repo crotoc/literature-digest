@@ -16,7 +16,7 @@ from domain.accounts import create_account
 from domain.attachments import delete_attachment, list_attachments_for_work
 from domain.libraries import create_library
 from domain.works import create_work
-from infra.db import bind_account, bind_library, new_memory_session_factory, new_routed_memory_factory
+from infra.db import bind_account, bind_library, new_memory_session_factory
 
 
 def enqueue_due_syncs(*args, **kwargs):
@@ -32,10 +32,9 @@ KEY = derive_key("sync-test-instance-secret", salt="sync-salt-1", purpose="conne
 PDF = b"%PDF-1.4\n%sync test\n%%EOF"
 
 
-@pytest.fixture(params=["single", "routed"])
-def db(request):
-    factory = new_memory_session_factory() if request.param == "single" else new_routed_memory_factory()
-    with factory() as session:
+@pytest.fixture()
+def db():
+    with new_memory_session_factory()() as session:
         yield session
 
 

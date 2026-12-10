@@ -40,7 +40,7 @@ app/       ← 只调 features / domain 的 contract；唯一允许横向组合�
 ## 写代码时最容易犯的几条（完整 10 条见 refs）
 
 1. 判断 identifier 是否存在**直接查表**，不信 SQLAlchemy relationship 缓存
-2. `init_db()` 必须晚于 `registry.discover()`（否则新进程首次请求 no such table）
+2. 第一次访问数据库必须晚于 `registry.discover()`（库文件按当时已 import 的 models 建表）
 3. 不用 `@app.exception_handler(Exception)`——会丢 `X-Request-Id`；异常处理在自家中间件里
 4. `container_class` 是可覆盖的 Jinja block，不要写死
 5. 不要 API + form 双套路由，一条路由 + HTMX
@@ -49,6 +49,6 @@ app/       ← 只调 features / domain 的 contract；唯一允许横向组合�
 8. 不造不入库的影子 ORM 对象，不用魔法主键
 9. 状态和错误消息分两个字段（`status` + `reason` + 显式转移表）
 10. **加/改列必须走 alembic**（`revision --autogenerate` → 看一眼 → `upgrade head`），
-    不要手动 `ALTER TABLE`：`init_db()` 的 `create_all` 不会给已存在的表加列，
+    不要手动 `ALTER TABLE`：建库时的 `create_all` 不会给已存在的表加列，
     手动改过的库和迁移链就此分叉。第一个版本是
     `migrations/versions/5fff76785273_*.py`，它的 docstring 里写了全过程

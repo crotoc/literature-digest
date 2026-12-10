@@ -7,7 +7,7 @@ import pytest
 from app.main import create_app
 from app.shell.testing import test_client as _test_client
 
-_app = create_app(create_tables=False)
+_app = create_app()
 
 
 @pytest.fixture()

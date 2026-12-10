@@ -64,7 +64,7 @@ _DEFAULT_TELEGRAM_TRANSPORT = httpx.MockTransport(lambda request: httpx.Response
 
 @contextmanager
 def test_client(app: FastAPI) -> Iterator[TestClient]:
-    """`app` 必须是 `app.main.create_app(create_tables=False)` 的返回值。
+    """`app` 必须是 `app.main.create_app()` 的返回值。
 
     建表动作（`new_memory_session_factory()` 内部）必须晚于 `create_app()`
     里的 `registry.discover()`——规避清单 #2：`discover()` 会 import 所有

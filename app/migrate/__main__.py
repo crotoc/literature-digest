@@ -5,7 +5,7 @@
     python -m app.migrate import 备份.smb --dry-run         # 预览：会新增什么、目标里有没有数据
     python -m app.migrate import 备份.smb [--force]         # 导入。**必须先停掉 web / worker / bot**
     python -m app.migrate split 新目录                       # 单库拆成 控制库+账号库+文库库（只读源库）
-    python -m app.migrate upgrade                            # 升级数据库结构（单库、分库都用这条）
+    python -m app.migrate upgrade                            # 升级数据库结构（逐个库升级）
 
 口令：环境变量 `SCHOLARMIND_BUNDLE_PASSPHRASE`，没有就交互输入（导出要输两遍）。至少 12 个字符，
 **丢了没有任何办法找回**。Docker 里：
@@ -25,13 +25,10 @@ import tomllib
 from importlib import metadata
 from pathlib import Path
 
-from alembic import command
-from alembic.config import Config
-from alembic.script import ScriptDirectory
 from sqlalchemy.engine import make_url
 
 import domain
-from app.shell.migration import MigrationError, export_bundle, import_bundle, read_manifest
+from app.shell.migration import MigrationError, read_manifest
 from app.shell.migration.split import SplitError, split_database
 from app.shell.migration.split_bundle import export_split_bundle, import_split_bundle
 from app.shell.migration.upgrade import UpgradeError, upgrade_tenants
@@ -42,10 +39,6 @@ from infra.config import REPO_ROOT, settings
 _PASS_ENV = "SCHOLARMIND_BUNDLE_PASSPHRASE"
 
 
-def _alembic_config() -> Config:
-    cfg = Config(str(REPO_ROOT / "alembic.ini"))
-    cfg.set_main_option("script_location", str(REPO_ROOT / "migrations"))
-    return cfg
 
 
 def _database_path() -> Path:
@@ -69,12 +62,6 @@ def _passphrase(*, confirm: bool) -> str:
     if confirm and getpass.getpass("再输一遍：") != value:
         raise MigrationError("两次口令不一致")
     return value
-
-
-def _upgrade() -> None:
-    from infra.db import ENGINE
-    ENGINE.dispose()                         # 库文件刚被换过，别沿用旧连接
-    command.upgrade(_alembic_config(), "head")
 
 
 def _print_manifest(manifest) -> None:
@@ -110,19 +97,14 @@ def _split(args) -> int:
         print(f"  ⚠ {table}: {count} 行找不到归属（父记录已删），没有搬过去")
     if report.ignored:
         print(f"  跳过临时表：{', '.join(report.ignored)}")
-    print("源库没有改动。确认无误后设置 TENANCY=split、DATA_ROOT=<新目录> 再启动。")
+    print("源库没有改动。确认无误后设置 DATA_ROOT=<新目录> 再启动。")
     return 0
 
 
 def _upgrade_schema() -> int:
-    """启动服务前跑这个：单库就是 alembic upgrade head，分库则逐个库升级。"""
-    config = settings()
-    if config.tenancy != "split":
-        command.upgrade(_alembic_config(), "head")
-        print("数据库结构已是最新")
-        return 0
+    """启动服务前跑这个：逐个库升级结构。"""
     try:
-        report = upgrade_tenants(config.data_root)
+        report = upgrade_tenants(settings().data_root)
     except UpgradeError as exc:
         print(f"失败：{exc}", file=sys.stderr)
         return 1
@@ -177,10 +159,7 @@ def main(argv: list[str] | None = None) -> int:
                     common = {"blob_root": config.blob_root, "secret_key": _secret_key(), "out": out,
                               "passphrase": passphrase, "include_blobs": not args.no_blobs,
                               "app_version": _app_version()}
-                    if config.tenancy == "split":
-                        manifest = export_split_bundle(data_root=config.data_root, **common)
-                    else:
-                        manifest = export_bundle(database=_database_path(), **common)
+                    manifest = export_split_bundle(data_root=config.data_root, **common)
             except BaseException:
                 args.file.unlink(missing_ok=True)
                 raise
@@ -189,20 +168,11 @@ def main(argv: list[str] | None = None) -> int:
         elif args.action == "inspect":
             with args.file.open("rb") as src:
                 _print_manifest(read_manifest(src, _passphrase(confirm=False)))
-        elif config.tenancy == "split":
+        else:
             with args.file.open("rb") as src:
                 report = import_split_bundle(
                     src=src, passphrase=_passphrase(confirm=False), data_root=config.data_root,
                     blob_root=config.blob_root, secret_key=_secret_key(), force=args.force, dry_run=args.dry_run)
-            _print_import(report)
-        else:
-            script = ScriptDirectory.from_config(_alembic_config())
-            known = {rev.revision for rev in script.walk_revisions()}
-            with args.file.open("rb") as src:
-                report = import_bundle(
-                    src=src, passphrase=_passphrase(confirm=False), database=_database_path(),
-                    blob_root=config.blob_root, secret_key=_secret_key(), known_revisions=known,
-                    force=args.force, dry_run=args.dry_run, upgrade=_upgrade)
             _print_import(report)
     except (MigrationError, SealedStreamError, OSError) as exc:
         print(f"失败：{exc}", file=sys.stderr)

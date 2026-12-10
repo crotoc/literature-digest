@@ -6,8 +6,6 @@ from app.shell.migration.service import (
     Manifest,
     MigrationError,
     TargetNotEmpty,
-    export_bundle,
-    import_bundle,
     read_manifest,
 )
 
@@ -17,7 +15,5 @@ __all__ = [
     "Manifest",
     "MigrationError",
     "TargetNotEmpty",
-    "export_bundle",
-    "import_bundle",
     "read_manifest",
 ]

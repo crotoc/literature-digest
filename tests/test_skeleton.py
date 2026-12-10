@@ -61,6 +61,6 @@ def test_registry_discovers_pages(client):
 
 def test_single_engine_factory():
     """规则 6 的运行时版本：全项目只有一个 engine。"""
-    from infra.db import ENGINE, SessionFactory
+    from infra.db import RoutedSession, SessionFactory
 
-    assert SessionFactory.kw["bind"] is ENGINE
+    assert issubclass(SessionFactory.class_, RoutedSession)

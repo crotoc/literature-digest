@@ -13,5 +13,5 @@ from fastapi.testclient import TestClient  # noqa: E402
 def client():
     from app.main import create_app
 
-    with TestClient(create_app(create_tables=True)) as test_client:
+    with TestClient(create_app()) as test_client:
         yield test_client

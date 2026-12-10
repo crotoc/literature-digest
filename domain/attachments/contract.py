@@ -14,8 +14,8 @@ from domain.attachments.service import (
     list_attachments_for_work,
     list_work_ids_with_pdf,
     rename_attachment,
-    set_main_attachment,
     set_content,
+    set_main_attachment,
     set_remote_location,
 )
 

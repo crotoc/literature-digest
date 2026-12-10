@@ -176,7 +176,6 @@ def test_wrong_kind_and_bad_choices_are_refused(db, tmp_path):
         _export(db, src, set())
     with pytest.raises(AccountScopeError):
         _export(db, src, {"files"})                                      # 文件不能脱离文献库
-    from app.shell.migration import export_bundle  # noqa: F401 — 整实例包不能当账号包导入
     manifest, bundle = _export(db, src, {"settings"})
     assert read_account_manifest(io.BytesIO(bundle), PASS).kind == "account"
     with pytest.raises((MigrationError, SealedStreamCorrupt)):

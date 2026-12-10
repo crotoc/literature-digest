@@ -23,22 +23,16 @@ import io
 import json
 import os
 import re
-import shutil
 import sqlite3
 import tarfile
 import tempfile
 import uuid
-from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import BinaryIO
 
-from cryptography.fernet import Fernet
-
-from caps.sealedstream import SealedStreamError, SealReader, SealWriter, check_passphrase
-from domain.connections import rewrap_secrets
-from infra.db import session_for_url
+from caps.sealedstream import SealReader
 
 FORMAT = 1
 _MANIFEST = "manifest.json"
@@ -183,108 +177,12 @@ def _first_manifest(tar: tarfile.TarFile) -> Manifest:
 
 # ── 导出 ───────────────────────────────────────────────────────────────
 
-def export_bundle(
-    *, database: Path, blob_root: Path, secret_key: str, passphrase: str, out: BinaryIO,
-    app_version: str, include_blobs: bool = True, work_dir: Path | None = None,
-) -> Manifest:
-    """导出完整迁移包到 `out`（二进制文件对象）。数据库必须是 SQLite 文件。"""
-    check_passphrase(passphrase)
-    if not database.is_file():
-        raise MigrationError(f"找不到数据库文件：{database}")
-    tmp = _private_dir(work_dir, "smb-export-")
-    try:
-        snap = tmp / _DB
-        _snapshot(database, snap)
-        portable_key = Fernet.generate_key().decode()
-        with session_for_url(f"sqlite:///{snap}") as session:
-            secrets_count = rewrap_secrets(session, from_key=secret_key, to_key=portable_key)
-            session.commit()
-        revision, tables = _inspect_db(snap)
-        blobs = _blob_files(blob_root) if include_blobs else []
-        manifest = Manifest(
-            format=FORMAT, app_version=app_version, alembic_revision=revision,
-            created_at=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"), includes_blobs=include_blobs,
-            blob_count=len(blobs), blob_bytes=sum(size for _n, _p, size in blobs),
-            db_bytes=snap.stat().st_size, secrets_count=secrets_count, tables=tables, portable_key=portable_key)
-        with SealWriter(out, passphrase) as writer, tarfile.open(fileobj=writer, mode="w|") as tar:
-            data = {k: v for k, v in asdict(manifest).items() if k != "layout"}   # 单库包保持旧格式
-            _add_bytes(tar, _MANIFEST, json.dumps(data, ensure_ascii=False).encode())
-            tar.add(str(snap), arcname=_DB)
-            for arcname, path, _size in blobs:
-                tar.add(str(path), arcname=arcname)
-        return manifest
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
-
-
 # ── 查看 / 导入 ─────────────────────────────────────────────────────────
 
 def read_manifest(src: BinaryIO, passphrase: str) -> Manifest:
     """只看包的概要（口令要对）。不读后面的内容。"""
     _reader, tar = _open_tar(src, passphrase)
     return _first_manifest(tar)
-
-
-def import_bundle(
-    *, src: BinaryIO, passphrase: str, database: Path, blob_root: Path, secret_key: str,
-    known_revisions: set[str] | None = None, force: bool = False, dry_run: bool = False,
-    upgrade: Callable[[], None] | None = None,
-) -> ImportReport:
-    """把迁移包导入本实例（离线：先停掉 web/worker/bot）。`dry_run` 只预览，什么都不写。"""
-    reader, tar = _open_tar(src, passphrase)
-    manifest = _first_manifest(tar)
-    if manifest.kind != "instance":
-        raise MigrationError("这是按账号导出的包（设置/文献库），请在网页「备份与迁移」里导入；整实例迁移才用命令行")
-    if manifest.layout != "single":
-        raise MigrationError("这是分库布局的包：目标实例要设置 TENANCY=split 才能导入")
-    if known_revisions is not None and manifest.alembic_revision and manifest.alembic_revision not in known_revisions:
-        raise MigrationError(
-            f"迁移包的数据库版本（{manifest.alembic_revision}）比当前程序新，请先升级程序再导入")
-    has_data = _target_has_data(database)
-    if dry_run:                                   # 预览只报告事实（含「目标里已有数据」），不拦
-        return ImportReport(manifest, True, has_data)
-    if has_data and not force:
-        raise TargetNotEmpty("目标数据库里已经有账号数据。确认要覆盖请加 force（旧库会先改名备份）")
-
-    database.parent.mkdir(parents=True, exist_ok=True)
-    stage = _private_dir(database.parent, ".import-")
-    added = present = 0
-    staged_db = stage / _DB
-    try:
-        for member in tar:
-            if member.name == _MANIFEST:             # 流式读取会把已经读过的第一个成员再给一遍
-                continue
-            if member.name == _DB and member.isreg():
-                with staged_db.open("wb") as handle:
-                    shutil.copyfileobj(tar.extractfile(member), handle, _COPY_CHUNK)
-            elif member.name.startswith(_BLOB_PREFIX):
-                match = _BLOB_NAME.match(member.name)
-                if not match or not member.isreg():
-                    raise MigrationError(f"迁移包里有不合法的文件名：{member.name!r}")
-                if _store_blob(tar.extractfile(member), blob_root, match.group(1)):
-                    added += 1
-                else:
-                    present += 1
-            else:
-                raise MigrationError(f"迁移包里有不认识的内容：{member.name!r}")
-        while reader.read(_COPY_CHUNK):          # 读到结尾：确认最后一块、没有多余数据
-            pass
-        if not staged_db.is_file():
-            raise MigrationError("迁移包里没有数据库")
-        _inspect_db(staged_db)
-        with session_for_url(f"sqlite:///{staged_db}") as session:
-            rewrap_secrets(session, from_key=manifest.portable_key, to_key=secret_key)
-            session.commit()
-        backup = _swap_database(staged_db, database)
-    except SealedStreamError as exc:
-        raise MigrationError(f"迁移包校验失败：{exc}") from exc
-    except tarfile.TarError as exc:
-        raise MigrationError("迁移包内容损坏") from exc
-    finally:
-        shutil.rmtree(stage, ignore_errors=True)
-    if upgrade is not None:
-        upgrade()
-    return ImportReport(manifest, False, has_data, added, present, backup)
 
 
 def _store_blob(source: BinaryIO, blob_root: Path, digest: str) -> bool:
@@ -308,16 +206,3 @@ def _store_blob(source: BinaryIO, blob_root: Path, digest: str) -> bool:
         return True
     finally:
         tmp.unlink(missing_ok=True)
-
-
-def _swap_database(staged: Path, database: Path) -> Path | None:
-    backup = None
-    if database.exists():
-        stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
-        backup = database.with_name(f"{database.name}.pre-import-{stamp}")
-        for suffix in ("", "-wal", "-shm"):
-            old = Path(str(database) + suffix)
-            if old.exists():
-                shutil.move(str(old), str(backup) + suffix)
-    os.replace(staged, database)
-    return backup

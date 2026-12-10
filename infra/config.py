@@ -26,10 +26,11 @@ class Settings(BaseSettings):
     # 的口令，不保证是合法的 44 字符 base64 Fernet 密钥。
     app_secret_salt: str
     database_url: str = "sqlite:///./data/dev.sqlite3"
-    #: 存储布局：`single` = 一个数据库（`database_url`）；`split` = 控制库 + 每账号一个账号库 +
-    #: 每文库一个文库库（都在 `data_root` 下）。见 `infra/tenancy.py`。
-    tenancy: str = "single"
-    data_root: Path = REPO_ROOT / "data"
+    #: 存储布局固定为分库：控制库 + 每账号一个账号库 + 每文库一个文库库（都在 `data_root` 下，
+    #: 见 `infra/tenancy.py`）。这个字段只为拦住旧配置：写着 `single` 的实例要先拆分。
+    #: `database_url` 现在只是 `python -m app.migrate split` 默认读的旧单库。
+    tenancy: str = "split"
+    data_root: Path = REPO_ROOT / "data" / "tenants"
     blob_root: Path = REPO_ROOT / "data" / "blobs"
     log_level: str = "INFO"
     # JSON Lines，和 blob_root 一样常驻磁盘而非可选——features/logs_viewer
@@ -48,6 +49,14 @@ class Settings(BaseSettings):
     #: 网盘备份是否允许内网地址（自己部署的 openlist/clouddrive2 常在内网）。默认不允许：
     #: 有多个账号时，别人能借这个地址去访问服务器内部的服务。
     storage_allow_private_hosts: bool = False
+
+    @field_validator("tenancy")
+    def _only_split(cls, value: str) -> str:
+        if value != "split":
+            raise ValueError(
+                "单库布局已经移除。旧实例先停服务，alembic upgrade head，再运行 "
+                "python -m app.migrate split <新目录>，设置 DATA_ROOT=<新目录> 启动")
+        return value
 
     @field_validator("app_secret_key")
     @classmethod

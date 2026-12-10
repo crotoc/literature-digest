@@ -3,7 +3,7 @@
 from alembic import context
 
 from app.shell import registry  # noqa: F401 — 先把所有 models import 进来
-from infra.db import ENGINE, Base
+from infra.db import Base, configured_engine
 
 registry.discover()  # 确保每个 domain 的 models 都注册到 Base.metadata
 target_metadata = Base.metadata
@@ -11,7 +11,7 @@ target_metadata = Base.metadata
 
 def run_migrations_offline() -> None:
     context.configure(
-        url=str(ENGINE.url),
+        url=str(configured_engine().url),
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
@@ -30,7 +30,7 @@ def run_migrations_online() -> None:
         with context.begin_transaction():
             context.run_migrations()
         return
-    with ENGINE.connect() as connection:
+    with configured_engine().connect() as connection:
         context.configure(connection=connection, target_metadata=target_metadata, compare_type=True)
         with context.begin_transaction():
             context.run_migrations()

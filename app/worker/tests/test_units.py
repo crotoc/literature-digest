@@ -55,7 +55,6 @@ def test_run_forever_uses_the_stopping_it_was_given(monkeypatch):
     from app.worker import loop
 
     seen = []
-    monkeypatch.setattr(loop, "settings", lambda: type("S", (), {"tenancy": "split"})())
     monkeypatch.setattr(loop, "supervise", lambda stopping, **_: seen.append(stopping))
     mine = loop.Stopping()
     loop.run_forever(stopping=mine)

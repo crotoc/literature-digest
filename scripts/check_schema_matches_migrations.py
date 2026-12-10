@@ -1,6 +1,6 @@
-"""核对 `alembic upgrade head` 和 `init_db()` 的 `create_all` 建出来的库结构一致。
+"""核对 `alembic upgrade head` 和模型的 `create_all` 建出来的库结构一致。
 
-两条路通向同一个 schema：测试和全新开发库走 create_all，生产走迁移。它们一旦
+两条路通向同一个 schema：测试和全新的库文件走 create_all，生产走迁移。它们一旦
 漂移，测试跑在一套 schema 上、线上是另一套，而且**不会有任何报错**。加完迁移
 跑一下这个脚本（它自己建两个临时库再删）：
 
@@ -22,10 +22,11 @@ for f in (A, B):
         os.remove(f)
 
 subprocess.run([".venv/bin/python", "-c",
-                "from app.main import create_app; create_app(create_tables=True)"],
-               check=True, env=dict(os.environ, DATABASE_URL=f"sqlite:///{A}", TENANCY="single"), capture_output=True)
+                "import sys; from app.main import create_app; create_app(); "
+                "from infra.db import new_file_session_factory; new_file_session_factory(sys.argv[1])", A],
+               check=True, capture_output=True)
 subprocess.run([".venv/bin/python", "-m", "alembic", "upgrade", "head"],
-               check=True, env=dict(os.environ, DATABASE_URL=f"sqlite:///{B}", TENANCY="single"), capture_output=True)
+               check=True, env=dict(os.environ, DATABASE_URL=f"sqlite:///{B}"), capture_output=True)
 
 
 def snapshot(path):

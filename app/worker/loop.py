@@ -327,27 +327,5 @@ def run_forever(*, stopping: Stopping | None = None, idle_seconds: float = IDLE_
     wid = worker_id()
     log.info("worker %s 起来了，认得这些 kind：%s", wid, handled_kinds() or "（还没有）")
 
-    if settings().tenancy == "split":
-        supervise(stopping, idle_seconds=idle_seconds)       # 每个账号自己的子进程
-        log.info("worker %s 退出了", wid)
-        return
-
-    next_cleanup = 0.0
-    while not stopping:
-        if time.monotonic() >= next_cleanup:
-            next_cleanup = time.monotonic() + CLEANUP_SECONDS
-            sweep_deleted_blobs()
-        try:
-            with SessionFactory() as db:
-                result = tick(db, wid=wid, stopping=stopping)
-        except Exception:
-            # ★ 循环本身绝不能被一次异常带死：那样表现出来是"队列不动了"，而且
-            #   systemd 看到的是进程还活着，不会重启它——最难查的那种故障。
-            log.exception("这一轮炸了，歇一会儿再来")
-            stopping.wait(idle_seconds)
-            continue
-
-        if not result.did_something:
-            stopping.wait(idle_seconds)
-
+    supervise(stopping, idle_seconds=idle_seconds)       # 每个账号自己的子进程
     log.info("worker %s 退出了", wid)

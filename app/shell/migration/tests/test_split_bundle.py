@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
+import json
+import tarfile
 
 import pytest
 from cryptography.fernet import Fernet
 
-from app.shell.migration import MigrationError, TargetNotEmpty, import_bundle
+from app.shell.migration import MigrationError, TargetNotEmpty, read_manifest
 from app.shell.migration.split_bundle import export_split_bundle, import_split_bundle
+from caps.sealedstream import SealedStreamCorrupt, SealWriter
 from domain.accounts import create_account
 from domain.connections import create_connection, get_decrypted_secret
 from domain.libraries import create_library
@@ -72,9 +76,50 @@ def test_existing_data_is_kept_unless_forced_and_then_backed_up(tmp_path):
     assert (report.backup_path / "control.sqlite3").is_file() and (report.backup_path / "accounts").is_dir()
 
 
-def test_a_split_bundle_is_not_accepted_by_a_single_database_instance(tmp_path):
+def _try_import(bundle, tmp_path, **kwargs):
+    return import_split_bundle(src=io.BytesIO(bundle), passphrase=kwargs.pop("passphrase", PHRASE),
+                               data_root=tmp_path / "target", blob_root=tmp_path / "target-blobs",
+                               secret_key=NEW_KEY, **kwargs)
+
+
+def _handmade(members: dict[str, bytes], *, manifest: bool = True) -> bytes:
+    out = io.BytesIO()
+    head = {"format": 1, "app_version": "x", "alembic_revision": None, "created_at": "t", "includes_blobs": True,
+            "blob_count": 0, "blob_bytes": 0, "db_bytes": 0, "secrets_count": 0, "tables": {}, "portable_key": "k",
+            "layout": "split"}
+    with SealWriter(out, PHRASE) as writer, tarfile.open(fileobj=writer, mode="w|") as tar:
+        entries = ({"manifest.json": json.dumps(head).encode()} if manifest else {}) | members
+        for name, data in entries.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    return out.getvalue()
+
+
+def test_truncated_or_wrongly_unlocked_bundle_writes_nothing(tmp_path):
     _instance(tmp_path / "old", "amy")
     bundle = _export(tmp_path / "old", tmp_path / "blobs")
-    with pytest.raises(MigrationError):
-        import_bundle(src=io.BytesIO(bundle), passphrase=PHRASE, database=tmp_path / "one.sqlite3",
-                      blob_root=tmp_path / "b", secret_key=NEW_KEY)
+    with pytest.raises((MigrationError, SealedStreamCorrupt)):
+        _try_import(bundle[: len(bundle) // 2], tmp_path)
+    with pytest.raises(Exception, match="口令|解不开"):
+        _try_import(bundle, tmp_path, passphrase="a different long passphrase")
+    assert not (tmp_path / "target" / "control.sqlite3").exists()
+    assert not list((tmp_path / "target").glob(".import-*"))
+
+
+@pytest.mark.parametrize("name", ["../evil", "/etc/passwd", "blobs/sha256/zz/zz/notadigest", "other.txt"])
+def test_hostile_member_names_are_rejected(tmp_path, name):
+    with pytest.raises(MigrationError, match="不认识"):
+        _try_import(_handmade({name: b"x"}), tmp_path)
+
+
+def test_a_blob_whose_content_does_not_match_its_name_is_rejected(tmp_path):
+    digest = hashlib.sha256(b"honest").hexdigest()
+    with pytest.raises(MigrationError, match="摘要"):
+        _try_import(_handmade({f"blobs/sha256/{digest[:2]}/{digest[2:4]}/{digest}": b"tampered"}), tmp_path)
+    assert not (tmp_path / "target-blobs" / "sha256").exists()
+
+
+def test_a_file_without_a_manifest_is_not_a_bundle():
+    with pytest.raises(MigrationError, match="manifest"):
+        read_manifest(io.BytesIO(_handmade({"random.txt": b"x"}, manifest=False)), PHRASE)
