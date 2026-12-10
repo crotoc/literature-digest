@@ -133,7 +133,7 @@ def test_shared_bytes_survive_until_no_library_uses_them(db, blobs):
 
     def sweep():
         for mark in marks.glob("*"):
-            os.utime(mark, (time.time() - 7200,) * 2)
+            os.utime(mark, (time.time() - blob_cleanup.GRACE_SECONDS - 3600,) * 2)
         return blob_cleanup.sweep(db, raw, marks)
 
     drop(*first)
