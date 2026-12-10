@@ -8,6 +8,7 @@ data/
 *.sqlite3
 *.egg-info/
 build/
+!app/static/pdfjs/build/
 dist/
 .cache/
 .env.prod
