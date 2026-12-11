@@ -54,26 +54,33 @@ def _attachment_status(session, account: AccountDTO) -> dict | None:
     sync = _job_state(session, account, JOB_KIND_ATTACHMENT_SYNC)
     move = _job_state(session, account, JOB_KIND_ATTACHMENT_MOVE)
     tidy = _job_state(session, account, JOB_KIND_ATTACHMENT_TIDY)
-    migrate = _job_state(session, account, JOB_KIND_ATTACHMENT_MIGRATE)
+    migrate = _job_state(session, account, JOB_KIND_ATTACHMENT_MIGRATE, extra=("done",))
     check = _job_state(session, account, JOB_KIND_ATTACHMENT_CHECK, extra=("refound", "lost", "accepted"))
     return {"done": done, "total": total, "running": sync["running"], "error": sync["error"],
             "missing": sync["missing"], "changed": sync["changed"],
             "checking": check["running"], "check_error": check["error"], "check_changed": check["changed"],
             "check_refound": check["refound"], "check_lost": check["lost"], "check_missing": check["missing"],
             "check_accepted": check["accepted"],
-            "migrating": migrate["running"], "migrate_error": migrate["error"], "migrate_conflict": migrate["conflict"],
+            "migrating": migrate["running"], "migrate_done": migrate["done"],
+            "migrate_error": migrate["error"], "migrate_conflict": migrate["conflict"],
             "tidying": tidy["running"], "tidy_error": tidy["error"], "tidy_missing": tidy["missing"],
             "moving": move["running"], "move_error": move["error"], "move_conflict": move["conflict"]}
 
 
+def _is_busy(status: dict | None) -> bool:
+    """有后台任务在跑：页面要自动刷新，才看得到进度。"""
+    return bool(status and any(status[key] for key in ("running", "migrating", "tidying", "moving", "checking")))
+
+
 def _render(request: Request, session, account: AccountDTO, **extra) -> HTMLResponse:
+    attachment_status = _attachment_status(session, account)
     targets = storage_targets.list_targets(session, account.id)
     pending = {t.id: storage_targets.onedrive_pending(session, account.id, t.id, secret_key=_key())
                for t in targets if t.backend == storage_targets.BACKEND_ONEDRIVE}
     context = {
         **menu_context("drives"),
         "targets": targets, "pending": pending, "onedrive_default": bool(settings().onedrive_client_id),
-        "attachment_status": _attachment_status(session, account),
+        "attachment_status": attachment_status, "busy": _is_busy(attachment_status),
         "default_backup_folder": DEFAULT_BACKUP_FOLDER, "default_files_folder": DEFAULT_FILES_FOLDER,
         "new_target": None, "message": None, "error": None,
     }

@@ -197,3 +197,25 @@ def test_onedrive_edit_form_has_no_webdav_fields(client, microsoft):
     page = _add_onedrive(client).text
     assert 'name="client_id" value="' + APP_ID in page
     assert page.count('name="username"') == 1                    # 只剩「添加网盘」表单里那个（被 JS 按类型隐藏）
+
+
+def test_running_migration_shows_progress_and_asks_the_page_to_auto_refresh(client, drive):
+    from domain.jobs import create_job, update_counts
+    _register(client, "alice")
+    client.post("/drives", data={**ADD, "name": "old"})
+    client.post("/drives/1/attachments", data={"on": "1"})
+    client.post("/drives", data={**ADD, "name": "new"})
+    for session in client.app.dependency_overrides[db_dependency]():
+        bind_account(session, 1)
+        job = create_job(session, account_id=1, kind="attachment_migrate", payload={"dest_id": 2})
+        update_counts(session, job.id, {"total": 7, "done": 7})
+        session.commit()
+    page = client.get("/drives").text
+    assert 'data-busy="1"' in page and "正在把附件迁到新网盘" in page and 'id="migrate-banner"' in page
+    assert "已复制 7 /" in page and "progress-bar" in page
+
+
+def test_idle_page_does_not_auto_refresh(client, drive):
+    _register(client, "alice")
+    client.post("/drives", data=ADD)
+    assert 'data-busy="0"' in client.get("/drives").text and "migrate-banner" not in client.get("/drives").text.split("<script>")[0]
