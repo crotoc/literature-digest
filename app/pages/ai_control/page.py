@@ -17,6 +17,7 @@ from domain.ai_control import (
     RoomNotFound,
     SegmentDTO,
     SegmentNotFound,
+    archive_room,
     delete_room,
     get_room,
     get_segment,
@@ -27,6 +28,8 @@ from domain.ai_control import (
     list_segments,
     post_user_button,
     post_user_text,
+    reopen_room,
+    search_rooms,
     segment_messages,
     sync_segments,
 )
@@ -55,11 +58,16 @@ def _room_param(value: int | None) -> int | None:
     return value or None
 
 
-def _rooms_json(session, account_id: int) -> list[dict]:
-    return [{"id": r.id, "title": r.title, "status": r.status,
-             "telegram": r.telegram_state in ("linked", "closed"),
-             "paper": r.chat_thread_id is not None}     # 聊文献的会话：页面嵌文献库的聊天面板
-            for r in list_rooms(session, account_id=account_id)]
+def _room_json(r) -> dict:
+    return {"id": r.id, "title": r.title, "status": r.status,
+            "telegram": r.telegram_state in ("linked", "closed"),
+            "paper": r.chat_thread_id is not None}     # 聊文献的会话：页面嵌文献库的聊天面板
+
+
+def _rooms_json(session, account_id: int, keep: int | None = None) -> list[dict]:
+    """侧栏里的会话：用户关闭（收起）的不列，除非正看着它（`keep`）。"""
+    return [_room_json(r) for r in list_rooms(session, account_id=account_id)
+            if r.status != "archived" or r.id == keep]
 
 
 def _latest_json(session, account_id: int) -> dict[str, dict]:
@@ -89,7 +97,7 @@ def ai_control_page(
         "active_nav": "ai_control", "room_id": room_id or 0,
         # 最近一页随页面一起给：打开页面时整段对话第一帧就在，不用等一次轮询再画（之后切标签在页面内完成）
         "initial": [_message_json(m) for m in recent], "has_more": has_more,
-        "rooms": _rooms_json(session, account.id), "mirror": _mirror(session, account.id),
+        "rooms": _rooms_json(session, account.id, room_id), "mirror": _mirror(session, account.id),
         "latest": _latest_json(session, account.id),
     })
 
@@ -111,7 +119,8 @@ def ai_control_poll(
     except RoomNotFound:
         return JSONResponse({"detail": "会话不存在"}, status_code=404)
     return {"messages": [_message_json(m) for m in messages], "has_more": has_more,
-            "rooms": _rooms_json(session, account.id), "latest": _latest_json(session, account.id)}
+            "rooms": _rooms_json(session, account.id, _room_param(room)),
+            "latest": _latest_json(session, account.id)}
 
 
 @router.get("/ai/history")
@@ -208,6 +217,8 @@ def ai_control_send(
             rooms = {r.id: r for r in list_rooms(session, account_id=account.id)}
             if room_id in rooms and rooms[room_id].status == "closed":
                 return JSONResponse({"detail": "这个会话已结束，回「命令」栏重新开聊"}, status_code=409)
+            if room_id in rooms and rooms[room_id].status == "archived":
+                return JSONResponse({"detail": "这个会话已关闭，先点「重新打开」"}, status_code=409)
         message = post_user_text(session, account_id=account.id, room_id=room_id, text=text,
                                  mirror=_mirror(session, account.id))
     except RoomNotFound:
@@ -230,6 +241,48 @@ def ai_control_button(
                          data=data, message_id=message_id, mirror=_mirror(session, account.id))
     except RoomNotFound as exc:
         return JSONResponse({"detail": str(exc)}, status_code=409)
+    session.commit()
+    return {"ok": True}
+
+
+@router.get("/ai/rooms/search")
+def ai_control_search_rooms(
+    q: str = Query("", max_length=200),
+    account: AccountDTO | None = Depends(current_account), session=Depends(db),
+):
+    """按标题和聊天内容找会话，含已关闭的（侧栏顶部的搜索框）。"""
+    if account is None:
+        return _UNAUTHORIZED
+    q = q.strip()
+    return {"rooms": [_room_json(r) for r in search_rooms(session, account_id=account.id, query=q)]
+            if q else []}
+
+
+@router.post("/ai/rooms/{room_id}/archive")
+def ai_control_archive_room(
+    room_id: int, account: AccountDTO | None = Depends(current_account), session=Depends(db),
+):
+    """关闭 = 从列表收起，记录全部保留，可搜到、可重新打开。删除另走 `/delete`。"""
+    if account is None:
+        return _UNAUTHORIZED
+    try:
+        archive_room(session, account_id=account.id, room_id=room_id)
+    except RoomNotFound:
+        return JSONResponse({"detail": "会话不存在"}, status_code=404)
+    session.commit()
+    return {"ok": True}
+
+
+@router.post("/ai/rooms/{room_id}/reopen")
+def ai_control_reopen_room(
+    room_id: int, account: AccountDTO | None = Depends(current_account), session=Depends(db),
+):
+    if account is None:
+        return _UNAUTHORIZED
+    try:
+        reopen_room(session, account_id=account.id, room_id=room_id)
+    except RoomNotFound:
+        return JSONResponse({"detail": "会话不存在"}, status_code=404)
     session.commit()
     return {"ok": True}
 

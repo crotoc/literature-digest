@@ -9,7 +9,7 @@ import json
 from dataclasses import dataclass
 from datetime import datetime
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session
 
 from domain.ai_control.models import AiControlMessage, AiControlRoom
@@ -158,6 +158,28 @@ def close_room(db: Session, *, account_id: int, room_id: int) -> None:
     _own_room(db, account_id, room_id)
     db.get(AiControlRoom, room_id).status = "closed"
     db.flush()
+
+
+def archive_room(db: Session, *, account_id: int, room_id: int) -> None:
+    """用户在列表里「关闭」一个会话：只是从列表收起，记录原样保留，随时能重新打开（和删除不同）。
+    它和机器人「聊完了」的 `closed` 分开记：前者是用户收起，后者是这场聊天已经结束。"""
+    _own_room(db, account_id, room_id)
+    db.get(AiControlRoom, room_id).status = "archived"
+    db.flush()
+
+
+def search_rooms(db: Session, *, account_id: int, query: str, limit: int = 50) -> list[RoomDTO]:
+    """按关键词找会话：标题或聊天内容里有就算（含已关闭的），最新的在前。"""
+    escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    pattern = f"%{escaped}%"
+    in_messages = select(AiControlMessage.room_id).where(
+        AiControlMessage.account_id == account_id, AiControlMessage.room_id.is_not(None),
+        AiControlMessage.kind.in_(("text", "summary")), AiControlMessage.body.ilike(pattern, escape="\\"))
+    rows = db.scalars(select(AiControlRoom).where(
+        AiControlRoom.account_id == account_id,
+        or_(AiControlRoom.title.ilike(pattern, escape="\\"), AiControlRoom.id.in_(in_messages)),
+    ).order_by(AiControlRoom.id.desc()).limit(limit)).all()
+    return [_room_dto(r) for r in rows]
 
 
 def list_rooms(db: Session, *, account_id: int) -> list[RoomDTO]:
@@ -408,7 +430,7 @@ def unlink_telegram(db: Session, *, account_id: int, thread_id: int) -> int:
 def rooms_to_close_topic(db: Session, *, account_id: int) -> list[RoomDTO]:
     """聊完了（桌面会话已结束）、话题还开着、且这场的消息都已镜像过去的会话——该去关话题了。"""
     rows = db.scalars(select(AiControlRoom).where(
-        AiControlRoom.account_id == account_id, AiControlRoom.status == "closed",
+        AiControlRoom.account_id == account_id, AiControlRoom.status.in_(("closed", "archived")),
         AiControlRoom.telegram_state == "linked")).all()
     out = []
     for row in rows:

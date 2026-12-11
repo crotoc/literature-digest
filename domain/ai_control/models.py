@@ -25,7 +25,7 @@ class AiControlRoom(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     account_id: Mapped[int] = mapped_column(index=True)   # 跨 domain 引用，刻意不建 FK
     title: Mapped[str] = mapped_column(String(200))
-    status: Mapped[str] = mapped_column(String(8), default="open")   # "open" | "closed"
+    status: Mapped[str] = mapped_column(String(8), default="open")   # "open" | "closed"（聊完了）| "archived"（用户在列表里关闭）
     #: 这场会话在 Telegram 里的话题：`off` 不镜像（没配 Telegram / 话题被删）、`pending` 等着建、
     #: `linked` 已建好（`telegram_thread_id` 非空）。桌面和 Telegram 是同一份对话的两个窗口。
     telegram_state: Mapped[str] = mapped_column(String(8), default="off")

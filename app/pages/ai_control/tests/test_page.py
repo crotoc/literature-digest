@@ -100,6 +100,28 @@ def test_closed_room_refuses_new_messages_but_still_shows_history(client):
                                "paper": False}]
 
 
+def test_closing_a_room_hides_it_but_keeps_everything_and_it_can_be_found_and_reopened(client):
+    """关闭 ≠ 删除：从列表收起，记录原样在，搜得到，重新打开后能继续聊。"""
+    _register(client, "alice")
+    session, account = _db(client), _account_id(client)
+    room = open_room(session, account_id=account, title="💬 阿尔茨海默")
+    post_agent_message(session, account_id=account, room_id=room.id, text="关于 tau217 的结论")
+    session.commit()
+    assert client.post(f"/ai/rooms/{room.id}/archive").status_code == 200
+    assert client.get("/ai/poll").json()["rooms"] == []                       # 列表里没了
+    assert [r["status"] for r in client.get(f"/ai/poll?room={room.id}").json()["rooms"]] == ["archived"]
+    assert [m["body"] for m in client.get(f"/ai/poll?room={room.id}").json()["messages"]] == ["关于 tau217 的结论"]
+    assert client.post("/ai/send", data={"text": "再问", "room": room.id}).status_code == 409
+    by_title = client.get("/ai/rooms/search?q=阿尔茨").json()["rooms"]
+    by_content = client.get("/ai/rooms/search?q=tau217").json()["rooms"]
+    assert [r["id"] for r in by_title] == [r["id"] for r in by_content] == [room.id]
+    assert by_content[0]["status"] == "archived"
+    assert client.get("/ai/rooms/search?q=100%25").json() == {"rooms": []}     # % 不当通配符
+    assert client.post(f"/ai/rooms/{room.id}/reopen").status_code == 200
+    assert [r["status"] for r in client.get("/ai/poll").json()["rooms"]] == ["open"]
+    assert client.post("/ai/send", data={"text": "再问", "room": room.id}).status_code == 200
+
+
 def test_delete_room_removes_it_and_its_messages(client):
     _register(client, "alice")
     session, account = _db(client), _account_id(client)
@@ -121,6 +143,9 @@ def test_one_account_cannot_read_or_use_another_accounts_room(client):
     assert client.get(f"/ai/poll?room={room.id}").status_code == 404
     assert client.post("/ai/send", data={"text": "x", "room": room.id}).status_code == 404
     assert client.post(f"/ai/rooms/{room.id}/delete").status_code == 404
+    assert client.post(f"/ai/rooms/{room.id}/archive").status_code == 404
+    assert client.post(f"/ai/rooms/{room.id}/reopen").status_code == 404
+    assert client.get("/ai/rooms/search?q=秘密").json() == {"rooms": []}
     assert client.get(f"/ai?room={room.id}", follow_redirects=False).headers["location"] == "/ai"
     assert client.get("/ai/poll").json()["rooms"] == []
 
