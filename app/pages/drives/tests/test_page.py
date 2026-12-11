@@ -219,3 +219,14 @@ def test_idle_page_does_not_auto_refresh(client, drive):
     _register(client, "alice")
     client.post("/drives", data=ADD)
     assert 'data-busy="0"' in client.get("/drives").text and "migrate-banner" not in client.get("/drives").text.split("<script>")[0]
+
+
+def test_finishing_the_microsoft_login_goes_to_the_page_not_a_reload_that_resubmits_the_form(client, microsoft):
+    """授权页是「点连接」那次 POST 的返回；reload 会再 POST 一次，又要一个新码，提醒就永远消不掉。"""
+    _register(client, "alice")
+    _add_onedrive(client)
+    page = client.post("/drives/1/onedrive/start").text
+    assert "location.reload()" not in page and "location.href = '/drives'" in page
+    microsoft.approve()
+    client.post("/drives/1/onedrive/poll")
+    assert 'id="od-pending-1"' not in client.get("/drives").text

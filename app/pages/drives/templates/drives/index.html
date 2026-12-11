@@ -232,7 +232,7 @@
         fetch(box.dataset.poll, {method: 'POST', credentials: 'same-origin'})
           .then(function (r) { return r.json(); })
           .then(function (d) {
-            if (d.status === 'connected') { clearInterval(timer); location.reload(); }
+            if (d.status === 'connected') { clearInterval(timer); location.href = '/drives'; }
             else if (d.status === 'error') { clearInterval(timer); status.textContent = d.message; status.classList.add('text-danger'); }
           })
           .catch(function () { status.textContent = '暂时连不上服务器，稍后会重试…'; });
