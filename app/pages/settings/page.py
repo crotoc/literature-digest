@@ -247,11 +247,13 @@ from features.chat_delivery import (
     check_telegram_destination,
     create_topic_for_destination,
     delete_telegram_destination,
+    destination_bot_ids,
     destination_credentials,
     destination_purposes,
     list_destinations,
     list_push_targets,
     list_telegram_destinations,
+    replace_bot_token,
     set_default_telegram_destination,
     set_telegram_destination_enabled,
 )
@@ -321,6 +323,7 @@ from features.uploading import (
     pending_rename_job,
     preview_naming,
 )
+from infra.config import settings
 from infra.db import bind_library
 from infra.errors import AppError
 
@@ -1116,7 +1119,11 @@ def _mail_context(session, account_id: int) -> dict:
 def _telegram_bot_context(session, account_id: int) -> dict:
     bot = get_bot_settings(session, account_id)
     destinations = list_telegram_destinations(session, account_id)
+    bot_ids = destination_bot_ids(session, account_id)
+    shared = {did: sum(1 for other in bot_ids.values() if other == bid) for did, bid in bot_ids.items()}
     return {
+        "tg_bot_ids": bot_ids, "tg_shared": shared, "instance_name": settings().instance_name,
+        "tg_command_bot": bot_ids.get(bot.destination_id, "") if bot.destination_id else "",
         "dest_rows": [
             (row, row.id == bot.destination_id, destination_purposes(row),
              row.kind == APPRISE_CONNECTION_KIND)
@@ -1249,6 +1256,28 @@ def add_apprise_destination_route(
     except AppError as exc:
         return _back_to_settings(str(exc), anchor="telegram")
     return _back_to_settings(notice="加好了，点「测一下」可以校验 URL 格式", anchor="telegram")
+
+
+@router.post("/settings/telegram/destinations/{destination_id}/token")
+def replace_telegram_token_route(
+    destination_id: int,
+    new_token: str = Form(""),
+    account: AccountDTO | None = Depends(current_account),
+    session=Depends(db),
+    transport=Depends(telegram_transport),
+):
+    """换令牌：共用同一个令牌的目的地一起换；新令牌先 getMe 验证，不能用就一条都不改。"""
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+    gone = _own_telegram_destination_or_back(session, account.id, destination_id)
+    if gone is not None:
+        return gone
+    try:
+        changed = replace_bot_token(
+            session, account_id=account.id, destination_id=destination_id, new_token=new_token, transport=transport)
+    except (TelegramNotConfigured, TelegramError, ConnectionNotFound) as exc:
+        return _back_to_settings(str(exc), anchor="telegram")
+    return _back_to_settings(notice=f"令牌已换，共 {changed} 条目的地一起更新", anchor="telegram")
 
 
 @router.post("/settings/telegram/destinations/{destination_id}/enabled")

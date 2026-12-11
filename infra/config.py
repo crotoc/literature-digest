@@ -52,6 +52,8 @@ class Settings(BaseSettings):
     #: OneDrive 用的微软应用（客户端）ID：管理员在 Microsoft Entra 登记一次，所有用户共用，
     #: 用户添加 OneDrive 时就不用自己填。它不是密码。留空 = 每个网盘自己填。
     onedrive_client_id: str = ""
+    #: 这个实例叫什么（开发、生产…），显示在设置页上，提醒「同一个机器人别在两个实例同时收命令」。可空。
+    instance_name: str = ""
 
     @field_validator("tenancy")
     def _only_split(cls, value: str) -> str:

@@ -54,6 +54,7 @@ from domain.connections import (
     get_decrypted_secret,
     list_connections,
     record_check_result,
+    rotate_secret,
     set_default_connection,
     update_connection,
 )
@@ -429,3 +430,38 @@ __all__ = [
     "set_default_telegram_destination",
     "set_telegram_destination_enabled",
 ]
+
+
+# ── 机器人令牌：看是哪个机器人、一起换令牌 ─────────────────────────────────────
+
+def bot_id_of(token: str) -> str:
+    """机器人的编号（令牌冒号前那段，不是密码）；没有令牌返回空串。"""
+    return token.split(":", 1)[0].strip() if token and ":" in token else ""
+
+
+def destination_bot_ids(db, account_id: int) -> dict[int, str]:
+    """每条 Telegram 目的地用的是哪个机器人（编号）。同一个机器人编号相同——设置页用它标出「谁和谁共用」。"""
+    return {row.id: bot_id_of(_secret_of(db, row)) for row in list_telegram_destinations(db, account_id)}
+
+
+def replace_bot_token(db, *, account_id: int, destination_id: int, new_token: str, transport=None) -> int:
+    """给这条目的地换令牌，并且**同一个令牌的其他目的地一起换**（它们是同一个机器人，令牌换了不能只换一半）。
+    先用新令牌调 `getMe` 验证，不能用就一条都不改。返回改了几条。"""
+    destination = _own_destination(
+        db, account_id=account_id, destination_id=destination_id, kinds=(TELEGRAM_CONNECTION_KIND,))
+    old = _secret_of(db, destination)
+    new_token = new_token.strip()
+    if not new_token:
+        raise TelegramNotConfigured("新令牌不能是空的")
+    if old == new_token:
+        raise TelegramNotConfigured("新令牌和现在的一样")
+    result = _telegram_check(destination.config, bot_token=new_token, transport=transport)
+    if not result.ok:
+        raise TelegramError(f"新令牌不能用，一条都没改：{result.message}")
+    changed = 0
+    for row in list_telegram_destinations(db, account_id):
+        if old and _secret_of(db, row) == old or row.id == destination_id:
+            rotate_secret(db, row.id, secret_plain=new_token, secret_key=_secret_key())
+            changed += 1
+    db.commit()
+    return changed

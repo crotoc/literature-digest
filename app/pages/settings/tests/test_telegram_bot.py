@@ -224,3 +224,51 @@ def test_destination_routes_refuse_someone_elses_destination(client):
     for path in ("default", "enabled", "check", "delete"):
         r = client.post(f"/settings/telegram/destinations/99999/{path}", data={"enabled": "0"})
         assert "没有这条 Telegram 目的地" in unquote_location(r) + r.text
+
+
+# ── ⑦：显示机器人编号、一起换令牌、命令频道的提醒 ────────────────────────────
+
+def test_page_shows_which_bot_each_destination_uses_and_the_one_per_instance_warning(client, monkeypatch):
+    from infra.config import settings
+    monkeypatch.setattr(settings(), "instance_name", "开发")
+    _login(client, "tb21")
+    token = api_token(client)
+    a = _add_destination(client, token, chat_id="-100a", bot_token="111:AAA", name="甲")
+    _add_destination(client, token, chat_id="-100b", bot_token="111:AAA", name="乙")
+    _add_destination(client, token, chat_id="-100c", bot_token="222:BBB", name="丙")
+    client.post("/settings/telegram-bot", data={"enabled": "on", "destination_id": str(a)})
+    page = client.get("/settings?tab=telegram").text
+    assert "机器人 <code>111</code>（2 条共用）" in page and "机器人 <code>222</code>" in page
+    assert "现在用的机器人：<code>111</code>" in page and "「<strong>开发</strong>」实例" in page
+    assert "同一个机器人同一时刻只能在一个实例里收命令" in page
+    assert "111:AAA" not in page and "222:BBB" not in page                    # 令牌本身不出现在页面上
+
+
+def test_replace_token_route_updates_the_shared_bot_and_reports_how_many(client):
+    from features.chat_delivery import destination_credentials
+    _login(client, "tb22")
+    token = api_token(client)
+    a = _add_destination(client, token, chat_id="-100a", bot_token="111:AAA", name="甲")
+    b = _add_destination(client, token, chat_id="-100b", bot_token="111:AAA", name="乙")
+    _tg(client, lambda r: httpx.Response(200, json={"ok": True, "result": {"username": "newbot"}}))
+    try:
+        r = client.post(f"/settings/telegram/destinations/{a}/token", data={"new_token": "111:NEW"})
+    finally:
+        client.app.dependency_overrides.pop(telegram_transport_dependency, None)
+    assert "共 2 条目的地一起更新" in unquote_location(r) + r.text
+    session = _session(client)
+    assert [destination_credentials(session, account_id=1, destination_id=x)[1] for x in (a, b)] == ["111:NEW"] * 2
+
+
+def test_replace_token_with_a_bad_token_changes_nothing_and_says_so(client):
+    from features.chat_delivery import destination_credentials
+    _login(client, "tb23")
+    token = api_token(client)
+    a = _add_destination(client, token, bot_token="111:AAA")
+    _tg(client, lambda r: httpx.Response(401, json={"ok": False, "description": "Unauthorized"}))
+    try:
+        r = client.post(f"/settings/telegram/destinations/{a}/token", data={"new_token": "111:BAD"})
+    finally:
+        client.app.dependency_overrides.pop(telegram_transport_dependency, None)
+    assert "一条都没改" in unquote_location(r) + r.text
+    assert destination_credentials(_session(client), account_id=1, destination_id=a)[1] == "111:AAA"

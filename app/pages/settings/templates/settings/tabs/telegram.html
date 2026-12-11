@@ -56,8 +56,18 @@
               {% else %}
               chat：{{ row.config.get("chat_id") }}{% if row.config.get("thread_id") %} · 话题：{{ row.config.get("thread_id") }}{% endif %}
               · token：{% if row.has_secret %}已存{% else %}<span class="text-danger">没存</span>{% endif %}
+              {% if tg_bot_ids.get(row.id) %}· 机器人 <code>{{ tg_bot_ids[row.id] }}</code>{% if tg_shared.get(row.id, 0) > 1 %}（{{ tg_shared[row.id] }} 条共用）{% endif %}{% endif %}
               {% endif %}
             </div>
+            {% if not is_apprise and row.has_secret %}
+            <details class="mt-1"><summary class="small text-secondary">换令牌{% if tg_shared.get(row.id, 0) > 1 %}（共用这个机器人的 {{ tg_shared[row.id] }} 条一起换）{% endif %}</summary>
+              <form method="post" action="/settings/telegram/destinations/{{ row.id }}/token" class="d-flex gap-2 align-items-center mt-1 flex-wrap">
+                <input type="password" class="form-control form-control-sm" style="max-width:24rem" name="new_token" autocomplete="new-password" placeholder="新的 bot token" required>
+                <button type="submit" class="btn btn-sm btn-outline-primary">验证并替换</button>
+                <span class="small text-secondary">先用新令牌验证一次，不能用就一条都不改。</span>
+              </form>
+            </details>
+            {% endif %}
             <div class="small text-secondary">
               {%- if row.last_checked_at -%}
                 上次测试 {{ row.last_checked_at }}：{% if row.last_check_ok %}通了{% else %}没通{% endif %}——{{ row.last_check_message or "（没记）" }}
@@ -176,6 +186,11 @@
           <option value="{{ did }}" {% if tgbot.destination_id == did %}selected{% endif %}>{{ dname }}（{{ dchat }}）</option>
           {% endfor %}
         </select>
+        <div class="small text-secondary mb-2">
+          {% if tg_command_bot %}现在用的机器人：<code>{{ tg_command_bot }}</code>。{% endif %}
+          {% if instance_name %}这里是「<strong>{{ instance_name }}</strong>」实例。{% endif %}
+          <strong>同一个机器人同一时刻只能在一个实例里收命令</strong>——开发版和生产版各自选不同的机器人；选了同一个，两边会互相抢消息（日志里一直报 409），命令时灵时不灵。
+        </div>
         <label class="settings-field-label muted" for="tgbot-idle">聊天空闲多少分钟后自动结束（{{ tgbot_idle_range[0] }}–{{ tgbot_idle_range[1] }}）</label>
         <input type="number" class="form-control form-control-sm mb-2" name="idle_minutes" id="tgbot-idle"
                min="{{ tgbot_idle_range[0] }}" max="{{ tgbot_idle_range[1] }}" value="{{ tgbot.idle_minutes }}">
