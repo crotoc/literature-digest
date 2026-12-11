@@ -40,6 +40,7 @@ from domain.connections import (
     update_connection,
 )
 from domain.schedules import delete_schedule, get_schedule, upsert_schedule
+from domain.settings import get_account_setting, set_account_setting
 from infra.config import settings
 
 KIND = "storage_target"
@@ -83,6 +84,9 @@ class Target:
     backend: str = BACKEND_WEBDAV     # webdav | onedrive
     client_id: str = ""               # OneDrive：微软应用（客户端）ID
     connected: bool = True            # OneDrive：已经在微软页面上授权过了；WebDAV 恒为 True
+    backup: bool = True               # 勾选了「备份到这里」
+    own_settings: bool = False        # 备份内容/频率/份数用这个网盘自己的，不跟账号统一设置走
+    backup_default: bool = False      # 是「默认备份网盘」（手动「立即备份」、默认列表用它）
 
 
 def generate_passphrase() -> str:
@@ -180,23 +184,133 @@ def _pending_old_folder(config: dict, old_files: str, new_files: str) -> str:
     return pending
 
 
+SETTINGS_MODULE, SETTINGS_KEY = "storage", "backup"
+_OWN_KEYS = ("tiers", "include_secrets", "keep")
+
+
+@dataclass(frozen=True)
+class BackupSettings:
+    """账号统一的备份设置：所有勾选了「备份到这里」的网盘共用；`default_target_id` 是默认备份网盘。"""
+    tiers: list[str]
+    include_secrets: bool
+    keep: int
+    frequency: str
+    hour: int
+    default_target_id: int | None
+
+
+def backup_settings(db: Session, account_id: int) -> BackupSettings:
+    raw = get_account_setting(db, account_id=account_id, module=SETTINGS_MODULE, key=SETTINGS_KEY)
+    raw = raw if isinstance(raw, dict) else {}
+    return BackupSettings(
+        sorted(raw.get("tiers") or ["settings", "library"]), bool(raw.get("include_secrets", True)),
+        int(raw.get("keep") or DEFAULT_KEEP), str(raw.get("frequency") or ""), int(raw.get("hour", 3)),
+        raw.get("default_target_id"))
+
+
+def _store_settings(db: Session, account_id: int, value: BackupSettings) -> None:
+    set_account_setting(db, account_id=account_id, module=SETTINGS_MODULE, key=SETTINGS_KEY, value={
+        "tiers": sorted(value.tiers), "include_secrets": value.include_secrets, "keep": value.keep,
+        "frequency": value.frequency, "hour": value.hour, "default_target_id": value.default_target_id})
+
+
+def _cron(frequency: str, hour: int) -> str:
+    return f"0 {hour} * * *" if frequency == "daily" else f"0 {hour} * * 0"       # 星期字段 0 = 周一
+
+
+def sync_backup_schedules(db: Session, account_id: int) -> None:
+    """让「按统一设置走、且勾选了备份」的网盘都有（或没有）定时备份；自己单独设置的网盘不动。"""
+    shared = backup_settings(db, account_id)
+    for row in list_connections(db, account_id=account_id, kind=KIND):
+        config = row.config or {}
+        if "tiers" in config:
+            continue
+        if config.get("backup", True) is not False and shared.frequency:
+            upsert_schedule(db, account_id=account_id, target_kind=SCHEDULE_KIND, target_id=row.id,
+                            cron=_cron(shared.frequency, shared.hour), enabled=True)
+        else:
+            delete_schedule(db, target_kind=SCHEDULE_KIND, target_id=row.id)
+
+
+def default_backup_target(db: Session, account_id: int) -> Target | None:
+    """默认备份网盘：设定的那个（还在、还勾着备份）；否则第一个勾了备份的；都没有就 None。"""
+    candidates = [t for t in list_targets(db, account_id) if t.backup]
+    return next((t for t in candidates if t.backup_default), candidates[0] if candidates else None)
+
+
+def set_backup_settings(
+    db: Session, account_id: int, *, tiers: set[str], include_secrets: bool, keep: int, frequency: str,
+    hour: int, default_target_id: int | None,
+) -> BackupSettings:
+    _check_choices(tiers, keep, frequency, hour)
+    if default_target_id is not None:
+        chosen = get_target(db, account_id, default_target_id)
+        if not chosen.backup:
+            raise StorageError(f"「{chosen.name}」没有勾选「备份到这里」，不能当默认备份网盘")
+    value = BackupSettings(sorted(tiers), include_secrets, keep, frequency, hour, default_target_id)
+    _store_settings(db, account_id, value)
+    sync_backup_schedules(db, account_id)
+    return value
+
+
+def set_backup_enabled(db: Session, account_id: int, target_id: int, on: bool) -> Target:
+    """勾选/取消「备份到这里」。取消只停以后的备份，不删网盘上已有的备份文件和记录。"""
+    row = _own(db, account_id, target_id)
+    update_connection(db, target_id, config={**row.config, "backup": bool(on)})
+    if not on:
+        delete_schedule(db, target_kind=SCHEDULE_KIND, target_id=target_id)
+        shared = backup_settings(db, account_id)
+        if shared.default_target_id == target_id:
+            _store_settings(db, account_id, BackupSettings(**{**shared.__dict__, "default_target_id": None}))
+    sync_backup_schedules(db, account_id)
+    return get_target(db, account_id, target_id)
+
+
+def use_shared_settings(db: Session, account_id: int, target_id: int) -> Target:
+    """这个网盘不再单独设置，改按账号统一的设置走。"""
+    row = _own(db, account_id, target_id)
+    update_connection(db, target_id, config={k: v for k, v in row.config.items() if k not in _OWN_KEYS})
+    delete_schedule(db, target_kind=SCHEDULE_KIND, target_id=target_id)
+    sync_backup_schedules(db, account_id)
+    return get_target(db, account_id, target_id)
+
+
+def change_passphrase(db: Session, account_id: int, target_id: int, passphrase: str, *, secret_key: str) -> None:
+    """只换备份口令（影响之后的备份）。"""
+    _own(db, account_id, target_id)
+    new = _checked_passphrase(passphrase.strip())
+    password, _old = credentials(db, account_id, target_id, secret_key=secret_key)
+    data = _secret_data(db, target_id, secret_key=secret_key)
+    rotate_secret(db, target_id, secret_key=secret_key, secret_plain=json.dumps({**data, "passphrase": new}))
+
+
 def _target(db: Session, row: ConnectionDTO) -> Target:
     config = row.config or {}
-    schedule = get_schedule(db, target_kind=SCHEDULE_KIND, target_id=row.id)
-    frequency, hour = "", 3
-    if schedule is not None and schedule.enabled:
-        fields = schedule.cron.split()
-        frequency, hour = ("daily" if fields[4] == "*" else "weekly"), int(fields[1])
+    own = "tiers" in config
+    shared = backup_settings(db, row.account_id)
+    if own:
+        schedule = get_schedule(db, target_kind=SCHEDULE_KIND, target_id=row.id)
+        frequency, hour = "", 3
+        if schedule is not None and schedule.enabled:
+            fields = schedule.cron.split()
+            frequency, hour = ("daily" if fields[4] == "*" else "weekly"), int(fields[1])
+        tiers, secrets_in, keep = (
+            list(config.get("tiers") or shared.tiers), bool(config.get("include_secrets")),
+            int(config.get("keep") or DEFAULT_KEEP))
+    else:
+        frequency, hour, tiers, secrets_in, keep = (
+            shared.frequency, shared.hour, shared.tiers, shared.include_secrets, shared.keep)
+    enabled = config.get("backup", True) is not False
     return Target(
         row.id, row.name, config.get("url") or (ONEDRIVE_LABEL if config.get("backend") == BACKEND_ONEDRIVE else ""),
         config.get("username", ""), config.get("folder", DEFAULT_FOLDER),
-        list(config.get("tiers") or ["settings", "library"]), bool(config.get("include_secrets")),
-        int(config.get("keep") or DEFAULT_KEEP), frequency, hour,
+        list(tiers), secrets_in, keep, frequency, hour,
         row.last_check_ok, row.last_check_message, row.last_checked_at, bool(config.get("attachments")),
         attachment_root(config), str(config.get("attachment_from") or ""), bool(config.get("attachment_evict")),
         int(config.get("attachment_cache_mb", DEFAULT_CACHE_MB)),
         config.get("backend", BACKEND_WEBDAV), config.get("client_id", ""),
-        config.get("connected", True) is not False)
+        config.get("connected", True) is not False, enabled, own,
+        enabled and shared.default_target_id == row.id)
 
 
 def _own(db: Session, account_id: int, target_id: int) -> ConnectionDTO:
@@ -333,10 +447,14 @@ def store_for(db: Session, account_id: int, target_id: int, *, secret_key: str, 
     return open_store(row.config.get("url", ""), row.config.get("username", ""), password)
 
 
+def _own_config(tiers: set[str] | None, include_secrets: bool, keep: int) -> dict:
+    return {} if tiers is None else {"tiers": sorted(tiers), "include_secrets": include_secrets, "keep": keep}
+
+
 def create_target(
     db: Session, account_id: int, *, name: str, url: str, username: str, password: str, folder: str,
-    tiers: set[str], include_secrets: bool, keep: int, frequency: str, hour: int, passphrase: str,
-    secret_key: str, attachment_folder: str = "",
+    passphrase: str, secret_key: str, attachment_folder: str = "", tiers: set[str] | None = None,
+    include_secrets: bool = True, keep: int = DEFAULT_KEEP, frequency: str = "", hour: int = 3,
 ) -> tuple[Target, str | None]:
     """连得上、写得进才保存。返回 (目标, 系统生成的口令——只此一次；自带口令时为 None)。"""
     name, url, username = name.strip(), url.strip(), username.strip()
@@ -346,7 +464,8 @@ def create_target(
         raise StorageError(f"已经有叫「{name}」的存储目标了")
     folder = _clean_folder(folder)
     files_folder = _clean_folder(attachment_folder) if attachment_folder.strip() else f"{folder}/files"
-    _check_choices(tiers, keep, frequency, hour)
+    if tiers is not None:                    # 不给就按账号统一的备份设置；给了就是这个网盘单独设置
+        _check_choices(tiers, keep, frequency, hour)
     generated = None if passphrase.strip() else generate_passphrase()
     secret = _checked_passphrase(passphrase.strip() or generated)
     store = open_store(url, username, password)
@@ -356,18 +475,20 @@ def create_target(
     row = create_connection(
         db, account_id=account_id, kind=KIND, name=name,
         config={"backend": "webdav", "url": url, "username": username, "folder": folder,
-                "attachment_folder": files_folder, "tiers": sorted(tiers),
-                "include_secrets": include_secrets, "keep": keep},
+                "attachment_folder": files_folder, **_own_config(tiers, include_secrets, keep)},
         secret_plain=json.dumps({"password": password, "passphrase": secret}), secret_key=secret_key)
     record_check_result(db, row.id, ok=True, message="连接正常")
-    _set_schedule(db, account_id, row.id, frequency, hour)
+    if tiers is not None:
+        _set_schedule(db, account_id, row.id, frequency, hour)
+    else:
+        sync_backup_schedules(db, account_id)
     return get_target(db, account_id, row.id), generated
 
 
 def create_onedrive_target(
-    db: Session, account_id: int, *, name: str, client_id: str, folder: str, tiers: set[str],
-    include_secrets: bool, keep: int, frequency: str, hour: int, passphrase: str, secret_key: str,
-    attachment_folder: str = "",
+    db: Session, account_id: int, *, name: str, client_id: str, folder: str, passphrase: str, secret_key: str,
+    attachment_folder: str = "", tiers: set[str] | None = None, include_secrets: bool = True,
+    keep: int = DEFAULT_KEEP, frequency: str = "", hour: int = 3,
 ) -> tuple[Target, str | None]:
     """OneDrive 目标。登录要在微软页面上点同意，所以这里**不联网**：先存成「未连接」，
     再用 `onedrive_start` / `onedrive_poll` 完成授权。返回 (目标, 系统生成的口令——只此一次)。"""
@@ -382,16 +503,19 @@ def create_onedrive_target(
         raise StorageError("请填微软应用（客户端）ID（管理员也可以在服务器配置 ONEDRIVE_CLIENT_ID，大家就不用填了）")
     folder = _clean_onedrive_folder(folder)
     files_folder = _clean_onedrive_folder(attachment_folder) if attachment_folder.strip() else f"{folder}/files"
-    _check_choices(tiers, keep, frequency, hour)
+    if tiers is not None:                    # 不给就按账号统一的备份设置；给了就是这个网盘单独设置
+        _check_choices(tiers, keep, frequency, hour)
     generated = None if passphrase.strip() else generate_passphrase()
     secret = _checked_passphrase(passphrase.strip() or generated)
     row = create_connection(
         db, account_id=account_id, kind=KIND, name=name,
         config={"backend": BACKEND_ONEDRIVE, "client_id": client_id, "connected": False, "folder": folder,
-                "attachment_folder": files_folder, "tiers": sorted(tiers),
-                "include_secrets": include_secrets, "keep": keep},
+                "attachment_folder": files_folder, **_own_config(tiers, include_secrets, keep)},
         secret_plain=json.dumps({"passphrase": secret}), secret_key=secret_key)
-    _set_schedule(db, account_id, row.id, frequency, hour)
+    if tiers is not None:
+        _set_schedule(db, account_id, row.id, frequency, hour)
+    else:
+        sync_backup_schedules(db, account_id)
     return get_target(db, account_id, row.id), generated
 
 
@@ -504,15 +628,17 @@ def onedrive_poll(db: Session, account_id: int, target_id: int, *, secret_key: s
 
 
 def update_target(
-    db: Session, account_id: int, target_id: int, *, tiers: set[str], include_secrets: bool, keep: int,
-    frequency: str, hour: int, password: str = "", passphrase: str = "", secret_key: str,
+    db: Session, account_id: int, target_id: int, *, tiers: set[str] | None = None, include_secrets: bool = True,
+    keep: int = DEFAULT_KEEP, frequency: str = "", hour: int = 3, password: str = "", passphrase: str = "",
+    secret_key: str,
     name: str | None = None, url: str | None = None, username: str | None = None, folder: str | None = None,
     attachment_folder: str | None = None,
 ) -> Target:
-    """改连接信息和备份内容/频率/份数；None、空密码、空口令表示不动。换口令只影响之后的备份。
+    """改连接信息；给了 `tiers` 才同时把备份内容/频率/份数设成这个网盘单独的；None、空密码、空口令表示不动。换口令只影响之后的备份。
     记录里存的是「文件夹/文件名」，改文件夹后旧备份仍找得到；换服务器则要旧文件也搬过去。"""
     row = _own(db, account_id, target_id)
-    _check_choices(tiers, keep, frequency, hour)
+    if tiers is not None:
+        _check_choices(tiers, keep, frequency, hour)
     config = dict(row.config or {})
     new_name = row.name if name is None else name.strip()
     if not new_name:
@@ -545,10 +671,11 @@ def update_target(
             {"password": password or old_password, "passphrase": new_passphrase}))
     update_connection(db, target_id, name=new_name, config={
         **config, **connection, "attachment_folder": new_files, "attachment_from": pending,
-        "tiers": sorted(tiers), "include_secrets": include_secrets, "keep": keep})
+        **(_own_config(tiers, include_secrets, keep))})
     if reconnect:
         record_check_result(db, target_id, ok=True, message="连接正常")
-    _set_schedule(db, account_id, target_id, frequency, hour)
+    if tiers is not None:                    # 给了备份设置 = 这个网盘改成单独设置；没给就不碰
+        _set_schedule(db, account_id, target_id, frequency, hour)
     return get_target(db, account_id, target_id)
 
 

@@ -244,3 +244,86 @@ def test_a_part_that_keeps_failing_leaves_nothing_on_the_drive(db, paths, drive,
     with pytest.raises(BackupError, match="上传失败"):
         backups.create_remote_backup(db, account, target.id)
     assert not drive.files and len(_local_files(paths, account)) == 1
+
+
+# ── 备份按勾选的网盘定：统一设置 + 默认备份网盘 ─────────────────────────────
+
+def _shared_target(db, account, name, **extra):
+    """不给备份设置 = 跟账号统一的设置走。"""
+    target, _ = storage_targets.create_target(
+        db, account.id, name=name, url="https://dav.example.org/dav", username="u", password="p",
+        folder=f"{name}/backup", passphrase=PASSPHRASE, secret_key=KEY, **extra)
+    db.commit()
+    return target
+
+
+def test_shared_settings_apply_to_every_ticked_drive_and_schedules_follow(db, paths, drive):
+    account = _account(db)
+    first, second = _shared_target(db, account, "a"), _shared_target(db, account, "b")
+    assert not first.own_settings and first.tiers == ["library", "settings"] and first.frequency == ""
+    storage_targets.set_backup_settings(
+        db, account.id, tiers={"library"}, include_secrets=False, keep=3, frequency="daily", hour=5,
+        default_target_id=second.id)
+    db.commit()
+    for t in storage_targets.list_targets(db, account.id):
+        assert (t.tiers, t.include_secrets, t.keep, t.frequency, t.hour) == (["library"], False, 3, "daily", 5)
+    assert storage_targets.default_backup_target(db, account.id).id == second.id
+    assert tick(db, wid="t").scheduled == 2                                  # 两个网盘各排一次
+
+
+def test_unticking_a_drive_stops_its_schedule_and_manual_backups_but_keeps_the_files(db, paths, drive):
+    account = _account(db)
+    first, second = _shared_target(db, account, "a"), _shared_target(db, account, "b")
+    storage_targets.set_backup_settings(db, account.id, tiers={"settings"}, include_secrets=True, keep=2,
+                                        frequency="daily", hour=1, default_target_id=first.id)
+    off = storage_targets.set_backup_enabled(db, account.id, first.id, False)
+    db.commit()
+    assert not off.backup and not off.backup_default
+    assert storage_targets.default_backup_target(db, account.id).id == second.id       # 默认自动落到还勾着的
+    with pytest.raises(StorageError, match="没有勾选"):
+        from app.worker.backup_job import enqueue_remote_backup
+        enqueue_remote_backup(db, account_id=account.id, target_id=first.id)
+    assert tick(db, wid="t").scheduled == 1
+    storage_targets.set_backup_enabled(db, account.id, first.id, True)
+    assert storage_targets.get_target(db, account.id, first.id).backup
+    assert storage_targets.get_schedule(db, target_kind="backup", target_id=first.id) is not None   # 重新勾上，定时回来
+
+
+def test_a_default_drive_must_be_ticked(db, paths, drive):
+    account = _account(db)
+    target = _shared_target(db, account, "a")
+    storage_targets.set_backup_enabled(db, account.id, target.id, False)
+    with pytest.raises(StorageError, match="不能当默认备份网盘"):
+        storage_targets.set_backup_settings(db, account.id, tiers={"settings"}, include_secrets=True, keep=2,
+                                            frequency="", hour=3, default_target_id=target.id)
+    assert storage_targets.default_backup_target(db, account.id) is None
+
+
+def test_own_settings_override_and_can_go_back_to_shared(db, paths, drive):
+    account = _account(db)
+    target = _shared_target(db, account, "a")
+    storage_targets.set_backup_settings(db, account.id, tiers={"settings"}, include_secrets=True, keep=5,
+                                        frequency="weekly", hour=2, default_target_id=None)
+    own = storage_targets.update_target(db, account.id, target.id, tiers={"library", "files"},
+                                        include_secrets=False, keep=9, frequency="daily", hour=7,
+                                        secret_key=KEY)
+    assert own.own_settings and (own.tiers, own.keep, own.frequency, own.hour) == (["files", "library"], 9, "daily", 7)
+    storage_targets.set_backup_settings(db, account.id, tiers={"settings"}, include_secrets=True, keep=4,
+                                        frequency="", hour=2, default_target_id=None)
+    assert storage_targets.get_target(db, account.id, target.id).frequency == "daily"   # 统一设置不改它
+    back = storage_targets.use_shared_settings(db, account.id, target.id)
+    assert not back.own_settings and (back.tiers, back.keep, back.frequency) == (["settings"], 4, "")
+
+
+def test_saving_the_connection_does_not_turn_shared_settings_into_own(db, paths, drive):
+    account = _account(db)
+    target = _shared_target(db, account, "a")
+    after = storage_targets.update_target(db, account.id, target.id, password="p2", secret_key=KEY)
+    assert not after.own_settings
+
+
+def test_change_passphrase_only_touches_the_passphrase(db, paths, drive):
+    account = _account(db)
+    target = _shared_target(db, account, "a")
+    storage_targets.change_passphrase(db, account.id, target.id, "another-long-passphrase", secret_key=KEY)
+    assert storage_targets.credentials(db, account.id, target.id, secret_key=KEY) == ("p", "another-long-passphrase")
