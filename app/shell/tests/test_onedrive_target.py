@@ -168,6 +168,7 @@ def test_changing_the_application_id_requires_reauthorization(db, ms):
 def test_changing_attachment_folder_remembers_the_old_one_like_webdav(db):
     account_id = _account(db)
     target, _ = _target(db, account_id)
+    storage_targets.set_attachments(db, account_id, target.id, True)      # 只有存着附件的网盘才有文件要搬
     changed = storage_targets.update_onedrive_target(db, account_id, target.id, attachment_folder="ScholarMind/pdf")
     assert (changed.attachment_folder, changed.attachment_from) == ("ScholarMind/pdf", "ScholarMind/backup/files")
 
@@ -204,3 +205,26 @@ def test_without_site_id_the_user_must_supply_one(db):
     account_id = _account(db)
     with pytest.raises(storage_targets.StorageError, match="ONEDRIVE_CLIENT_ID"):
         _target(db, account_id, client_id="")
+
+
+def test_changing_folder_of_a_drive_that_holds_no_attachments_records_no_old_location(db):
+    """回归：还不是默认附件存储时那里没有文件，不能记「旧位置」——否则之后改回去会被当成已搬回原处。"""
+    account_id = _account(db)
+    target, _ = _target(db, account_id)
+    first = storage_targets.update_onedrive_target(db, account_id, target.id, attachment_folder="A/files")
+    assert first.attachment_from == ""
+    back = storage_targets.update_onedrive_target(db, account_id, target.id, attachment_folder="ScholarMind/backup/files")
+    assert back.attachment_from == ""
+
+
+def test_changing_folder_of_the_default_attachment_drive_remembers_where_files_still_are(db):
+    account_id = _account(db)
+    target, _ = _target(db, account_id)
+    storage_targets.set_attachments(db, account_id, target.id, True)
+    old = storage_targets.get_target(db, account_id, target.id).attachment_folder
+    moved = storage_targets.update_onedrive_target(db, account_id, target.id, attachment_folder="New/files")
+    assert moved.attachment_from == old
+    again = storage_targets.update_onedrive_target(db, account_id, target.id, attachment_folder="Newer/files")
+    assert again.attachment_from == old                                   # 文件还在最早那个位置
+    home = storage_targets.update_onedrive_target(db, account_id, target.id, attachment_folder=old)
+    assert home.attachment_from == ""                                     # 改回文件所在的位置：不用搬

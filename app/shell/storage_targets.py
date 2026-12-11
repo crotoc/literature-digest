@@ -168,6 +168,18 @@ def attachment_root(config: dict) -> str:
     return config.get("attachment_folder") or f"{config.get('folder', DEFAULT_FOLDER)}/files"
 
 
+def _pending_old_folder(config: dict, old_files: str, new_files: str) -> str:
+    """附件文件夹改了之后，旧位置里还没搬的文件在哪。**只有这个网盘此刻存着附件才有文件要搬**：
+    不是默认附件存储时那里根本没有文件，记下旧位置只会留一个假的——之后改回去就被当成「已经搬回原处」，
+    而文件其实在别处。再改一次仍记最早那个旧位置（文件还在那里）；改回那个位置就不用搬了。"""
+    pending = str(config.get("attachment_from") or "")
+    if not config.get("attachments"):
+        return ""
+    if new_files != old_files:
+        pending = "" if new_files == pending else (pending or old_files)
+    return pending
+
+
 def _target(db: Session, row: ConnectionDTO) -> Target:
     config = row.config or {}
     schedule = get_schedule(db, target_kind=SCHEDULE_KIND, target_id=row.id)
@@ -415,9 +427,7 @@ def update_onedrive_target(
         config["folder"] = _clean_onedrive_folder(folder)
     old_files = attachment_root(config)
     new_files = old_files if attachment_folder is None else _clean_onedrive_folder(attachment_folder)
-    pending = str(config.get("attachment_from") or "")
-    if new_files != old_files:
-        pending = "" if new_files == pending else (pending or old_files)
+    pending = _pending_old_folder(config, old_files, new_files)
     config.update(attachment_folder=new_files, attachment_from=pending)
     if client_id is not None and client_id.strip() != config.get("client_id"):
         if not _looks_like_client_id(client_id.strip()):
@@ -527,9 +537,7 @@ def update_target(
         if new_files != connection["folder"]:
             probe(store, new_files)
     # 附件文件夹改了：旧位置的文件等用户点「搬过去」；再改一次仍记最早那个旧位置（文件还在那里）
-    pending = str(config.get("attachment_from") or "")
-    if new_files != old_files:
-        pending = "" if new_files == pending else (pending or old_files)
+    pending = _pending_old_folder(config, old_files, new_files)
     if password or passphrase.strip():
         old_password, old_passphrase = credentials(db, account_id, target_id, secret_key=secret_key)
         new_passphrase = _checked_passphrase(passphrase.strip()) if passphrase.strip() else old_passphrase
