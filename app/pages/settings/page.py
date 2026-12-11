@@ -1121,7 +1121,11 @@ def _telegram_bot_context(session, account_id: int) -> dict:
     destinations = list_telegram_destinations(session, account_id)
     bot_ids = destination_bot_ids(session, account_id)
     shared = {did: sum(1 for other in bot_ids.values() if other == bid) for did, bid in bot_ids.items()}
+    from app.shell.telegram_mirror import source_chats
     return {
+        "mirror_sources": source_chats(session, account_id, ""),
+        "mirror_targets": [(row.id, row.name, str(row.config.get("chat_id") or "")) for row in destinations
+                           if not row.config.get("thread_id") and str(row.config.get("chat_id") or "").startswith("-")],
         "tg_bot_ids": bot_ids, "tg_shared": shared, "instance_name": settings().instance_name,
         "tg_command_bot": bot_ids.get(bot.destination_id, "") if bot.destination_id else "",
         "dest_rows": [
@@ -1256,6 +1260,76 @@ def add_apprise_destination_route(
     except AppError as exc:
         return _back_to_settings(str(exc), anchor="telegram")
     return _back_to_settings(notice="加好了，点「测一下」可以校验 URL 格式", anchor="telegram")
+
+
+def _mirror_page(request: Request, session, account: AccountDTO, source: str, target_id: int, error: str | None = None):
+    from app.shell import telegram_mirror
+    target, _token = destination_credentials(session, account_id=account.id, destination_id=target_id)
+    items = telegram_mirror.plan_mirror(session, account.id, source_chat=source, target_destination_id=target_id)
+    pending = sum(1 for item in items if not item.done)
+    steps = pending + sum(item.intent_topics for item in items if not item.done)
+    return templates.TemplateResponse(request, "settings/mirror.html", {
+        **menu_context("telegram"), "items": items, "source": source, "target": target, "error": error,
+        "seconds": int(steps * telegram_mirror.PAUSE_SECONDS) + 5,
+    })
+
+
+@router.get("/settings/telegram/mirror", response_class=HTMLResponse)
+def telegram_mirror_preview_route(
+    request: Request, source: str = "", target_id: str = "",
+    account: AccountDTO | None = Depends(current_account), session=Depends(db),
+):
+    """预览：旧群里的哪些话题目的地会在新群里重建（话题名可改），不联网、不改任何东西。"""
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+    if not source.strip() or not target_id.strip().isdigit():
+        return _back_to_settings("先选旧群和新群那条目的地", anchor="telegram")
+    gone = _own_telegram_destination_or_back(session, account.id, int(target_id))
+    if gone is not None:
+        return gone
+    from app.shell.telegram_mirror import MirrorError
+    try:
+        return _mirror_page(request, session, account, source.strip(), int(target_id))
+    except (MirrorError, TelegramNotConfigured) as exc:
+        return _back_to_settings(str(exc), anchor="telegram")
+
+
+@router.post("/settings/telegram/mirror")
+def telegram_mirror_run_route(
+    source: str = Form(""),
+    target_id: str = Form(""),
+    source_ids: list[int] = Form([]),
+    titles: list[str] = Form([]),
+    switch: str = Form(""),
+    account: AccountDTO | None = Depends(current_account),
+    session=Depends(db),
+    transport=Depends(telegram_transport),
+):
+    """真的去新群里建话题和目的地。要几十秒（Telegram 限制建话题的频率）。重复点没有害处：建过的会跳过。"""
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+    if not source.strip() or not target_id.strip().isdigit():
+        return _back_to_settings("先选旧群和新群那条目的地", anchor="telegram")
+    gone = _own_telegram_destination_or_back(session, account.id, int(target_id))
+    if gone is not None:
+        return gone
+    from app.shell.telegram_mirror import MirrorError, run_mirror
+    try:
+        result = run_mirror(
+            session, account.id, source_chat=source.strip(), target_destination_id=int(target_id),
+            titles=dict(zip(source_ids, titles, strict=False)), switch=switch == "on", transport=transport)
+    except (MirrorError, TelegramNotConfigured, TelegramError, ConnectionNotFound) as exc:
+        return _back_to_settings(str(exc), anchor="telegram")
+    parts = [f"新建 {len(result.created)} 个话题和目的地", f"{result.intent_topics} 个意向专属话题"]
+    if result.skipped:
+        parts.append(f"{result.skipped} 个以前建过、已跳过")
+    if result.switched:
+        parts.append("已把" + "、".join(result.switched) + "换成新的")
+    if result.failed:
+        failed = "；".join(result.failed)
+        return _back_to_settings(
+            "；".join(parts) + f"。没建成：{failed}。再点一次会接着做没做完的", anchor="telegram")
+    return _back_to_settings(notice="；".join(parts), anchor="telegram")
 
 
 @router.post("/settings/telegram/destinations/{destination_id}/token")

@@ -272,3 +272,57 @@ def test_replace_token_with_a_bad_token_changes_nothing_and_says_so(client):
         client.app.dependency_overrides.pop(telegram_transport_dependency, None)
     assert "一条都没改" in unquote_location(r) + r.text
     assert destination_credentials(_session(client), account_id=1, destination_id=a)[1] == "111:AAA"
+
+
+# ── ⑦ e：在另一个群里重建这套话题（页面） ───────────────────────────────────
+
+def _mirror_setup(client):
+    _login(client, "tb31")
+    token = api_token(client)
+    push = _add_destination(client, token, chat_id="-100old", bot_token="111:AAA", name="文献推送-Topic 2（从 v1 迁移）")
+    session = _session(client)
+    from domain.connections import update_connection
+    update_connection(session, push, config={**_cfg(session, push), "thread_id": 2})
+    session.commit()
+    target = _add_destination(client, token, chat_id="-100new", bot_token="222:BBB", name="新群 General")
+    return push, target
+
+
+def _cfg(session, destination_id):
+    from domain.connections import get_connection
+    return dict(get_connection(session, destination_id).config)
+
+
+def test_telegram_tab_offers_the_rebuild_card_only_when_there_is_something_to_copy(client):
+    _login(client, "tb30")
+    assert "在另一个群里重建这套话题" not in client.get("/settings?tab=telegram").text
+
+
+def test_mirror_preview_lists_sources_with_editable_titles_and_changes_nothing(client):
+    push, target = _mirror_setup(client)
+    page = client.get("/settings/telegram/mirror", params={"source": "-100old", "target_id": str(target)})
+    assert page.status_code == 200
+    assert 'name="titles" value="文献推送-Topic 2"' in page.text and "不会改你现在选中的" in page.text
+    assert "在另一个群里重建这套话题" in client.get("/settings?tab=telegram").text
+
+
+def test_mirror_run_builds_in_the_new_group_and_reports(client):
+    push, target = _mirror_setup(client)
+    counter = iter(range(500, 600))
+    _tg(client, lambda r: httpx.Response(200, json={"ok": True, "result": {"message_thread_id": next(counter)}}))
+    try:
+        r = client.post("/settings/telegram/mirror", data={
+            "source": "-100old", "target_id": str(target), "source_ids": [str(push)], "titles": ["文献推送"]})
+    finally:
+        client.app.dependency_overrides.pop(telegram_transport_dependency, None)
+    assert "新建 1 个话题和目的地" in unquote_location(r) + r.text
+    from features.chat_delivery import list_telegram_destinations
+    copies = [row for row in list_telegram_destinations(_session(client), 1) if row.config.get("mirrored_from")]
+    assert [(c.name, c.config["chat_id"], c.config["thread_id"]) for c in copies] == [("文献推送（新群 General）", "-100new", 500)]
+
+
+def test_mirror_needs_both_groups_and_login(client):
+    assert client.get("/settings/telegram/mirror", follow_redirects=False).status_code in (303, 401)
+    _login(client, "tb32")
+    r = client.get("/settings/telegram/mirror")
+    assert "先选旧群和新群那条目的地" in unquote_location(r) + r.text

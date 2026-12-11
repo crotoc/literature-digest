@@ -113,6 +113,24 @@
         </div>
         <button type="submit" class="btn btn-sm btn-primary">添加</button>
       </form>
+      {% if mirror_sources and mirror_targets %}
+      <strong>换群 / 换机器人：在另一个群里重建这套话题</strong>
+      <form method="get" action="/settings/telegram/mirror" class="mt-2 mb-4">
+        <div class="small text-secondary mb-2">
+          旧群里的推送话题、命令话题和每个研究意图的专属话题，在新群里各建一个，并建好对应的目的地（用新群那条目的地的机器人）。
+          先给新群加一条<strong>不带话题 id</strong>的目的地（群 General），机器人要有「管理话题」权限，群要开话题功能。下一步先预览，不会马上去建。
+        </div>
+        <label class="settings-field-label muted" for="mirror-source">旧群</label>
+        <select class="form-select form-select-sm mb-2" name="source" id="mirror-source" required>
+          {% for chat, count in mirror_sources %}<option value="{{ chat }}">{{ chat }}（{{ count }} 个话题目的地）</option>{% endfor %}
+        </select>
+        <label class="settings-field-label muted" for="mirror-target">新群（选它的 General 目的地）</label>
+        <select class="form-select form-select-sm mb-2" name="target_id" id="mirror-target" required>
+          {% for did, dname, dchat in mirror_targets %}<option value="{{ did }}">{{ dname }}（{{ dchat }}）</option>{% endfor %}
+        </select>
+        <button type="submit" class="btn btn-sm btn-outline-primary">预览</button>
+      </form>
+      {% endif %}
       <strong>加一个 Telegram 目的地</strong>
       <form method="post" action="/settings/telegram/destinations" class="mt-2">
         <label class="settings-field-label muted" for="tg-new-chat">chat id（群/频道）</label>
