@@ -281,3 +281,32 @@ def test_backup_runs_in_the_background_and_the_job_forgets_the_passphrase(client
         assert "sealed_passphrase" not in job.payload
     client.cookies.clear()
     assert client.get("/backups/records").status_code == 401
+
+
+# ── ⑧：操作结果放在各自的功能区里，不再是 5 秒就消失的浮动提示 ──────────────────────
+
+def _slot(page: str, name: str) -> str:
+    start = page.index(f'id="fb-{name}"')
+    return page[start:start + 600]
+
+
+def test_create_errors_and_success_show_inside_the_create_card(client):
+    _register(client, "alice")
+    bad = client.post("/backups/create", data={}).text
+    assert "至少要选一项" in _slot(bad, "bk-create") and "alert-danger" in _slot(bad, "bk-create")
+    assert bad.count("至少要选一项") == 1                            # 页面顶部没有第二份
+    ok = _create(client, {"tier_settings": "1"}).text
+    assert "已开始在后台备份" in _slot(ok, "bk-create") and "alert-info" in _slot(ok, "bk-create")
+
+
+def test_wrong_login_password_when_revealing_shows_in_the_records_card(client):
+    _register(client, "alice")
+    _create(client, {"tier_settings": "1"})
+    wrong = client.post("/backups/1/reveal", data={"password": "not-my-password"}).text
+    assert "登录密码不对" in _slot(wrong, "bk-records") and wrong.count("登录密码不对") == 1
+
+
+def test_no_floating_toast_is_left_in_the_page(client):
+    _register(client, "alice")
+    page = client.get("/backups").text
+    assert "bk-toast" not in page and "bk-flash" not in page

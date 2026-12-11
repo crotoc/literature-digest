@@ -460,6 +460,14 @@
   <script>
   /* 刚出现的操作结果（见 _feedback.html）滚到可见位置，免得结果在屏幕外 */
   document.addEventListener('DOMContentLoaded', function () {
+    /* 带 data-ld-slot="<元素 id>" 的提示：挪进那张卡片里（紧跟卡片标题行；没有标题行就放卡片最前面）。找不到就留在原处 */
+    document.querySelectorAll('.ld-feedback[data-ld-slot]').forEach(function (box) {
+      var card = document.getElementById(box.dataset.ldSlot);
+      if (!card || card.contains(box)) { return; }
+      var head = card.querySelector(':scope > .card-header');
+      if (head) { head.after(box); } else { card.prepend(box); }
+      box.classList.add('px-3');
+    });
     var fresh = document.querySelector('.ld-feedback[data-fresh]');
     if (fresh) { fresh.scrollIntoView({block: 'center', behavior: 'smooth'}); }
   });

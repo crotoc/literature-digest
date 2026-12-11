@@ -1,3 +1,4 @@
+{% from "_feedback.html" import slot as fb %}
 {#- 网盘备份：存储目标的列表和添加。路由在 `app/pages/backups/page.py`。 -#}
 {%- macro options(tier_labels, frequencies, tiers, secrets, keep, frequency, hour) %}
   <div class="col-12">
@@ -25,6 +26,7 @@
 <div class="col-12" id="bk-targets">
   <div class="card"><div class="card-body">
     <h4 class="card-title">备份到网盘</h4>
+    {{ fb(feedback, "bk-targets") }}
     <p class="text-muted">上传的是口令加密的快照，不是实时同步。超过 50 MB 的备份会分成几段存放。
       网盘的连接、备份文件夹和附件文件夹在 <a href="/drives">设置 → 网盘</a>。</p>
 

@@ -326,3 +326,24 @@ def test_mirror_needs_both_groups_and_login(client):
     _login(client, "tb32")
     r = client.get("/settings/telegram/mirror")
     assert "先选旧群和新群那条目的地" in unquote_location(r) + r.text
+
+
+# ── ⑧：设置页的提示放进对应卡片 ──────────────────────────────────────────────
+
+def test_redirect_after_an_action_names_the_card_the_message_belongs_to(client):
+    _login(client, "tb40")
+    r = client.post("/settings/telegram-bot", data={"enabled": "on", "idle_minutes": "30"}, follow_redirects=False)
+    location = unquote_location(r) if r.status_code == 200 else r.headers["location"]
+    assert "at=telegram" in location and location.endswith("#telegram")
+
+
+def test_the_banner_carries_the_card_id_so_the_page_script_can_move_it_into_that_card(client):
+    _login(client, "tb41")
+    page = client.get("/settings", params={"tab": "telegram", "error": "出错了", "at": "telegram"}).text
+    assert 'data-ld-slot="telegram"' in page and "出错了" in page and 'id="telegram"' in page
+
+
+def test_an_unknown_card_name_is_ignored_and_the_message_stays_at_the_top(client):
+    _login(client, "tb42")
+    page = client.get("/settings", params={"tab": "telegram", "error": "出错了", "at": "no-such-card"}).text
+    assert "出错了" in page and "data-ld-slot" not in page.split("<script>")[0]

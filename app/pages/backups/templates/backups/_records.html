@@ -1,7 +1,9 @@
+{% from "_feedback.html" import slot as fb %}
 {#- 备份记录卡片；页面整页渲染时 include，有任务在跑时单独拉它刷新（`GET /backups/records`）。 -#}
   <div class="col-12" id="bk-records" data-active="{{ '1' if tasks_active else '' }}">
     <div class="card"><div class="card-body">
       <h4 class="card-title">备份记录</h4>
+      {{ fb(feedback, "bk-records") }}
       {% if not records and not tasks %}<p class="text-muted mb-0">还没有备份。</p>{% else %}
       <div class="table-responsive"><table class="table align-middle">
         <thead><tr><th>时间（UTC）</th><th>内容</th><th>大小</th><th>口令</th><th class="text-end">操作</th></tr></thead>

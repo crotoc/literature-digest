@@ -495,6 +495,8 @@ def _back_to_settings(
         params["error"] = error
     if notice:
         params["notice"] = notice
+    if error or notice:
+        params["at"] = anchor        # 提示显示在这张卡片里（见 shell 的 _feedback.html / base.html）
     if tag_library_id is not None:
         params["tag_library_id"] = str(tag_library_id)
     if view is not None:
@@ -794,6 +796,7 @@ def _render_settings(
     error: str | None = None,
     notice: str | None = None,
     edit_panel: str | None = None,
+    at: str | None = None,
     **opts,
 ) -> HTMLResponse:
     """渲染设置页的**一个** tab。
@@ -809,6 +812,7 @@ def _render_settings(
             **menu_context(tab),
             "error": error,
             "notice": notice,
+            "feedback_at": at if at in ANCHOR_TABS else None,
             # 哪一块内嵌编辑面板一开始就是展开的（值 = 那一块的 DOM id）。
             "edit_panel": edit_panel,
             **_TAB_CONTEXTS[tab](session, account, {**opts, "edit_panel": edit_panel}),
@@ -822,6 +826,7 @@ def settings_view(
     tab: str | None = None,
     error: str | None = None,
     notice: str | None = None,
+    at: str | None = None,
     tag_library_id: int | None = None,
     tag_q: str = "",
     tags_shown: int = TAGS_STEP,
@@ -839,7 +844,7 @@ def settings_view(
         return RedirectResponse(tab_url(tab), status_code=303)
     return _render_settings(
         request, session, account, tab,
-        error=error, notice=notice, edit_panel=edit,
+        error=error, notice=notice, edit_panel=edit, at=at,
         tag_library_id=tag_library_id, view=_tag_view(tag_q, tags_shown),
     )
 

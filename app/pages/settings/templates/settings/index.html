@@ -3,11 +3,17 @@
     （`page.py` 的 `_TAB_CONTEXTS`），每个 tab 一个文件在 `settings/tabs/`。加一个 tab：
     `app/shell/settings_tabs.py` 加一行菜单、这里加一个同名文件、page.py 加一个取数函数。 -#}
 {% block banner %}
-  {% if error %}
-    <div class="alert alert-danger">{{ error }}</div>
-  {% endif %}
-  {% if notice %}
-    <div class="alert alert-info">{{ notice }}</div>
+  {#- 操作结果：有 `feedback_at`（= 卡片 id）就由 base.html 的脚本挪进那张卡片里、紧挨着功能；
+      没有（或找不到那张卡片）就留在这里的页面顶部。 -#}
+  {% if error or notice %}
+  <div class="ld-feedback" data-fresh {% if feedback_at %}data-ld-slot="{{ feedback_at }}"{% endif %}>
+    {% if error %}
+      <div class="alert alert-danger d-flex gap-2 mt-2 mb-2"><div class="flex-grow-1">{{ error }}</div><button type="button" class="btn-close" aria-label="关闭" onclick="this.closest('.ld-feedback').remove()"></button></div>
+    {% endif %}
+    {% if notice %}
+      <div class="alert alert-info d-flex gap-2 mt-2 mb-2"><div class="flex-grow-1">{{ notice }}</div><button type="button" class="btn-close" aria-label="关闭" onclick="this.closest('.ld-feedback').remove()"></button></div>
+    {% endif %}
+  </div>
   {% endif %}
 
   {#- 「去登录」走完之后的结论（通了/没通）从 JS 轮询里来，不是整页重定向，

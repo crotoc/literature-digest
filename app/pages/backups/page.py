@@ -64,17 +64,25 @@ def _records_context(session, account: AccountDTO) -> dict:
             "fresh_records": fresh, "tasks_active": active}
 
 
-def _render(request: Request, session, account: AccountDTO, **extra) -> HTMLResponse:
+def _render(request: Request, session, account: AccountDTO, *, slot: str | None = None, **extra) -> HTMLResponse:
+    """`slot`：这次的 `message`/`error` 显示在页面上哪个功能区（`bk-create`/`bk-import`/`bk-records`/`bk-targets`，
+    见 shell 的 `_feedback.html`）；不给就退回页面顶部。"""
     context = {
         **menu_context("backups"), **_records_context(session, account),
         "tier_labels": TIER_LABELS, "uploads": service.list_uploads(account.id),
-        "created": None, "revealed": None, "message": None, "error": None,
+        "created": None, "revealed": None, "message": None, "error": None, "feedback": None,
         "preview": None, "retry_token": "", "imported_parts": set(),
         "large_upload_bytes": service.LARGE_UPLOAD_BYTES, "free_bytes": service.free_bytes(),
         "targets": storage_targets.list_targets(session, account.id), "new_target": None,
         "frequencies": storage_targets.FREQUENCIES,
     }
     context.update(extra)
+    if slot:
+        for key, kind in (("error", "danger"), ("message", "info")):
+            if context[key]:
+                context["feedback"] = {"slot": slot, "kind": kind, "text": context[key]}
+                context[key] = None
+                break
     return templates.TemplateResponse(request, "backups/index.html", context)
 
 
@@ -121,17 +129,18 @@ def create_backup_route(
                                   include_secrets=bool(include_secrets))
             return {"message": f"已排队备份到「{target.name}」，进度看下面的备份记录。"}
 
-        return _target_action(request, session, account, queue)
+        return _target_action(request, session, account, queue, slot="bk-create")
     try:
         _job, generated = enqueue_local_backup(
             session, account_id=account.id, tiers=tiers, include_secrets=bool(include_secrets),
             passphrase=own_passphrase.strip() if passphrase_mode == "own" else None)
     except Exception as exc:  # noqa: BLE001 — 只把已知的业务错误转成提示，其余原样抛
         session.rollback()
-        return _render(request, session, account, error=_message_for(exc))
+        return _render(request, session, account, error=_message_for(exc), slot="bk-create")
     session.commit()
     message = "已开始在后台备份，进度看下面的备份记录。" + ("请现在就把口令另存一份。" if generated else "")
-    return _render(request, session, account, created={"passphrase": generated}, message=message)
+    return _render(request, session, account, created={"passphrase": generated}, message=message,
+                   slot="bk-create")
 
 
 @router.get("/backups/{record_id}/download")
@@ -148,7 +157,7 @@ def download_route(record_id: int, request: Request, account: AccountDTO | None 
     except BackupNotFound:
         return RedirectResponse("/backups", status_code=303)
     except service.BackupError as exc:
-        return _render(request, session, account, error=str(exc))
+        return _render(request, session, account, error=str(exc), slot="bk-records")
     note_download(session, account_id=account.id, record_id=record_id)
     session.commit()
     if record.storage == "remote":
@@ -170,9 +179,10 @@ def reveal_route(
     except BackupNotFound:
         return RedirectResponse("/backups", status_code=303)
     except RevealLocked as locked:
-        return _render(request, session, account, error=f"输错次数太多，已锁定到 {locked.until:%H:%M}（UTC）后再试。")
+        return _render(request, session, account, slot="bk-records",
+                       error=f"输错次数太多，已锁定到 {locked.until:%H:%M}（UTC）后再试。")
     except service.BadPassword as bad:
-        return _render(request, session, account, error=str(bad))
+        return _render(request, session, account, error=str(bad), slot="bk-records")
     session.commit()
     return _render(request, session, account, revealed={"id": record_id, "passphrase": passphrase})
 
@@ -187,7 +197,7 @@ def delete_route(record_id: int, request: Request, account: AccountDTO | None = 
     except BackupNotFound:
         pass
     except service.BackupError as exc:
-        return _render(request, session, account, error=str(exc))
+        return _render(request, session, account, error=str(exc), slot="bk-records")
     return RedirectResponse("/backups", status_code=303)
 
 
@@ -197,15 +207,17 @@ def _target_key() -> str:
     return service.default_paths().secret_key
 
 
-def _target_action(request: Request, session, account: AccountDTO, action) -> HTMLResponse:
+def _target_action(
+    request: Request, session, account: AccountDTO, action, slot: str = "bk-targets",
+) -> HTMLResponse:
     """跑一个存储目标操作；`action` 返回给页面的附加内容。出错回滚并显示原因。"""
     try:
         extra = action()
     except storage_targets.StorageError as exc:
         session.rollback()
-        return _render(request, session, account, error=str(exc))
+        return _render(request, session, account, error=str(exc), slot=slot)
     session.commit()
-    return _render(request, session, account, **extra)
+    return _render(request, session, account, slot=slot, **extra)
 
 
 @router.post("/backups/targets/{target_id}/update", response_class=HTMLResponse)
@@ -288,7 +300,7 @@ def import_preview_route(
     except Exception as exc:  # noqa: BLE001
         session.rollback()
         # 文件已经传上来了：留着凭据，改口令重试，不用重传
-        return _render(request, session, account, error=_message_for(exc), retry_token=token)
+        return _render(request, session, account, error=_message_for(exc), retry_token=token, slot="bk-import")
     return _render(request, session, account, preview={
         "pending": True, "token": token, "record_id": 0, "report": report, "need_passphrase": True})
 
@@ -305,10 +317,10 @@ def record_preview_route(
         report = service.import_record(session, account.id, record_id, passphrase.strip(), dry_run=True)
         record = get_record(session, account_id=account.id, record_id=record_id)
     except BackupNotFound:
-        return _render(request, session, account, error="找不到这份备份")
+        return _render(request, session, account, error="找不到这份备份", slot="bk-records")
     except Exception as exc:  # noqa: BLE001
         session.rollback()
-        return _render(request, session, account, error=_message_for(exc))
+        return _render(request, session, account, error=_message_for(exc), slot="bk-records")
     return _render(request, session, account, preview={
         "pending": True, "record_id": record_id, "token": "", "report": report,
         "need_passphrase": not record.has_stored_passphrase})
@@ -334,9 +346,9 @@ def import_confirm_route(
                                            only=set(parts), new_names=new_names)
         session.commit()
     except BackupNotFound:
-        return _render(request, session, account, error="找不到这份备份")
+        return _render(request, session, account, error="找不到这份备份", slot="bk-import")
     except Exception as exc:  # noqa: BLE001
         session.rollback()
-        return _render(request, session, account, error=_message_for(exc), retry_token=token)
-    return _render(request, session, account, message="导入完成。",
+        return _render(request, session, account, error=_message_for(exc), retry_token=token, slot="bk-import")
+    return _render(request, session, account, message="导入完成。", slot="bk-import",
                    preview={"pending": False, "report": report}, imported_parts=set(parts))
