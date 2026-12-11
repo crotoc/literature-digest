@@ -258,6 +258,11 @@ def credentials(db: Session, account_id: int, target_id: int, *, secret_key: str
     return data.get("password", ""), data.get("passphrase", "")
 
 
+def effective_client_id(config: dict) -> str:
+    """这个目标登录微软用哪个应用：自己填过的优先，否则用本站配置的 `ONEDRIVE_CLIENT_ID`。"""
+    return str(config.get("client_id") or settings().onedrive_client_id or "")
+
+
 def _secret_data(db: Session, target_id: int, *, secret_key: str) -> dict:
     raw = get_decrypted_secret(db, target_id, secret_key=secret_key)
     return json.loads(raw) if raw else {}
@@ -290,7 +295,7 @@ def _onedrive_token_provider(db: Session, account_id: int, target_id: int, *, se
                 raise StorageError("还没有连接 OneDrive：到「网盘」页点「连接 OneDrive」")
             try:
                 tokens = ms_oauth.refresh_tokens(
-                    row.config.get("client_id", ""), data["refresh_token"], transport=transport)
+                    effective_client_id(row.config), data["refresh_token"], transport=transport)
             except RemoteStoreError as exc:
                 raise StorageError(str(exc)) from exc
             if tokens.refresh_token != data["refresh_token"]:
@@ -359,8 +364,10 @@ def create_onedrive_target(
         raise StorageError("给这个存储目标起个名字")
     if any(t.name == name for t in list_targets(db, account_id)):
         raise StorageError(f"已经有叫「{name}」的存储目标了")
-    if not _looks_like_client_id(client_id):
+    if client_id and not _looks_like_client_id(client_id):
         raise StorageError("应用（客户端）ID 是一串 36 位的 ID，形如 xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx")
+    if not client_id and not settings().onedrive_client_id:
+        raise StorageError("请填微软应用（客户端）ID（管理员也可以在服务器配置 ONEDRIVE_CLIENT_ID，大家就不用填了）")
     folder = _clean_onedrive_folder(folder)
     files_folder = _clean_onedrive_folder(attachment_folder) if attachment_folder.strip() else f"{folder}/files"
     _check_choices(tiers, keep, frequency, hour)
@@ -428,7 +435,7 @@ def onedrive_start(db: Session, account_id: int, target_id: int, *, secret_key: 
     if row.config.get("backend") != BACKEND_ONEDRIVE:
         raise StorageError("这个目标不是 OneDrive")
     try:
-        flow = ms_oauth.start_device_flow(row.config.get("client_id", ""), transport=transport)
+        flow = ms_oauth.start_device_flow(effective_client_id(row.config), transport=transport)
     except RemoteStoreError as exc:
         raise StorageError(str(exc)) from exc
     data = _secret_data(db, target_id, secret_key=secret_key)
@@ -463,7 +470,7 @@ def onedrive_poll(db: Session, account_id: int, target_id: int, *, secret_key: s
     flow = ms_oauth.DeviceFlow(flow_data["device_code"], flow_data["user_code"], flow_data["verification_uri"],
                                flow_data["expires_at"], flow_data["interval"])
     try:
-        result = ms_oauth.poll_device_flow(row.config.get("client_id", ""), flow, transport=transport)
+        result = ms_oauth.poll_device_flow(effective_client_id(row.config), flow, transport=transport)
     except RemoteStoreError as exc:
         if "过期" in str(exc) or "拒绝" in str(exc):
             data.pop("flow", None)

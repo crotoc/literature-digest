@@ -23,6 +23,7 @@ from app.worker.attachment_job import (
 )
 from domain.accounts import AccountDTO
 from domain.jobs import list_jobs
+from infra.config import settings
 
 router = APIRouter()
 nav = None  # 设置页里的一个 tab，不单独进导航
@@ -71,7 +72,7 @@ def _render(request: Request, session, account: AccountDTO, **extra) -> HTMLResp
                for t in targets if t.backend == storage_targets.BACKEND_ONEDRIVE}
     context = {
         **menu_context("drives"),
-        "targets": targets, "pending": pending,
+        "targets": targets, "pending": pending, "onedrive_default": bool(settings().onedrive_client_id),
         "attachment_status": _attachment_status(session, account),
         "default_backup_folder": DEFAULT_BACKUP_FOLDER, "default_files_folder": DEFAULT_FILES_FOLDER,
         "new_target": None, "message": None, "error": None,

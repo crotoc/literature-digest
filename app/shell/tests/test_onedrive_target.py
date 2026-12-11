@@ -62,7 +62,7 @@ def test_create_saves_without_network_and_is_not_connected_yet(db):
         storage_targets.store_for(db, account_id, target.id, secret_key=KEY)
 
 
-@pytest.mark.parametrize("bad", ["", "not-a-guid", "1111111-2222-3333-4444-555555555555", "g" * 8 + "-2222-3333-4444-555555555555"])
+@pytest.mark.parametrize("bad", ["not-a-guid", "1111111-2222-3333-4444-555555555555", "g" * 8 + "-2222-3333-4444-555555555555"])
 def test_application_id_must_look_like_a_guid(db, bad):
     account_id = _account(db)
     with pytest.raises(storage_targets.StorageError, match="36 位"):
@@ -181,3 +181,26 @@ def test_auth_error_type_is_not_leaked_as_a_crash(db, ms):
     store = storage_targets.store_for(db, account_id, target.id, secret_key=KEY, transport=ms.transport())
     store.check()                                                        # 续期换到新令牌后成功
     assert RemoteAuthError  # noqa: B018  （保证导入被用到；真正的失效路径见上面 revoked 用例）
+
+
+def test_site_wide_application_id_means_users_do_not_have_to_fill_it(db, ms, monkeypatch):
+    from infra.config import settings
+    monkeypatch.setattr(settings(), "onedrive_client_id", APP_ID)
+    account_id = _account(db)
+    target, _ = _target(db, account_id, client_id="")
+    assert target.client_id == ""                                       # 没自己填，用站点的
+    _connect(db, account_id, target.id, ms)                             # 用站点的 ID 走完设备码流程
+    assert storage_targets.get_target(db, account_id, target.id).connected
+
+
+def test_own_application_id_wins_over_the_site_one(db, monkeypatch):
+    from infra.config import settings
+    monkeypatch.setattr(settings(), "onedrive_client_id", "99999999-2222-3333-4444-555555555555")
+    assert storage_targets.effective_client_id({"client_id": APP_ID}) == APP_ID
+    assert storage_targets.effective_client_id({}).startswith("99999999")
+
+
+def test_without_site_id_the_user_must_supply_one(db):
+    account_id = _account(db)
+    with pytest.raises(storage_targets.StorageError, match="ONEDRIVE_CLIENT_ID"):
+        _target(db, account_id, client_id="")

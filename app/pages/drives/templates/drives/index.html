@@ -129,7 +129,7 @@
         <form method="post" action="/drives/{{ t.id }}/update" class="row g-2 mt-1">
           <div class="col-sm-4"><label class="form-label">名字</label><input class="form-control" name="name" required value="{{ t.name }}"></div>
           {% if t.backend == 'onedrive' %}
-          <div class="col-sm-8"><label class="form-label">微软应用（客户端）ID</label><input class="form-control" name="client_id" value="{{ t.client_id }}"></div>
+          <div class="col-sm-8"><label class="form-label">微软应用（客户端）ID{% if onedrive_default %}（留空 = 用本站的应用）{% endif %}</label><input class="form-control" name="client_id" value="{{ t.client_id }}"></div>
           {% else %}
           <div class="col-sm-8"><label class="form-label">WebDAV 地址</label><input class="form-control" name="url" type="url" required value="{{ t.url }}"></div>
           <div class="col-sm-6"><label class="form-label">用户名</label><input class="form-control" name="username" autocomplete="off" value="{{ t.username }}"></div>
@@ -153,8 +153,15 @@
         <div class="col-sm-8 f-webdav"><label class="form-label">WebDAV 地址</label><input class="form-control" name="url" type="url" required placeholder="https://dav.jianguoyun.com/dav/"></div>
         <div class="col-sm-6 f-webdav"><label class="form-label">用户名</label><input class="form-control" name="username" autocomplete="off"></div>
         <div class="col-sm-6 f-webdav"><label class="form-label">密码（很多网盘要用「应用密码」）</label><input class="form-control" name="password" type="password" autocomplete="new-password"></div>
-        <div class="col-12 f-onedrive" hidden><label class="form-label">微软应用（客户端）ID</label><input class="form-control" name="client_id" disabled placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx">
-          <div class="form-text">在 Microsoft Entra 管理中心登记一个应用得到（登记步骤见文档）。保存后点「连接 OneDrive」，在微软页面上登录一次。</div></div>
+        <div class="col-12 f-onedrive" hidden>
+          {% if onedrive_default %}
+            <div class="form-text">本站已配置微软应用，不用填 ID。保存后点「连接 OneDrive」，在微软页面上登录一次。</div>
+            <details class="mt-1"><summary class="small">用我自己的微软应用（一般不用）</summary>
+              <input class="form-control mt-1" name="client_id" disabled placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"></details>
+          {% else %}
+            <label class="form-label">微软应用（客户端）ID</label><input class="form-control" name="client_id" disabled required placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx">
+            <div class="form-text">在 Microsoft Entra 管理中心登记一个应用得到（管理员配置 ONEDRIVE_CLIENT_ID 后大家就不用填了）。保存后点「连接 OneDrive」，在微软页面上登录一次。</div>
+          {% endif %}</div>
         <div class="col-sm-6"><label class="form-label">备份文件夹</label><input class="form-control" name="folder" value="{{ default_backup_folder }}"></div>
         <div class="col-sm-6"><label class="form-label">附件文件夹</label><input class="form-control" name="attachment_folder" value="{{ default_files_folder }}"></div>
         <div class="col-12"><label class="form-label">备份口令（至少 12 个字符；留空由系统生成）</label>

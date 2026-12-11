@@ -49,6 +49,9 @@ class Settings(BaseSettings):
     #: 网盘备份是否允许内网地址（自己部署的 openlist/clouddrive2 常在内网）。默认不允许：
     #: 有多个账号时，别人能借这个地址去访问服务器内部的服务。
     storage_allow_private_hosts: bool = False
+    #: OneDrive 用的微软应用（客户端）ID：管理员在 Microsoft Entra 登记一次，所有用户共用，
+    #: 用户添加 OneDrive 时就不用自己填。它不是密码。留空 = 每个网盘自己填。
+    onedrive_client_id: str = ""
 
     @field_validator("tenancy")
     def _only_split(cls, value: str) -> str:
