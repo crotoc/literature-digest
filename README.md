@@ -23,5 +23,6 @@ pip install -e '.[dev]'
 cp .env.example .env     # 改 APP_SECRET_KEY
 scripts/dev-server.sh    # http://127.0.0.1:18002
 scripts/lint.sh          # 7 条依赖方向检查
-pytest                   # 全量
+scripts/test.sh          # 全量，4 进程并行，约 2 分钟（`pytest` 串行约 5 分钟）
+pytest 路径/文件.py      # 只改了一处时跑这个，更快
 ```
