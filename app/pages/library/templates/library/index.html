@@ -10,12 +10,14 @@
       横幅**不在** `_list_region.html` 里：它是一次操作的瞬时反馈，不是列表
       模型的一部分，混进去的话每次换列表都要想"上次那条提示还该不该在"。 -#}
   <div id="library-banner">
+    {#- 位置就在工具栏上方——批量操作的按钮都在工具栏里，结果紧挨着，不用挪。样式和别的页面统一（_feedback.html）：
+        可以点 × 关掉，刚出现的会滚到可见位置，错误不会自动消失。 -#}
     {% if notice %}
       {# 和 error 分开：交接给扩展、已跳过之类是"事情在按计划走"，不该是红的 #}
-      <div class="alert alert-success">{{ notice }}</div>
+      <div class="alert alert-success d-flex gap-2 ld-feedback" data-fresh><div class="flex-grow-1">{{ notice }}</div><button type="button" class="btn-close" aria-label="关闭" onclick="this.closest('.ld-feedback').remove()"></button></div>
     {% endif %}
     {% if error %}
-      <div class="alert alert-danger">{{ error }}</div>
+      <div class="alert alert-danger d-flex gap-2 ld-feedback" data-fresh><div class="flex-grow-1">{{ error }}</div><button type="button" class="btn-close" aria-label="关闭" onclick="this.closest('.ld-feedback').remove()"></button></div>
     {% endif %}
   </div>
 
@@ -1718,13 +1720,19 @@
       var slot = document.getElementById('library-banner');
       if (!slot) { return; }
       slot.innerHTML = '';
-      if (error) {
-        slot.innerHTML = '<div class="alert alert-danger"></div>';
-        slot.firstChild.textContent = error;
-      } else if (notice) {
-        slot.innerHTML = '<div class="alert alert-success"></div>';
-        slot.firstChild.textContent = notice;
-      }
+      var text = error || notice;
+      if (!text) { return; }
+      var box = document.createElement('div');
+      box.className = 'alert d-flex gap-2 ld-feedback ' + (error ? 'alert-danger' : 'alert-success');
+      var body = document.createElement('div');
+      body.className = 'flex-grow-1';
+      body.textContent = text;
+      var close = document.createElement('button');
+      close.type = 'button'; close.className = 'btn-close'; close.setAttribute('aria-label', '关闭');
+      close.addEventListener('click', function () { box.remove(); });
+      box.append(body, close);
+      slot.appendChild(box);
+      box.scrollIntoView({block: 'nearest', behavior: 'smooth'});
     }
 
     document.addEventListener('submit', function (evt) {

@@ -90,6 +90,8 @@
         <div class="aic-menu"><button type="button" id="aic-delete">删除这个会话…</button></div>
       </details>
     </div>
+    {#- 操作失败的提示：就在会话顶栏下面（代替浏览器自带的 alert() 弹窗）；点 × 关掉，下次操作成功也会收起 -#}
+    <div id="aic-feedback" class="ld-fb-slot" aria-live="polite"></div>
     {# 目录只属于「命令」栏：切到别的会话时整块藏起来（切标签不重新加载页面，所以总要渲染） #}
     <div id="aic-dir-wrap"{% if room_id %} hidden{% endif %}>
     <div class="aic-bar">
@@ -282,7 +284,24 @@
   /* 账号开着 Telegram（有任何一个会话被镜像）时，才给用户的话标「来自哪里」。 */
   function telegramOn() { return mirrored; }
 
-  function alertErr(e) { if (e && e.message) { alert(e.message); } }
+  // 失败提示放在会话顶栏下面（共用样式见 shell 的 _feedback.html），不再弹浏览器自带的 alert()：
+  // 弹窗会打断打字、关不掉就没法继续，也看不到是哪个操作出的错。错误不自动消失。
+  function alertErr(e) {
+    var slot = document.getElementById('aic-feedback');
+    if (!slot || !e || !e.message) { return; }
+    slot.innerHTML = '';
+    var box = document.createElement('div');
+    box.className = 'alert alert-danger mt-2 mb-2 d-flex align-items-start gap-2 ld-feedback';
+    var body = document.createElement('div');
+    body.className = 'flex-grow-1';
+    body.textContent = e.message;
+    var close = document.createElement('button');
+    close.type = 'button'; close.className = 'btn-close'; close.setAttribute('aria-label', '关闭');
+    close.addEventListener('click', function () { box.remove(); });
+    box.append(body, close);
+    slot.appendChild(box);
+    box.scrollIntoView({block: 'nearest', behavior: 'smooth'});
+  }
 
   function findRoom(id) { return rooms.filter(function (r) { return r.id === id; })[0]; }
   /* 在等回复：有还没落库的话，或最后一条是用户的。页面里画过的和轮询报的，取更新的那个。 */

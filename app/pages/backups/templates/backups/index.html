@@ -216,7 +216,16 @@
       return m && m[1] === first[1] && m[3] === first[3] && Number(m[2]) === i + 1;
     });
     if (!complete) {
-      window.alert(first ? '这份备份一共 ' + Number(first[3]) + ' 段，请把它们全部（且只有它们）一起选中。' : '一次只能导入一份备份。');
+      // 提示放在导入表单下面（不弹浏览器的 alert）
+      var form = document.getElementById('bk-import');
+      var note = form && form.parentElement.querySelector('.bk-pick-error');
+      if (note) { note.remove(); }
+      if (form) {
+        note = document.createElement('div');
+        note.className = 'alert alert-danger mt-2 mb-0 bk-pick-error ld-feedback';
+        note.textContent = first ? '这份备份一共 ' + Number(first[3]) + ' 段，请把它们全部（且只有它们）一起选中。' : '一次只能导入一份备份。';
+        form.after(note);
+      }
       return null;
     }
     var joined = new Blob(files);
@@ -408,7 +417,11 @@ document.addEventListener('click', function (event) {
   var pass = document.getElementById('bk-pass');
   if (!pass) { return; }
   if (event.target.id === 'bk-copy') {
-    navigator.clipboard.writeText(pass.value).then(function () { alert('已复制'); }, function () { pass.select(); });
+    navigator.clipboard.writeText(pass.value).then(function () {
+      var button = event.target, label = button.textContent;     // 按钮自己变成「已复制 ✓」，不弹窗
+      button.textContent = '已复制 ✓';
+      setTimeout(function () { button.textContent = label; }, 2000);
+    }, function () { pass.select(); });
   }
   if (event.target.id === 'bk-save') {
     var blob = new Blob(['ScholarMind 备份口令\n' + pass.value + '\n'], { type: 'text/plain' });
