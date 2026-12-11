@@ -85,20 +85,32 @@ def _render(request: Request, session, account: AccountDTO, **extra) -> HTMLResp
         "attach_target": next((t for t in targets if t.attachments), None),
         "attach_choices": [t for t in targets if t.connected and not t.attachments],
         "default_backup_folder": DEFAULT_BACKUP_FOLDER, "default_files_folder": DEFAULT_FILES_FOLDER,
-        "new_target": None, "message": None, "error": None,
+        "new_target": None, "message": None, "error": None, "feedback": None,
     }
     context.update(extra)
     return templates.TemplateResponse(request, "drives/index.html", context)
 
 
-def _act(request: Request, session, account: AccountDTO, action) -> HTMLResponse:
-    """跑一个操作；`action` 返回给页面的附加内容。出错回滚并显示原因。"""
+def _say(slot: str | None, kind: str, text: str) -> dict:
+    """操作结果：有槽名就放进那个功能区（`feedback`），没有才用页面顶部的老位置（`message`/`error`）。"""
+    if slot:
+        return {"feedback": {"slot": slot, "kind": kind, "text": text}}
+    return {("error" if kind == "danger" else "message"): text}
+
+
+def _act(request: Request, session, account: AccountDTO, action, slot: str | None = None) -> HTMLResponse:
+    """跑一个操作；`action` 返回给页面的附加内容。出错回滚并显示原因。`slot`：结果显示在页面上哪个功能区
+    （见 shell 的 `_feedback.html`）。"""
     try:
         extra = action()
     except storage_targets.StorageError as exc:
         session.rollback()
-        return _render(request, session, account, error=str(exc))
+        return _render(request, session, account, **_say(slot, "danger", str(exc)))
     session.commit()
+    extra = dict(extra)
+    for key, kind in (("message", "info"), ("error", "danger")):
+        if key in extra:
+            extra.update(_say(slot, kind, extra.pop(key)))
     return _render(request, session, account, **extra)
 
 
@@ -136,7 +148,7 @@ def add_drive_route(
         return {"new_target": {"name": target.name, "passphrase": generated},
                 "message": f"已连接「{target.name}」。备份内容和频率到「备份与迁移」里设置。"}
 
-    return _act(request, session, account, add_onedrive if backend == "onedrive" else add)
+    return _act(request, session, account, add_onedrive if backend == "onedrive" else add, slot="add")
 
 
 @router.post("/drives/{target_id}/update", response_class=HTMLResponse)
@@ -169,7 +181,7 @@ def update_drive_route(
             note = "附件文件夹改了，旧位置的文件还没动，点下面的「搬到新位置」。"
         return {"message": f"「{target.name}」的设置已保存。{note}"}
 
-    return _act(request, session, account, update)
+    return _act(request, session, account, update, slot=f"drive-{target_id}")
 
 
 @router.post("/drives/{target_id}/onedrive/start", response_class=HTMLResponse)
@@ -184,7 +196,7 @@ def onedrive_start_route(
         storage_targets.onedrive_start(session, account.id, target_id, secret_key=_key())
         return {"message": "已向微软要到登录码，按下面的步骤完成授权。"}
 
-    return _act(request, session, account, start)
+    return _act(request, session, account, start, slot=f"drive-{target_id}")
 
 
 @router.post("/drives/{target_id}/onedrive/poll")
@@ -215,7 +227,7 @@ def test_drive_route(
         ok, message = storage_targets.check_target(session, account.id, target_id, secret_key=_key())
         return {"message": message} if ok else {"error": message}
 
-    return _act(request, session, account, test)
+    return _act(request, session, account, test, slot=f"drive-{target_id}")
 
 
 @router.post("/drives/{target_id}/attachments", response_class=HTMLResponse)
@@ -236,7 +248,7 @@ def attachments_drive_route(
         storage_targets.set_attachments(session, account.id, target_id, False)
         return {"message": "已停止往网盘传附件。已经传上去的文件不动。"}
 
-    return _act(request, session, account, toggle)
+    return _act(request, session, account, toggle, slot="attachments")
 
 
 def _make_default(session, account: AccountDTO, target_id: int) -> dict:
@@ -271,7 +283,7 @@ def default_attachments_route(
             raise storage_targets.StorageError("先选一个网盘")
         return _make_default(session, account, int(target_id))
 
-    return _act(request, session, account, choose)
+    return _act(request, session, account, choose, slot="attachments")
 
 
 @router.post("/drives/migrate/cancel", response_class=HTMLResponse)
@@ -286,7 +298,7 @@ def cancel_migrate_route(
             raise storage_targets.StorageError("现在没有在跑的迁移")
         return {"message": "已请求取消，几秒内会停下。已复制的文件留在新网盘上，附件仍存在原网盘，没有切换。"}
 
-    return _act(request, session, account, cancel)
+    return _act(request, session, account, cancel, slot="attachments")
 
 
 @router.post("/drives/{target_id}/evict", response_class=HTMLResponse)
@@ -307,7 +319,7 @@ def evict_drive_route(
         enqueue_attachment_sync(session, account_id=account.id)
         return {"message": "已保存。稍后后台会把超出缓存上限的、已经安全传到网盘的附件副本删掉。"}
 
-    return _act(request, session, account, toggle)
+    return _act(request, session, account, toggle, slot="attachments")
 
 
 @router.post("/drives/{target_id}/check", response_class=HTMLResponse)
@@ -327,7 +339,7 @@ def check_attachments_route(
             return {"message": "已开始接受网盘上被改过的新版本（只更新记录，不会写回网盘）。"}
         return {"message": "已开始核对：文件被挪走或改过名的会按内容找回，被改过内容的会列出来等你决定。"}
 
-    return _act(request, session, account, check)
+    return _act(request, session, account, check, slot="attachments")
 
 
 @router.post("/drives/{target_id}/migrate", response_class=HTMLResponse)
@@ -349,7 +361,7 @@ def migrate_attachments_route(
         return {"message": f"已开始把附件从「{current.name}」复制到「{target.name}」，全部成功后自动切换。"
                            "旧网盘上的文件不会删。"}
 
-    return _act(request, session, account, migrate)
+    return _act(request, session, account, migrate, slot="attachments")
 
 
 @router.post("/drives/{target_id}/tidy", response_class=HTMLResponse)
@@ -367,7 +379,7 @@ def tidy_attachments_route(
         enqueue_attachment_tidy(session, account_id=account.id)
         return {"message": "已开始按现在的命名规则整理网盘上的文件名（网盘内部改名，不重传）。"}
 
-    return _act(request, session, account, tidy)
+    return _act(request, session, account, tidy, slot="attachments")
 
 
 @router.post("/drives/{target_id}/move", response_class=HTMLResponse)
@@ -386,7 +398,7 @@ def move_attachments_route(
         return {"message": f"已开始把附件从 {target.attachment_from}/ 搬到 {target.attachment_folder}/"
                            "（在网盘内部移动，不用重新上传）。"}
 
-    return _act(request, session, account, move)
+    return _act(request, session, account, move, slot="attachments")
 
 
 @router.post("/drives/{target_id}/delete", response_class=HTMLResponse)

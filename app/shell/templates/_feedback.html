@@ -1,0 +1,15 @@
+{#- 页面里「某个操作的结果」放哪：**放在这个功能自己的区域里、紧挨着按钮**，不是页面最顶上。
+    用法：页面模板里 `{% from "_feedback.html" import slot as fb %}`，在功能区里放 `{{ fb(feedback, "名字") }}`；
+    后端 `_act(..., slot="名字")` 之类把 `feedback = {slot, kind, text}` 放进上下文，名字对上的那个槽就显示它。
+    名字没对上的槽什么都不显示；后端没给槽名的，才退回页面顶部的老位置。
+    刚出现的提示会自动滚到可见位置；错误不会自动消失，点 × 或下次操作才没。 -#}
+{% macro slot(feedback, name) -%}
+<div id="fb-{{ name }}" class="ld-fb-slot">
+  {%- if feedback and feedback.slot == name %}
+  <div class="alert alert-{{ feedback.kind }} mt-2 mb-0 d-flex align-items-start gap-2 ld-feedback" role="alert" data-fresh>
+    <div class="flex-grow-1">{{ feedback.text }}</div>
+    <button type="button" class="btn-close" aria-label="关闭" onclick="this.closest('.ld-feedback').remove()"></button>
+  </div>
+  {%- endif %}
+</div>
+{%- endmacro %}

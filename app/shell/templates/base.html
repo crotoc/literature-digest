@@ -457,5 +457,12 @@
      不注册——卡片于是只有整页渲染那一次有状态字、永远不自更新，必须手刷
      （2026-11-09 用户「文章tab不会自己更新自己」的真因）。#}
   {% block body_end %}{% endblock %}
+  <script>
+  /* 刚出现的操作结果（见 _feedback.html）滚到可见位置，免得结果在屏幕外 */
+  document.addEventListener('DOMContentLoaded', function () {
+    var fresh = document.querySelector('.ld-feedback[data-fresh]');
+    if (fresh) { fresh.scrollIntoView({block: 'center', behavior: 'smooth'}); }
+  });
+  </script>
 </body>
 </html>

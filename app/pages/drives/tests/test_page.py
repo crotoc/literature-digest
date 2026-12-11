@@ -230,3 +230,51 @@ def test_finishing_the_microsoft_login_goes_to_the_page_not_a_reload_that_resubm
     microsoft.approve()
     client.post("/drives/1/onedrive/poll")
     assert 'id="od-pending-1"' not in client.get("/drives").text
+
+
+# ── 操作结果显示在对应功能区里，不在页面最顶（⑧） ──────────────────────────────
+
+def _slot(page: str, name: str) -> str:
+    """槽 `fb-<name>` 里的内容（到下一个槽或卡片结束前）。"""
+    start = page.index(f'id="fb-{name}"')
+    return page[start:start + 700]
+
+
+def test_test_result_shows_in_that_drives_own_card_not_at_the_top(client, drive):
+    _register(client, "alice")
+    client.post("/drives", data=ADD)
+    page = client.post("/drives/1/test").text
+    assert "连接正常" in _slot(page, "drive-1") and "alert-info" in _slot(page, "drive-1")
+    assert 'class="alert alert-info mb-0">连接正常' not in page      # 页面顶部的老位置没有第二份
+    assert page.index('id="fb-drive-1"') > page.index("附件默认存储")   # 在网盘卡片里，卡片在默认存储区下面
+
+
+def test_attachment_actions_report_inside_the_default_storage_area(client, drive):
+    _register(client, "alice")
+    client.post("/drives", data=ADD)
+    page = client.post("/drives/1/attachments", data={"on": "1"}).text
+    assert page.count("已设为默认附件存储") == 1 and "已设为默认附件存储" in _slot(page, "attachments")
+    assert page.index('id="fb-attachments"') < page.index('id="fb-drive-1"')    # 默认存储区在网盘卡片之上
+
+
+def test_errors_are_shown_in_the_slot_as_danger(client, drive):
+    _register(client, "alice")
+    client.post("/drives", data=ADD)
+    page = client.post("/drives/attachments/default", data={"target_id": ""}).text
+    assert "先选一个网盘" in _slot(page, "attachments") and "alert-danger" in _slot(page, "attachments")
+    assert page.count("先选一个网盘") == 1
+
+
+def test_add_form_reports_next_to_its_own_button(client, drive):
+    _register(client, "alice")
+    page = client.post("/drives", data={**ADD, "url": "not a url", "name": ""}).text
+    assert 'id="fb-add"' in page and page.count("给这个存储目标起个名字") == 1
+    assert "给这个存储目标起个名字" in _slot(page, "add")
+
+
+def test_a_plain_page_load_has_no_leftover_message_anywhere(client, drive):
+    _register(client, "alice")
+    client.post("/drives", data=ADD)
+    client.post("/drives/1/test")
+    page = client.get("/drives").text
+    assert "ld-feedback" not in page.split("<script>")[0]
