@@ -11,17 +11,22 @@ from domain.ai_control import (
     RoomDTO,
     bind_chat_thread,
     delete_room,
+    detach_telegram,
+    enable_telegram,
     find_room_for_chat,
+    list_recent,
     list_rooms,
     open_room,
+    post_agent_message,
     post_synced,
     rename_room,
     reopen_room,
 )
 from domain.chat_threads import ChatMessageDTO, ChatThreadDTO, list_messages
+from domain.connections import ConnectionNotFound
 from domain.rooms import KIND_CHAT, forget_room
 from domain.rooms import list_rooms as list_platform_rooms
-from features.chat_delivery import delete_topic_for_destination
+from features.chat_delivery import TelegramNotConfigured, delete_topic_for_destination
 
 
 def ensure_room(session, account_id: int, thread: ChatThreadDTO, title: str,
@@ -74,3 +79,37 @@ def drop_room_for_thread(session, account_id: int, thread_id: int) -> None:
 
 def _rooms_of_thread(session, account_id: int, thread_id: int) -> list[RoomDTO]:
     return [r for r in list_rooms(session, account_id=account_id) if r.chat_thread_id == thread_id]
+
+
+def release_topic(session, account_id: int, room: RoomDTO) -> None:
+    """用户关闭会话：Telegram 里的话题整个删掉（聊天内容都留在这边，重新打开时再建一个新的）。
+    删不掉就抛（没权限等），调用方别继续关闭，让用户能重试。话题本来就不在了算成功。
+    没连 Telegram 服务（目的地没了、没有 bot token）就什么也不做，会话状态原样不动。"""
+    if room.telegram_thread_id is not None and room.telegram_destination_id is not None:
+        try:
+            delete_topic_for_destination(
+                session, account_id=account_id, destination_id=room.telegram_destination_id,
+                thread_id=room.telegram_thread_id)
+        except (ConnectionNotFound, TelegramNotConfigured):
+            return
+        if room.chat_thread_id is not None:
+            for record in list_platform_rooms(session, account_id, owner_kind=KIND_CHAT, owner_id=room.chat_thread_id):
+                if record.room_id == room.telegram_thread_id:
+                    forget_room(session, record.id, account_id=account_id)
+    detach_telegram(session, account_id=account_id, room_id=room.id)
+
+
+def restore_topic(session, account_id: int, room: RoomDTO) -> None:
+    """重新打开会话且账号开着 Telegram：排队新建话题，并在里面先发一段「之前聊到哪」。
+    话题是机器人进程稍后建的；这条备忘在话题建好后随镜像发出。"""
+    if room.chat_thread_id is None or room.telegram_thread_id is not None:
+        return
+    recent, _ = list_recent(session, account_id=account_id, room_id=room.id, limit=6)
+    texts = [m for m in recent if m.kind == "text"][-2:]
+    enable_telegram(session, account_id=account_id, room_id=room.id)
+    lines = [f"↩️ 重新打开：{room.title}"]
+    for m in texts:
+        who, limit = ("🙋 ", 120) if m.direction == "in" else ("🤖 ", 240)
+        body = " ".join(m.body.split())
+        lines.append(who + (body[:limit] + "…" if len(body) > limit else body))
+    post_agent_message(session, account_id=account_id, room_id=room.id, text="\n".join(lines), mirror=True)

@@ -6,6 +6,8 @@ from domain.accounts import AccountNotFound, get_account
 from domain.ai_control import (
     bind_chat_thread,
     claim_pending,
+    get_room,
+    link_room,
     list_segments,
     open_room,
     post_agent_message,
@@ -120,6 +122,66 @@ def test_closing_a_room_hides_it_but_keeps_everything_and_it_can_be_found_and_re
     assert client.post(f"/ai/rooms/{room.id}/reopen").status_code == 200
     assert [r["status"] for r in client.get("/ai/poll").json()["rooms"]] == ["open"]
     assert client.post("/ai/send", data={"text": "再问", "room": room.id}).status_code == 200
+
+
+def _linked_room(client, thread=700):
+    session, account = _db(client), _account_id(client)
+    room = open_room(session, account_id=account, title="💬 某篇")
+    bind_chat_thread(session, account_id=account, room_id=room.id, chat_thread_id=5)
+    post_agent_message(session, account_id=account, room_id=room.id, text="结论 A")
+    link_room(session, account_id=account, room_id=room.id, thread_id=thread, destination_id=3)
+    session.commit()
+    return session, account, room
+
+
+def test_closing_without_telegram_does_nothing_to_telegram(client, monkeypatch):
+    """没连 Telegram 服务：关闭、重新打开都只动桌面，不去碰话题。"""
+    from app.pages.ai_control import page
+    from app.shell import chat_rooms
+    _register(client, "alice")
+    session, account, room = _linked_room(client)
+    monkeypatch.setattr(page, "mirror_target", lambda s, a: None)
+    monkeypatch.setattr(chat_rooms, "delete_topic_for_destination",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("不该碰 Telegram")))
+    assert client.post(f"/ai/rooms/{room.id}/archive").status_code == 200
+    assert client.post(f"/ai/rooms/{room.id}/reopen").status_code == 200
+    after = get_room(_db(client), account_id=account, room_id=room.id)
+    assert (after.status, after.telegram_state, after.telegram_thread_id) == ("open", "linked", 700)
+
+
+def test_closing_deletes_the_topic_and_reopening_makes_a_new_one(client, monkeypatch):
+    from app.bot.config import MirrorTarget
+    from app.pages.ai_control import page
+    from app.shell import chat_rooms
+    _register(client, "alice")
+    session, account, room = _linked_room(client)
+    monkeypatch.setattr(page, "mirror_target", lambda s, a: MirrorTarget(3, True))
+    deleted = []
+    monkeypatch.setattr(chat_rooms, "delete_topic_for_destination",
+                        lambda db, **k: deleted.append((k["destination_id"], k["thread_id"])))
+    assert client.post(f"/ai/rooms/{room.id}/archive").status_code == 200
+    assert deleted == [(3, 700)]
+    closed = get_room(_db(client), account_id=account, room_id=room.id)
+    assert (closed.status, closed.telegram_state, closed.telegram_thread_id) == ("archived", "off", None)
+    assert client.post(f"/ai/rooms/{room.id}/reopen").status_code == 200
+    again = get_room(_db(client), account_id=account, room_id=room.id)
+    assert (again.status, again.telegram_state) == ("open", "pending")      # 机器人稍后建新话题
+    note = client.get(f"/ai/poll?room={room.id}").json()["messages"][-1]["body"]
+    assert note.startswith("↩️ 重新打开") and "结论 A" in note
+
+
+def test_closing_keeps_the_room_open_if_telegram_refuses_to_delete_the_topic(client, monkeypatch):
+    from app.bot.config import MirrorTarget
+    from app.pages.ai_control import page
+    from app.shell import chat_rooms
+    _register(client, "alice")
+    session, account, room = _linked_room(client)
+    monkeypatch.setattr(page, "mirror_target", lambda s, a: MirrorTarget(3, True))
+    monkeypatch.setattr(chat_rooms, "delete_topic_for_destination",
+                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("没有管理话题权限")))
+    response = client.post(f"/ai/rooms/{room.id}/archive")
+    assert response.status_code == 502 and "没有管理话题权限" in response.json()["detail"]
+    assert get_room(_db(client), account_id=account, room_id=room.id).status == "open"
 
 
 def test_delete_room_removes_it_and_its_messages(client):

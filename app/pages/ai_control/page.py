@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, Form, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from app.bot.config import mirror_target
-from app.shell.chat_rooms import drop_room_for_thread
+from app.shell.chat_rooms import drop_room_for_thread, release_topic, restore_topic
 from app.shell.deps import current_account, db
 from app.shell.liburl import library_path
 from app.shell.registry import NavItem
@@ -266,9 +266,16 @@ def ai_control_archive_room(
     if account is None:
         return _UNAUTHORIZED
     try:
-        archive_room(session, account_id=account.id, room_id=room_id)
+        room = get_room(session, account_id=account.id, room_id=room_id)
     except RoomNotFound:
         return JSONResponse({"detail": "会话不存在"}, status_code=404)
+    try:      # Telegram 里的话题一起删掉（内容留在这边，重新打开时再建）；删不掉就先不关，让用户能重试。
+        if _mirror(session, account.id):      # 没连 Telegram（命令机器人没开）就不碰话题
+            release_topic(session, account.id, room)
+    except Exception as exc:  # noqa: BLE001 — 没权限/目的地没了等；原话给用户看
+        return JSONResponse({"detail": f"Telegram 里的话题没删掉：{exc}。会话先保持打开，处理后再关闭。"},
+                            status_code=502)
+    archive_room(session, account_id=account.id, room_id=room_id)
     session.commit()
     return {"ok": True}
 
@@ -281,6 +288,8 @@ def ai_control_reopen_room(
         return _UNAUTHORIZED
     try:
         reopen_room(session, account_id=account.id, room_id=room_id)
+        if _mirror(session, account.id):      # 开着 Telegram：话题在关闭时删了，现在重新建一个
+            restore_topic(session, account.id, get_room(session, account_id=account.id, room_id=room_id))
     except RoomNotFound:
         return JSONResponse({"detail": "会话不存在"}, status_code=404)
     session.commit()

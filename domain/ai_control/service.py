@@ -168,6 +168,14 @@ def archive_room(db: Session, *, account_id: int, room_id: int) -> None:
     db.flush()
 
 
+def detach_telegram(db: Session, *, account_id: int, room_id: int) -> None:
+    """这场会话不再对应任何 Telegram 话题（话题已删）：回到「不镜像」。再要镜像用 `enable_telegram`。"""
+    _own_room(db, account_id, room_id)
+    row = db.get(AiControlRoom, room_id)
+    row.telegram_state, row.telegram_thread_id, row.telegram_destination_id = "off", None, None
+    db.flush()
+
+
 def search_rooms(db: Session, *, account_id: int, query: str, limit: int = 50) -> list[RoomDTO]:
     """按关键词找会话：标题或聊天内容里有就算（含已关闭的），最新的在前。"""
     escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
