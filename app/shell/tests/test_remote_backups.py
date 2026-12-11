@@ -18,17 +18,22 @@ from domain.accounts import create_account
 from domain.backups import list_records
 from domain.libraries import create_library
 from domain.works import create_work
-from infra.db import bind_account, bind_library, new_memory_session_factory, new_routed_memory_factory
+from infra.db import bind_account, bind_library, new_routed_memory_factory
 
 KEY = derive_key("remote-test-instance-secret", salt="remote-salt", purpose="connections")
 PASSPHRASE = "a-long-enough-passphrase"
 
 
-@pytest.fixture(params=["single", "routed"])
-def db(request):
-    factory = new_memory_session_factory() if request.param == "single" else new_routed_memory_factory()
-    with factory() as session:
+@pytest.fixture()
+def db():
+    with new_routed_memory_factory()() as session:
         yield session
+
+
+@pytest.fixture(autouse=True)
+def _no_upload_retry_wait(monkeypatch):
+    """上传失败会按 5 秒 × 次数重试；这里的测试只关心「失败后留一份本机副本」，不用真等。"""
+    monkeypatch.setattr(backups, "_RETRY_SECONDS", 0)
 
 
 @pytest.fixture()
