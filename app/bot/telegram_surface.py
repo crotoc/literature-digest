@@ -81,13 +81,32 @@ class TelegramSurface(threading.Thread):
             bot_token=bot_token, chat_id=str(destination.config.get("chat_id") or ""),
             command_room=destination.config.get("thread_id") or None, transport=self.tg_transport,
         )
+        self.channel.cursor = self._saved_offset()
+
+    def _bot_id(self) -> str:
+        """机器人的编号（令牌冒号前那段，不是密码）。消息位置（offset）是按机器人各算各的。"""
+        return self.channel.bot_token.split(":", 1)[0]
+
+    def _saved_offset(self) -> int | None:
+        """上次收到哪里了。**换了机器人就不能沿用**：offset 是每个机器人自己的计数，把老机器人的大数字
+        交给新机器人，它那些编号更小的新消息会被当成「已读」整批跳过，而且没有任何报错。
+        状态文件里记着是哪个机器人的；对不上就从头来，并马上改记成现在这个。"""
         try:
-            self.channel.cursor = json.loads(self._state_path.read_text()).get("offset")
+            data = json.loads(self._state_path.read_text())
         except (OSError, ValueError):
-            self.channel.cursor = None
+            return None
+        saved_bot = data.get("bot_id")
+        if saved_bot is not None and saved_bot != self._bot_id():
+            log.warning("账号 %s 的命令机器人换了（%s → %s），忽略旧的消息位置记录",
+                        self.config.account_id, saved_bot, self._bot_id())
+            self._state_path.write_text(json.dumps({"offset": None, "bot_id": self._bot_id()}))
+            return None
+        if saved_bot is None:                       # 旧版本写的文件：认作现在这个机器人，补记下来
+            self._state_path.write_text(json.dumps({"offset": data.get("offset"), "bot_id": self._bot_id()}))
+        return data.get("offset")
 
     def _save_offset(self) -> None:
-        self._state_path.write_text(json.dumps({"offset": self.channel.cursor}))
+        self._state_path.write_text(json.dumps({"offset": self.channel.cursor, "bot_id": self._bot_id()}))
 
     # ── 收：Telegram → 收发箱 ───────────────────────────────────────────
 

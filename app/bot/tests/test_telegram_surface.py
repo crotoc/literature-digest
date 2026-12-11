@@ -353,3 +353,45 @@ def test_a_chat_handed_off_from_the_library_continues_in_telegram_on_the_same_th
     surface.sweep()
     assert exe.calls == [("chat", {"thread_id": 77, "text": "那接着问"})]   # 走的是原来那个聊天会话
     assert ("接着上文的回答", 901) in [(m["text"], m["message_thread_id"]) for m in tg.of("sendMessage")]
+
+
+# ── 换机器人：消息位置（offset）是每个机器人自己的计数 ──────────────────────
+
+def _connected(factory, tmp_path, monkeypatch, token, state):
+    import json
+    monkeypatch.setattr(surface_module, "state_dir", lambda: tmp_path)
+    monkeypatch.setattr(surface_module, "destination_credentials", lambda *a, **k: (FakeDestination(), token))
+    if state is not None:
+        (tmp_path / f"state_{ACCOUNT}.json").write_text(json.dumps(state))
+    s = TelegramSurface(BotConfig(ACCOUNT, 3), stop=threading.Event())
+    s.connect()
+    return s, json.loads((tmp_path / f"state_{ACCOUNT}.json").read_text())
+
+
+def test_same_bot_keeps_its_offset(factory, tmp_path, monkeypatch):
+    s, saved = _connected(factory, tmp_path, monkeypatch, "111:AAA", {"offset": 500, "bot_id": "111"})
+    assert s.channel.cursor == 500 and saved == {"offset": 500, "bot_id": "111"}
+
+
+def test_a_different_bot_must_not_inherit_the_old_bots_offset(factory, tmp_path, monkeypatch):
+    """回归：老机器人的 offset 是 713314961，新机器人的消息编号从很小的数开始，沿用的话新消息会被整批跳过。"""
+    s, saved = _connected(factory, tmp_path, monkeypatch, "222:BBB", {"offset": 713314961, "bot_id": "111"})
+    assert s.channel.cursor is None
+    assert saved == {"offset": None, "bot_id": "222"}          # 已改记成新机器人，下次重启不会再当成新换的
+
+
+def test_a_state_file_from_before_bot_ids_were_recorded_is_adopted_not_dropped(factory, tmp_path, monkeypatch):
+    s, saved = _connected(factory, tmp_path, monkeypatch, "111:AAA", {"offset": 42})
+    assert s.channel.cursor == 42 and saved == {"offset": 42, "bot_id": "111"}
+
+
+def test_no_state_file_starts_from_scratch(factory, tmp_path, monkeypatch):
+    import json
+    monkeypatch.setattr(surface_module, "state_dir", lambda: tmp_path)
+    monkeypatch.setattr(surface_module, "destination_credentials", lambda *a, **k: (FakeDestination(), "111:AAA"))
+    s = TelegramSurface(BotConfig(ACCOUNT, 3), stop=threading.Event())
+    s.connect()
+    assert s.channel.cursor is None
+    s.channel.cursor = 7
+    s._save_offset()
+    assert json.loads((tmp_path / f"state_{ACCOUNT}.json").read_text()) == {"offset": 7, "bot_id": "111"}
