@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Form, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from app.shell import attachment_sync, backups, storage_targets
 from app.shell.deps import current_account, db
@@ -66,9 +66,12 @@ def _attachment_status(session, account: AccountDTO) -> dict | None:
 
 
 def _render(request: Request, session, account: AccountDTO, **extra) -> HTMLResponse:
+    targets = storage_targets.list_targets(session, account.id)
+    pending = {t.id: storage_targets.onedrive_pending(session, account.id, t.id, secret_key=_key())
+               for t in targets if t.backend == storage_targets.BACKEND_ONEDRIVE}
     context = {
         **menu_context("drives"),
-        "targets": storage_targets.list_targets(session, account.id),
+        "targets": targets, "pending": pending,
         "attachment_status": _attachment_status(session, account),
         "default_backup_folder": DEFAULT_BACKUP_FOLDER, "default_files_folder": DEFAULT_FILES_FOLDER,
         "new_target": None, "message": None, "error": None,
@@ -100,10 +103,19 @@ def add_drive_route(
     request: Request, name: str = Form(""), url: str = Form(""), username: str = Form(""),
     password: str = Form(""), folder: str = Form(DEFAULT_BACKUP_FOLDER),
     attachment_folder: str = Form(DEFAULT_FILES_FOLDER), passphrase: str = Form(""),
+    backend: str = Form("webdav"), client_id: str = Form(""),
     account: AccountDTO | None = Depends(current_account), session=Depends(db),
 ):
     if account is None:
         return RedirectResponse("/login", status_code=303)
+
+    def add_onedrive():
+        target, generated = storage_targets.create_onedrive_target(
+            session, account.id, name=name, client_id=client_id, folder=folder,
+            attachment_folder=attachment_folder, tiers={"settings", "library"}, include_secrets=True,
+            keep=storage_targets.DEFAULT_KEEP, frequency="", hour=3, passphrase=passphrase, secret_key=_key())
+        return {"new_target": {"name": target.name, "passphrase": generated},
+                "message": f"已保存「{target.name}」。下一步：点它右上角的「连接 OneDrive」，在微软页面上登录一次。"}
 
     def add():
         target, generated = storage_targets.create_target(
@@ -113,13 +125,14 @@ def add_drive_route(
         return {"new_target": {"name": target.name, "passphrase": generated},
                 "message": f"已连接「{target.name}」。备份内容和频率到「备份与迁移」里设置。"}
 
-    return _act(request, session, account, add)
+    return _act(request, session, account, add_onedrive if backend == "onedrive" else add)
 
 
 @router.post("/drives/{target_id}/update", response_class=HTMLResponse)
 def update_drive_route(
     request: Request, target_id: int, name: str = Form(""), url: str = Form(""), username: str = Form(""),
     password: str = Form(""), folder: str = Form(""), attachment_folder: str = Form(""),
+    client_id: str = Form(""),
     account: AccountDTO | None = Depends(current_account), session=Depends(db),
 ):
     if account is None:
@@ -127,6 +140,14 @@ def update_drive_route(
 
     def update():
         current = storage_targets.get_target(session, account.id, target_id)
+        if current.backend == storage_targets.BACKEND_ONEDRIVE:
+            target = storage_targets.update_onedrive_target(
+                session, account.id, target_id, name=name, folder=folder, attachment_folder=attachment_folder,
+                client_id=client_id or None)
+            note = "" if target.connected else "应用 ID 改了，请重新点「连接 OneDrive」。"
+            if target.attachments and target.attachment_from:
+                note += "附件文件夹改了，旧位置的文件还没动，点下面的「搬到新位置」。"
+            return {"message": f"「{target.name}」的设置已保存。{note}"}
         target = storage_targets.update_target(
             session, account.id, target_id, tiers=set(current.tiers), include_secrets=current.include_secrets,
             keep=current.keep, frequency=current.frequency, hour=current.hour, password=password,
@@ -138,6 +159,37 @@ def update_drive_route(
         return {"message": f"「{target.name}」的设置已保存。{note}"}
 
     return _act(request, session, account, update)
+
+
+@router.post("/drives/{target_id}/onedrive/start", response_class=HTMLResponse)
+def onedrive_start_route(
+    request: Request, target_id: int,
+    account: AccountDTO | None = Depends(current_account), session=Depends(db),
+):
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+
+    def start():
+        storage_targets.onedrive_start(session, account.id, target_id, secret_key=_key())
+        return {"message": "已向微软要到登录码，按下面的步骤完成授权。"}
+
+    return _act(request, session, account, start)
+
+
+@router.post("/drives/{target_id}/onedrive/poll")
+def onedrive_poll_route(
+    target_id: int, account: AccountDTO | None = Depends(current_account), session=Depends(db),
+):
+    """页面每隔几秒问一次：用户在微软页面上点完了没有。"""
+    if account is None:
+        return JSONResponse({"status": "error", "message": "登录已过期，请刷新页面"}, status_code=401)
+    try:
+        status = storage_targets.onedrive_poll(session, account.id, target_id, secret_key=_key())
+    except storage_targets.StorageError as exc:
+        session.commit()                     # 码过期/被拒绝时已清掉待授权状态
+        return JSONResponse({"status": "error", "message": str(exc)})
+    session.commit()
+    return JSONResponse({"status": status})
 
 
 @router.post("/drives/{target_id}/test", response_class=HTMLResponse)

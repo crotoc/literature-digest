@@ -130,3 +130,70 @@ def test_check_index_button_queues_a_job(client, drive):
         bind_account(session, 1)
         [job] = list_jobs(session, account_id=1, kind=JOB_KIND_ATTACHMENT_CHECK)
         assert job.payload == {"accept_changed": False}
+
+
+# ── OneDrive ──────────────────────────────────────────────────────────────
+
+APP_ID = "11111111-2222-3333-4444-555555555555"
+
+
+@pytest.fixture()
+def microsoft(monkeypatch):
+    from adapters.remote.tests.fake_graph import FakeMicrosoft
+    server = FakeMicrosoft(APP_ID)
+    monkeypatch.setattr(storage_targets, "transport_override", server.transport())
+    storage_targets._access_tokens.clear()
+    return server
+
+
+def _add_onedrive(client, **extra):
+    return client.post("/drives", data={"backend": "onedrive", "name": "我的 OneDrive", "client_id": APP_ID,
+                                        "folder": "ScholarMind/backup", "attachment_folder": "ScholarMind/files",
+                                        **extra})
+
+
+def test_add_onedrive_saves_without_connecting_and_shows_the_connect_button(client, microsoft):
+    _register(client, "alice")
+    added = _add_onedrive(client)
+    assert "已保存「我的 OneDrive」" in added.text and "只显示这一次" in added.text
+    assert "未连接" in added.text and "连接 OneDrive" in added.text and 'id="od-pending-1"' not in added.text
+    assert microsoft.log == []                                   # 添加时没联网
+
+
+def test_connect_flow_shows_the_code_then_polling_finishes_it(client, microsoft):
+    _register(client, "alice")
+    _add_onedrive(client)
+    started = client.post("/drives/1/onedrive/start")
+    assert "ABCD-1234" in started.text and "devicelogin" in started.text and 'id="od-pending-1"' in started.text
+    assert "dev-code" not in started.text                        # 设备码不给浏览器
+    assert client.post("/drives/1/onedrive/poll").json() == {"status": "pending"}
+    microsoft.approve()
+    assert client.post("/drives/1/onedrive/poll").json() == {"status": "connected"}
+    page = client.get("/drives").text
+    assert "未连接" not in page and 'id="od-pending-1"' not in page and "连接正常" in page
+    assert _target(client).connected is True
+
+
+def test_poll_reports_a_declined_authorization(client, microsoft):
+    _register(client, "alice")
+    _add_onedrive(client)
+    client.post("/drives/1/onedrive/start")
+    microsoft.denied = True
+    result = client.post("/drives/1/onedrive/poll").json()
+    assert result["status"] == "error" and "拒绝" in result["message"]
+
+
+def test_poll_needs_login(client):
+    assert client.post("/drives/1/onedrive/poll").status_code == 401
+
+
+def test_bad_application_id_is_refused_on_add(client, microsoft):
+    _register(client, "alice")
+    assert "36 位" in _add_onedrive(client, client_id="oops").text
+
+
+def test_onedrive_edit_form_has_no_webdav_fields(client, microsoft):
+    _register(client, "alice")
+    page = _add_onedrive(client).text
+    assert 'name="client_id" value="' + APP_ID in page
+    assert page.count('name="username"') == 1                    # 只剩「添加网盘」表单里那个（被 JS 按类型隐藏）

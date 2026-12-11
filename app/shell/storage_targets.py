@@ -16,6 +16,8 @@ from __future__ import annotations
 import io
 import json
 import secrets
+import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from urllib.parse import urlsplit
@@ -41,6 +43,9 @@ from domain.schedules import delete_schedule, get_schedule, upsert_schedule
 from infra.config import settings
 
 KIND = "storage_target"
+BACKEND_WEBDAV = "webdav"
+BACKEND_ONEDRIVE = "onedrive"
+ONEDRIVE_LABEL = "OneDrive"
 SCHEDULE_KIND = "backup"
 SYNC_SCHEDULE_KIND = "attachment_sync"
 SYNC_CRON = "*/10 * * * *"
@@ -75,6 +80,9 @@ class Target:
     attachment_from: str = ""         # 附件文件夹改过、旧位置的文件还没搬时，旧位置在哪
     attachment_evict: bool = False    # 附件传到网盘、核对过之后，服务器上只留一个有上限的缓存
     attachment_cache_mb: int = 1024   # 缓存上限（MB）；0 表示一传好就删
+    backend: str = BACKEND_WEBDAV     # webdav | onedrive
+    client_id: str = ""               # OneDrive：微软应用（客户端）ID
+    connected: bool = True            # OneDrive：已经在微软页面上授权过了；WebDAV 恒为 True
 
 
 def generate_passphrase() -> str:
@@ -168,12 +176,15 @@ def _target(db: Session, row: ConnectionDTO) -> Target:
         fields = schedule.cron.split()
         frequency, hour = ("daily" if fields[4] == "*" else "weekly"), int(fields[1])
     return Target(
-        row.id, row.name, config.get("url", ""), config.get("username", ""), config.get("folder", DEFAULT_FOLDER),
+        row.id, row.name, config.get("url") or (ONEDRIVE_LABEL if config.get("backend") == BACKEND_ONEDRIVE else ""),
+        config.get("username", ""), config.get("folder", DEFAULT_FOLDER),
         list(config.get("tiers") or ["settings", "library"]), bool(config.get("include_secrets")),
         int(config.get("keep") or DEFAULT_KEEP), frequency, hour,
         row.last_check_ok, row.last_check_message, row.last_checked_at, bool(config.get("attachments")),
         attachment_root(config), str(config.get("attachment_from") or ""), bool(config.get("attachment_evict")),
-        int(config.get("attachment_cache_mb", DEFAULT_CACHE_MB)))
+        int(config.get("attachment_cache_mb", DEFAULT_CACHE_MB)),
+        config.get("backend", BACKEND_WEBDAV), config.get("client_id", ""),
+        config.get("connected", True) is not False)
 
 
 def _own(db: Session, account_id: int, target_id: int) -> ConnectionDTO:
@@ -247,8 +258,60 @@ def credentials(db: Session, account_id: int, target_id: int, *, secret_key: str
     return data.get("password", ""), data.get("passphrase", "")
 
 
-def store_for(db: Session, account_id: int, target_id: int, *, secret_key: str) -> RemoteStore:
+def _secret_data(db: Session, target_id: int, *, secret_key: str) -> dict:
+    raw = get_decrypted_secret(db, target_id, secret_key=secret_key)
+    return json.loads(raw) if raw else {}
+
+
+def _save_secret_data(db: Session, target_id: int, data: dict, *, secret_key: str) -> None:
+    rotate_secret(db, target_id, secret_key=secret_key, secret_plain=json.dumps(data))
+
+
+#: 测试用：不为 None 时，OneDrive 的联网（微软登录 + Graph）都走这个传输，不碰真网络
+transport_override = None
+_access_tokens: dict[tuple[int, int], object] = {}      # (账号, 目标) → 还没过期的 access token
+_token_lock = threading.Lock()
+
+
+def _onedrive_token_provider(db: Session, account_id: int, target_id: int, *, secret_key: str, transport=None):
+    """给 OneDrive 适配器的令牌来源：先用缓存里没过期的；没有或被要求刷新就用刷新令牌换新的，
+    **并把微软可能换发的新刷新令牌立刻存回去**（旧的过一阵就不能用了）。"""
+    from adapters.remote import ms_oauth
+
+    def provide(force: bool) -> str:
+        key = (account_id, target_id)
+        with _token_lock:
+            cached = _access_tokens.get(key)
+            if cached is not None and not force and time.time() < cached.expires_at:
+                return cached.access_token
+            row = _own(db, account_id, target_id)
+            data = _secret_data(db, target_id, secret_key=secret_key)
+            if not data.get("refresh_token"):
+                raise StorageError("还没有连接 OneDrive：到「网盘」页点「连接 OneDrive」")
+            try:
+                tokens = ms_oauth.refresh_tokens(
+                    row.config.get("client_id", ""), data["refresh_token"], transport=transport)
+            except RemoteStoreError as exc:
+                raise StorageError(str(exc)) from exc
+            if tokens.refresh_token != data["refresh_token"]:
+                _save_secret_data(db, target_id, {**data, "refresh_token": tokens.refresh_token}, secret_key=secret_key)
+                db.commit()
+            _access_tokens[key] = tokens
+            return tokens.access_token
+
+    return provide
+
+
+def store_for(db: Session, account_id: int, target_id: int, *, secret_key: str, transport=None) -> RemoteStore:
     row = _own(db, account_id, target_id)
+    transport = transport or transport_override
+    if row.config.get("backend") == BACKEND_ONEDRIVE:
+        if row.config.get("connected") is False:
+            raise StorageError("还没有连接 OneDrive：到「网盘」页点「连接 OneDrive」")
+        from adapters.remote.onedrive import OneDriveStore  # 延迟 import：适配器可整个拿掉
+        return OneDriveStore(
+            _onedrive_token_provider(db, account_id, target_id, secret_key=secret_key, transport=transport),
+            transport=transport)
     password, _passphrase = credentials(db, account_id, target_id, secret_key=secret_key)
     return open_store(row.config.get("url", ""), row.config.get("username", ""), password)
 
@@ -282,6 +345,145 @@ def create_target(
     record_check_result(db, row.id, ok=True, message="连接正常")
     _set_schedule(db, account_id, row.id, frequency, hour)
     return get_target(db, account_id, row.id), generated
+
+
+def create_onedrive_target(
+    db: Session, account_id: int, *, name: str, client_id: str, folder: str, tiers: set[str],
+    include_secrets: bool, keep: int, frequency: str, hour: int, passphrase: str, secret_key: str,
+    attachment_folder: str = "",
+) -> tuple[Target, str | None]:
+    """OneDrive 目标。登录要在微软页面上点同意，所以这里**不联网**：先存成「未连接」，
+    再用 `onedrive_start` / `onedrive_poll` 完成授权。返回 (目标, 系统生成的口令——只此一次)。"""
+    name, client_id = name.strip(), client_id.strip()
+    if not name:
+        raise StorageError("给这个存储目标起个名字")
+    if any(t.name == name for t in list_targets(db, account_id)):
+        raise StorageError(f"已经有叫「{name}」的存储目标了")
+    if not _looks_like_client_id(client_id):
+        raise StorageError("应用（客户端）ID 是一串 36 位的 ID，形如 xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx")
+    folder = _clean_onedrive_folder(folder)
+    files_folder = _clean_onedrive_folder(attachment_folder) if attachment_folder.strip() else f"{folder}/files"
+    _check_choices(tiers, keep, frequency, hour)
+    generated = None if passphrase.strip() else generate_passphrase()
+    secret = _checked_passphrase(passphrase.strip() or generated)
+    row = create_connection(
+        db, account_id=account_id, kind=KIND, name=name,
+        config={"backend": BACKEND_ONEDRIVE, "client_id": client_id, "connected": False, "folder": folder,
+                "attachment_folder": files_folder, "tiers": sorted(tiers),
+                "include_secrets": include_secrets, "keep": keep},
+        secret_plain=json.dumps({"passphrase": secret}), secret_key=secret_key)
+    _set_schedule(db, account_id, row.id, frequency, hour)
+    return get_target(db, account_id, row.id), generated
+
+
+def _looks_like_client_id(value: str) -> bool:
+    parts = value.split("-")
+    return (len(value) == 36 and [len(p) for p in parts] == [8, 4, 4, 4, 12]
+            and all(c in "0123456789abcdefABCDEF" for c in value.replace("-", "")))
+
+
+def _clean_onedrive_folder(folder: str) -> str:
+    cleaned = _clean_folder(folder)
+    from adapters.remote.onedrive import check_names  # 同一套「OneDrive 不收的文件名」规则
+    try:
+        check_names(cleaned)
+    except RemoteStoreError as exc:
+        raise StorageError(str(exc)) from exc
+    return cleaned
+
+
+def update_onedrive_target(
+    db: Session, account_id: int, target_id: int, *, name: str | None = None, folder: str | None = None,
+    attachment_folder: str | None = None, client_id: str | None = None,
+) -> Target:
+    """改 OneDrive 目标的名字、文件夹、应用 ID。换了应用 ID 就要重新授权（旧的刷新令牌属于旧应用）。"""
+    row = _own(db, account_id, target_id)
+    config = dict(row.config or {})
+    new_name = row.name if name is None else name.strip()
+    if not new_name:
+        raise StorageError("给这个存储目标起个名字")
+    if any(t.name == new_name and t.id != target_id for t in list_targets(db, account_id)):
+        raise StorageError(f"已经有叫「{new_name}」的存储目标了")
+    if folder is not None:
+        config["folder"] = _clean_onedrive_folder(folder)
+    old_files = attachment_root(config)
+    new_files = old_files if attachment_folder is None else _clean_onedrive_folder(attachment_folder)
+    pending = str(config.get("attachment_from") or "")
+    if new_files != old_files:
+        pending = "" if new_files == pending else (pending or old_files)
+    config.update(attachment_folder=new_files, attachment_from=pending)
+    if client_id is not None and client_id.strip() != config.get("client_id"):
+        if not _looks_like_client_id(client_id.strip()):
+            raise StorageError("应用（客户端）ID 是一串 36 位的 ID，形如 xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx")
+        config.update(client_id=client_id.strip(), connected=False)
+    update_connection(db, target_id, name=new_name, config=config)
+    return get_target(db, account_id, target_id)
+
+
+def onedrive_start(db: Session, account_id: int, target_id: int, *, secret_key: str, transport=None) -> dict:
+    """开始设备码授权：向微软要一个临时码，存下来（加密），返回给页面显示的内容。"""
+    from adapters.remote import ms_oauth
+    row = _own(db, account_id, target_id)
+    transport = transport or transport_override
+    if row.config.get("backend") != BACKEND_ONEDRIVE:
+        raise StorageError("这个目标不是 OneDrive")
+    try:
+        flow = ms_oauth.start_device_flow(row.config.get("client_id", ""), transport=transport)
+    except RemoteStoreError as exc:
+        raise StorageError(str(exc)) from exc
+    data = _secret_data(db, target_id, secret_key=secret_key)
+    data["flow"] = {"device_code": flow.device_code, "user_code": flow.user_code,
+                    "verification_uri": flow.verification_uri, "expires_at": flow.expires_at,
+                    "interval": flow.interval}
+    _save_secret_data(db, target_id, data, secret_key=secret_key)
+    return {"user_code": flow.user_code, "verification_uri": flow.verification_uri,
+            "expires_at": flow.expires_at, "interval": flow.interval}
+
+
+def onedrive_pending(db: Session, account_id: int, target_id: int, *, secret_key: str) -> dict | None:
+    """正在等用户在微软页面上点同意的那次授权（页面刷新后还能接着显示）；没有或已过期返回 None。"""
+    _own(db, account_id, target_id)
+    flow = _secret_data(db, target_id, secret_key=secret_key).get("flow")
+    if not flow or time.time() >= flow["expires_at"]:
+        return None
+    return {k: flow[k] for k in ("user_code", "verification_uri", "expires_at", "interval")}
+
+
+def onedrive_poll(db: Session, account_id: int, target_id: int, *, secret_key: str, transport=None) -> str:
+    """问微软一次。返回 `"pending"`（还没点完）或 `"connected"`（授权成功，已保存并测试过连接）。
+    码过期、被拒绝、应用设置不对等抛 `StorageError`。"""
+    from adapters.remote import ms_oauth
+    from adapters.remote.onedrive import OneDriveStore
+    row = _own(db, account_id, target_id)
+    transport = transport or transport_override
+    data = _secret_data(db, target_id, secret_key=secret_key)
+    flow_data = data.get("flow")
+    if not flow_data:
+        raise StorageError("没有正在进行的授权，请重新点「连接 OneDrive」")
+    flow = ms_oauth.DeviceFlow(flow_data["device_code"], flow_data["user_code"], flow_data["verification_uri"],
+                               flow_data["expires_at"], flow_data["interval"])
+    try:
+        result = ms_oauth.poll_device_flow(row.config.get("client_id", ""), flow, transport=transport)
+    except RemoteStoreError as exc:
+        if "过期" in str(exc) or "拒绝" in str(exc):
+            data.pop("flow", None)
+            _save_secret_data(db, target_id, data, secret_key=secret_key)
+        raise StorageError(str(exc)) from exc
+    if isinstance(result, ms_oauth.Pending):
+        return "pending"
+    data.pop("flow", None)
+    data["refresh_token"] = result.refresh_token
+    _save_secret_data(db, target_id, data, secret_key=secret_key)
+    update_connection(db, target_id, config={**row.config, "connected": True})
+    with _token_lock:
+        _access_tokens[(account_id, target_id)] = result
+    try:                                    # 授权成功后马上真写一个小文件试一下
+        probe(OneDriveStore(lambda force: result.access_token, transport=transport),
+              (row.config or {}).get("folder", DEFAULT_FOLDER))
+        record_check_result(db, target_id, ok=True, message="连接正常")
+    except (StorageError, RemoteStoreError) as exc:
+        record_check_result(db, target_id, ok=False, message=str(exc))
+    return "connected"
 
 
 def update_target(

@@ -73,6 +73,8 @@ def start_device_flow(client_id: str, *, transport: httpx.BaseTransport | None =
     response = _post(f"{AUTHORITY}/devicecode", {"client_id": client_id, "scope": SCOPE}, transport)
     if response.status_code != 200:
         code, description = _error(response)
+        if code in ("invalid_client", "unauthorized_client", "invalid_request"):
+            raise RemoteStoreError(f"应用 ID 不对，或应用没开「允许公共客户端流」（{code}）{description}")
         raise RemoteStoreError(f"微软没有给出登录码（{code}）{description}")
     body = response.json()
     return DeviceFlow(

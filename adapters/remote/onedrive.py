@@ -48,7 +48,7 @@ _SELECT = "id,name,size,lastModifiedDateTime,file,folder"
 TokenProvider = Callable[[bool], str]
 
 
-def _check_names(path: str) -> None:
+def check_names(path: str) -> None:
     """OneDrive 不收的文件名：提前说清楚，别等它回一个含糊的 400。"""
     for part in path.split("/"):
         if _BAD_NAME_CHARS & set(part):
@@ -84,7 +84,7 @@ class OneDriveStore:
         self._token = token_provider
         self._root = "/".join(p for p in root.strip("/").split("/") if p)
         if self._root:
-            _check_names(self._root)
+            check_names(self._root)
         self._client = httpx.Client(timeout=TIMEOUT_SECONDS, transport=transport)
         self._sleep = sleep
 
@@ -227,7 +227,7 @@ class OneDriveStore:
 
     def put(self, path: str, source: BinaryIO) -> RemoteObject:
         validate_path(path)
-        _check_names(path)
+        check_names(path)
         size = source_size(source)
         if size <= SIMPLE_UPLOAD_LIMIT:
             response = self._send("PUT", self._item(path) + ":/content", content=source.read(),
@@ -267,7 +267,7 @@ class OneDriveStore:
 
     def get(self, path: str) -> Iterator[bytes]:
         validate_path(path)
-        _check_names(path)
+        check_names(path)
         refreshed = False
         while True:
             try:
@@ -288,7 +288,7 @@ class OneDriveStore:
 
     def stat(self, path: str) -> RemoteObject | None:
         validate_path(path)
-        _check_names(path)
+        check_names(path)
         item = self._get_item(path)
         if item is None or "folder" in item:
             return None
@@ -322,7 +322,7 @@ class OneDriveStore:
 
     def delete(self, path: str) -> bool:
         validate_path(path)
-        _check_names(path)
+        check_names(path)
         response = self._send("DELETE", self._item(path))
         if response.status_code == 404:
             return False
@@ -333,8 +333,8 @@ class OneDriveStore:
     def move(self, source: str, target: str) -> None:
         validate_path(source)
         validate_path(target)
-        _check_names(source)
-        _check_names(target)
+        check_names(source)
+        check_names(target)
         if self.stat(source) is None:
             raise RemoteNotFound(source)
         if self.stat(target) is not None or self._get_item(target) is not None:

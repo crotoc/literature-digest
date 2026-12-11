@@ -176,3 +176,50 @@ class FakeGraph:
             self._mkdirs(session["path"].rsplit("/", 1)[0] if "/" in session["path"] else "")
             return self._json(self._item(session["path"]), 201)
         return self._json({"nextExpectedRanges": [f"{end + 1}-"]}, 202)
+
+
+class FakeMicrosoft:
+    """登录服务 + Graph 合在一个传输里（按主机名分流）。`approve()` 模拟用户在微软页面上点了同意。"""
+
+    def __init__(self, client_id: str, graph: FakeGraph | None = None) -> None:
+        self.client_id = client_id
+        self.graph = graph or FakeGraph()
+        self.approved = False
+        self.denied = False
+        self.refresh_tokens = {"refresh-1"}        # 当前有效的刷新令牌
+        self.rotate = True                         # 每次续期换发新的刷新令牌
+        self.revoked = False
+        self.log: list[str] = []
+        self._n = itertools.count(2)
+
+    def transport(self) -> httpx.MockTransport:
+        return httpx.MockTransport(self.handle)
+
+    def approve(self) -> None:
+        self.approved = True
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        if request.url.host != "login.microsoftonline.com":
+            return self.graph.handle(request)
+        form = dict(pair.split("=", 1) for pair in request.content.decode().split("&"))
+        form = {k: unquote(v.replace("+", " ")) for k, v in form.items()}
+        self.log.append(request.url.path.rsplit("/", 1)[-1] + ":" + form.get("grant_type", ""))
+        if form.get("client_id") != self.client_id:
+            return httpx.Response(400, json={"error": "invalid_client", "error_description": "AADSTS700016"})
+        if request.url.path.endswith("/devicecode"):
+            return httpx.Response(200, json={
+                "device_code": "dev-code", "user_code": "ABCD-1234", "expires_in": 900, "interval": 5,
+                "verification_uri": "https://microsoft.com/devicelogin"})
+        if form["grant_type"].endswith("device_code"):
+            if self.denied:
+                return httpx.Response(400, json={"error": "authorization_declined"})
+            if not self.approved:
+                return httpx.Response(400, json={"error": "authorization_pending"})
+            return httpx.Response(200, json={"access_token": self.graph.token, "refresh_token": "refresh-1",
+                                             "expires_in": 3600})
+        if self.revoked or form.get("refresh_token") not in self.refresh_tokens:
+            return httpx.Response(400, json={"error": "invalid_grant", "error_description": "AADSTS70008"})
+        refresh = f"refresh-{next(self._n)}" if self.rotate else form["refresh_token"]
+        self.refresh_tokens = {refresh}
+        return httpx.Response(200, json={"access_token": self.graph.token, "refresh_token": refresh,
+                                         "expires_in": 3600})
