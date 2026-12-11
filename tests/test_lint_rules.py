@@ -9,6 +9,10 @@ from pathlib import Path
 
 import pytest
 
+# 这些测试会往**真实的代码树**里临时放违规文件、同时有一条测「干净树全绿」——并行时分到不同进程就会互相撞见。
+# 固定在同一组（同一个进程）里串行跑；scripts/test.sh 用了 `--dist loadgroup`。
+pytestmark = pytest.mark.xdist_group("lint-tree")
+
 REPO = Path(__file__).resolve().parent.parent
 LINT = REPO / "scripts" / "lint.sh"
 
