@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.shell import attachment_evict, attachment_sync, backups, storage_targets
 from app.shell.deps import blob_store
-from domain.jobs import JobDTO, create_job, list_jobs, update_counts
+from domain.jobs import JobDTO, create_job, get_job, list_jobs, transition, update_counts, update_payload
 from domain.schedules import list_due_schedules, mark_run
 
 JOB_KIND_ATTACHMENT_SYNC = "attachment_sync"
@@ -145,23 +145,43 @@ def run_attachment_migrate_job(db: Session, job: JobDTO) -> None:
         update_counts(db, job.id, {"total": result.total, "done": result.copied + result.already})
         db.commit()
 
+    def stop_requested() -> bool:
+        db.commit()          # 结束上一个读事务，才看得到网页刚写进去的「取消」
+        return bool(get_job(db, job.id).payload.get("cancel"))
+
     try:
         result = attachment_sync.migrate(
             db, job.account_id, int(job.payload["dest_id"]), secret_key=backups.default_paths().secret_key,
-            blob_store=blob_store(), progress=report)
+            blob_store=blob_store(), progress=report, should_stop=stop_requested)
     except storage_targets.StorageError as exc:
         update_counts(db, job.id, {"error": str(exc)})
         db.commit()
         raise
     counts = {"total": result.total, "done": result.copied + result.already, "copied": result.copied,
               "missing": result.missing, "conflict": result.conflict, "failed": result.failed}
-    if result.error:
+    if result.cancelled:
+        counts["error"] = (f"已取消迁移：已复制 {result.copied + result.already} 个，留在新网盘上；"
+                           "附件仍存在原网盘，没有切换。")
+    elif result.error:
         counts["error"] = result.error
     update_counts(db, job.id, counts)
     db.commit()
+    if result.cancelled:
+        raise storage_targets.StorageError(counts["error"])
     if not result.switched:
         raise storage_targets.StorageError(
             result.error or f"没有切换：缺失 {result.missing} 个、新网盘上有大小不同的文件 {result.conflict} 个")
+
+
+def request_cancel_migrate(db: Session, *, account_id: int) -> bool:
+    """取消迁移：排队中的直接取消；正在跑的做个记号，worker 在复制下一个文件前看到就停（几秒内）。"""
+    for job in list_jobs(db, account_id=account_id, kind=JOB_KIND_ATTACHMENT_MIGRATE, status="queued"):
+        transition(db, job.id, "cancelled", reason="用户取消", allowed={"queued": {"cancelled"}})
+        return True
+    for job in list_jobs(db, account_id=account_id, kind=JOB_KIND_ATTACHMENT_MIGRATE, status="running"):
+        update_payload(db, job.id, {**job.payload, "cancel": True})
+        return True
+    return False
 
 
 def enqueue_attachment_check(db: Session, *, account_id: int, accept_changed: bool = False) -> JobDTO:

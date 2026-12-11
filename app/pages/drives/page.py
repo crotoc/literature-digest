@@ -20,6 +20,7 @@ from app.worker.attachment_job import (
     enqueue_attachment_move,
     enqueue_attachment_sync,
     enqueue_attachment_tidy,
+    request_cancel_migrate,
 )
 from domain.accounts import AccountDTO
 from domain.jobs import list_jobs
@@ -81,6 +82,8 @@ def _render(request: Request, session, account: AccountDTO, **extra) -> HTMLResp
         **menu_context("drives"),
         "targets": targets, "pending": pending, "onedrive_default": bool(settings().onedrive_client_id),
         "attachment_status": attachment_status, "busy": _is_busy(attachment_status),
+        "attach_target": next((t for t in targets if t.attachments), None),
+        "attach_choices": [t for t in targets if t.connected and not t.attachments],
         "default_backup_folder": DEFAULT_BACKUP_FOLDER, "default_files_folder": DEFAULT_FILES_FOLDER,
         "new_target": None, "message": None, "error": None,
     }
@@ -224,13 +227,66 @@ def attachments_drive_route(
         return RedirectResponse("/login", status_code=303)
 
     def toggle():
-        target = storage_targets.set_attachments(session, account.id, target_id, bool(on))
-        if not on:
-            return {"message": "已停止往网盘传附件。已经传上去的文件不动。"}
-        enqueue_attachment_sync(session, account_id=account.id, verify=True)
-        return {"message": f"附件会存到「{target.name}」，已开始核对并补传。服务器上的副本暂时保留。"}
+        current = storage_targets.attachment_target(session, account.id)
+        if on and current is not None and current.id == target_id:     # 已经是默认：这是「立即核对并补传」
+            enqueue_attachment_sync(session, account_id=account.id, verify=True)
+            return {"message": f"已开始核对「{current.name}」上的附件并补传缺的。"}
+        if on:
+            return _make_default(session, account, target_id)
+        storage_targets.set_attachments(session, account.id, target_id, False)
+        return {"message": "已停止往网盘传附件。已经传上去的文件不动。"}
 
     return _act(request, session, account, toggle)
+
+
+def _make_default(session, account: AccountDTO, target_id: int) -> dict:
+    """把这个网盘设为附件的默认存储。已有附件在别的网盘上时**必须迁移**（复制完全部成功才切换）：
+    只改「存哪里」不搬文件，旧附件的位置在新网盘上就不存在了，服务器副本一被清掉就取不回来。"""
+    target = storage_targets.get_target(session, account.id, target_id)
+    if not target.connected:
+        raise storage_targets.StorageError("这个网盘还没有连接，先点「连接 OneDrive」")
+    current = storage_targets.attachment_target(session, account.id)
+    if current is not None and current.id == target.id:
+        return {"message": "它已经是默认附件存储了。"}
+    on_drive, _total = attachment_sync.status(session, account.id)
+    if current is not None and on_drive > 0:
+        enqueue_attachment_migrate(session, account_id=account.id, dest_id=target.id)
+        return {"message": f"已开始把 {on_drive} 个附件从「{current.name}」迁到「{target.name}」，全部成功后"
+                           "自动切换为默认。旧网盘上的文件不会删。"}
+    storage_targets.set_attachments(session, account.id, target.id, True)
+    enqueue_attachment_sync(session, account_id=account.id, verify=True)
+    return {"message": f"「{target.name}」已设为默认附件存储，已开始把附件传上去。服务器上的副本暂时保留。"}
+
+
+@router.post("/drives/attachments/default", response_class=HTMLResponse)
+def default_attachments_route(
+    request: Request, target_id: str = Form(""),
+    account: AccountDTO | None = Depends(current_account), session=Depends(db),
+):
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+
+    def choose():
+        if not target_id.strip().isdigit():
+            raise storage_targets.StorageError("先选一个网盘")
+        return _make_default(session, account, int(target_id))
+
+    return _act(request, session, account, choose)
+
+
+@router.post("/drives/migrate/cancel", response_class=HTMLResponse)
+def cancel_migrate_route(
+    request: Request, account: AccountDTO | None = Depends(current_account), session=Depends(db),
+):
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+
+    def cancel():
+        if not request_cancel_migrate(session, account_id=account.id):
+            raise storage_targets.StorageError("现在没有在跑的迁移")
+        return {"message": "已请求取消，几秒内会停下。已复制的文件留在新网盘上，附件仍存在原网盘，没有切换。"}
+
+    return _act(request, session, account, cancel)
 
 
 @router.post("/drives/{target_id}/evict", response_class=HTMLResponse)

@@ -21,7 +21,10 @@
     <div class="col-12"><div class="alert alert-info mb-0" id="migrate-banner">
       <div><strong>正在把附件迁到新网盘</strong>：已复制 {{ attachment_status.migrate_done }} / {{ attachment_status.total }} 个（{{ pct }}%）</div>
       <div class="progress mt-1" style="height:.5rem"><div class="progress-bar" role="progressbar" style="width: {{ pct }}%"></div></div>
-      <div class="small text-muted mt-1">要下载再上传，需要一些时间；页面会自动刷新进度，可以先去做别的。全部成功后才会切换，旧网盘上的文件不会删。</div>
+      <div class="d-flex flex-wrap gap-2 align-items-center mt-1">
+        <span class="small text-muted">要下载再上传，需要一些时间；页面会自动刷新进度，可以先去做别的。全部成功后才会切换，旧网盘上的文件不会删。</span>
+        <form method="post" action="/drives/migrate/cancel" onsubmit="return confirm('取消迁移？已复制的文件留在新网盘上，附件仍存在原网盘，没有切换。以后可以接着迁。');"><button class="btn btn-sm btn-outline-danger" type="submit">取消迁移</button></form>
+      </div>
     </div></div>
   {% endif %}
 
@@ -32,6 +35,87 @@
       <div class="small">请现在存到密码管理器。服务器坏了以后，只有靠它才能打开网盘里的备份。</div>
     </div></div>
   {% endif %}
+
+  <div class="col-12"><div class="card border-primary"><div class="card-body">
+    {% set cur = attach_target %}
+    <div class="d-flex flex-wrap gap-2 align-items-center">
+      <h4 class="card-title mb-0">附件默认存储</h4>
+      {% if cur %}
+        <span class="badge bg-azure-lt">{{ cur.name }}（{{ 'OneDrive' if cur.backend == 'onedrive' else 'WebDAV' }}）</span>
+        {% if attachment_status %}<span class="small">网盘上 {{ attachment_status.done }} / {{ attachment_status.total }} 个附件{% if attachment_status.running %}，正在传…{% endif %}</span>
+        {% if attachment_status.missing %}<span class="small text-warning">两边都找不到文件 {{ attachment_status.missing }} 个</span>{% endif %}
+        {% if attachment_status.changed %}<span class="small text-warning">网盘上被改过 {{ attachment_status.changed }} 个（没有覆盖）</span>{% endif %}
+        {% if attachment_status.error %}<span class="small text-danger">{{ attachment_status.error }}</span>{% endif %}{% endif %}
+      {% else %}
+        <span class="text-muted">只存在服务器上</span>
+      {% endif %}
+    </div>
+    <div class="small text-muted mt-1">附件同一时刻只存在一个网盘。换默认存储时，现有附件会先迁过去（旧网盘上的文件不会删），全部成功后才切换。<code>{% if cur %}{{ cur.attachment_folder }}/{% endif %}</code></div>
+
+    {% if attachment_status and attachment_status.migrating %}
+      <div class="small mt-2">正在迁移，期间不能再换默认存储。</div>
+    {% elif attach_choices %}
+      <form method="post" action="/drives/attachments/default" class="d-flex flex-wrap gap-2 align-items-center mt-2"
+            onsubmit="return confirm({% if cur and attachment_status and attachment_status.done %}'要把现有 {{ attachment_status.done }} 个附件从「{{ cur.name }}」迁到所选网盘吗？要先下载再上传，可能比较久；全部成功才会切换为默认，旧网盘上的文件不会删。'{% else %}'把附件默认存储设为所选网盘？之后新增的附件会自动传到那里。'{% endif %});">
+        <label class="small mb-0">{{ '换成' if cur else '存到' }}</label>
+        <select class="form-select form-select-sm" style="width:auto" name="target_id" required>
+          <option value="">选一个网盘…</option>
+          {% for c in attach_choices %}<option value="{{ c.id }}">{{ c.name }}（{{ 'OneDrive' if c.backend == 'onedrive' else 'WebDAV' }}）</option>{% endfor %}
+        </select>
+        <button class="btn btn-sm btn-primary" type="submit">{{ '设为默认并迁移' if cur and attachment_status and attachment_status.done else '设为默认' }}</button>
+      </form>
+    {% elif not targets %}
+      <div class="small mt-2">先在下面添加一个网盘。</div>
+    {% endif %}
+
+    {% if cur and attachment_status %}
+    <div class="d-flex flex-wrap gap-2 align-items-center mt-2">
+      <form method="post" action="/drives/{{ cur.id }}/attachments"><input type="hidden" name="on" value="1"><button class="btn btn-sm btn-outline-primary" type="submit">立即核对并补传</button></form>
+      {% if attachment_status.tidying %}<span class="small">正在整理文件名…</span>{% else %}
+      <form method="post" action="/drives/{{ cur.id }}/tidy" onsubmit="return confirm('按现在的文献信息和命名规则，把网盘上已传的文件改成该有的名字（只在网盘内部改名，不重传）？');"><button class="btn btn-sm btn-outline-primary" type="submit">按命名规则整理文件名</button></form>{% endif %}
+      {% if attachment_status.tidy_error %}<span class="small text-danger">{{ attachment_status.tidy_error }}</span>{% endif %}
+      {% if attachment_status.checking %}<span class="small">正在核对…</span>{% else %}
+      <form method="post" action="/drives/{{ cur.id }}/check"><button class="btn btn-sm btn-outline-primary" type="submit">检查索引</button></form>{% endif %}
+      {% if attachment_status.check_refound %}<span class="small text-success">上次按内容找回了 {{ attachment_status.check_refound }} 个被挪动的文件</span>{% endif %}
+      {% if attachment_status.check_lost %}<span class="small text-danger">网盘和服务器上都没有 {{ attachment_status.check_lost }} 个</span>{% endif %}
+      {% if attachment_status.check_changed %}
+        <span class="small text-warning">网盘上有 {{ attachment_status.check_changed }} 个文件的内容被改过</span>
+        <form method="post" action="/drives/{{ cur.id }}/check" onsubmit="return confirm('接受网盘上的新版本：更新这些附件记录里的内容信息，并把新文件取回服务器。只读网盘，不会改网盘上的文件。继续？');"><input type="hidden" name="accept" value="1"><button class="btn btn-sm btn-outline-warning" type="submit">接受新版本</button></form>
+      {% endif %}
+      <form method="post" action="/drives/{{ cur.id }}/attachments" onsubmit="return confirm('不再往网盘存附件？已经传上去的文件不动，之后新增的附件只留在服务器上。');"><button class="btn btn-sm btn-outline-secondary" type="submit">不再往网盘存附件</button></form>
+    </div>
+
+    <div class="mt-2 d-flex flex-wrap gap-2 align-items-center">
+      <span class="small">服务器上只留缓存：<strong>{{ "已开启" if cur.attachment_evict else "已关闭" }}</strong>
+        <span class="text-muted">（传好并核对过的附件，超出上限就删最久没用的，用到时再从网盘取回）</span></span>
+      <form method="post" action="/drives/{{ cur.id }}/evict" class="d-flex gap-2 align-items-center"
+            {% if not cur.attachment_evict %}onsubmit="return confirm('开启后，传好并核对过的附件超出缓存上限就会删掉服务器上的副本，打开时再从网盘取回（会慢一点）。所有引用同一个文件的文库都满足条件才会删。确定开启？');"{% endif %}>
+        <input type="hidden" name="on" value="1">
+        <label class="small mb-0">缓存上限</label>
+        <input class="form-control form-control-sm" style="width:6rem" type="number" min="0" name="cache_mb" value="{{ cur.attachment_cache_mb }}">
+        <span class="small">MB</span>
+        <button class="btn btn-sm btn-outline-primary" type="submit">{{ "保存" if cur.attachment_evict else "开启" }}</button>
+      </form>
+      {% if cur.attachment_evict %}
+      <form method="post" action="/drives/{{ cur.id }}/evict"><button class="btn btn-sm btn-outline-secondary" type="submit">关闭</button></form>
+      {% endif %}
+    </div>
+
+    {% if cur.attachment_from %}
+      <div class="alert alert-warning mt-2 mb-0">
+        附件文件夹改了：旧位置 <code>{{ cur.attachment_from }}/</code> 里的文件还没搬到新位置。
+        {% if attachment_status.moving %}
+          <strong>正在搬…</strong>
+        {% else %}
+          搬的时候在网盘内部移动，不用重新上传，已经有的文件不会被覆盖。
+          <form method="post" action="/drives/{{ cur.id }}/move" class="d-inline"><button class="btn btn-sm btn-warning ms-2" type="submit">搬到新位置</button></form>
+        {% endif %}
+        {% if attachment_status.move_error %}<div class="small text-danger mt-1">{{ attachment_status.move_error }}</div>{% endif %}
+      </div>
+    {% endif %}
+    {% endif %}
+    {% if attachment_status and attachment_status.migrate_error and not attachment_status.migrating %}<div class="small text-danger mt-2">{{ attachment_status.migrate_error }}</div>{% endif %}
+  </div></div></div>
 
   {% for t in targets %}
     <div class="col-12"><div class="card"><div class="card-body">
@@ -69,70 +153,6 @@
           <div class="small text-muted">里面是 <code>文库名/作者首字母/作者 年份 - 标题.pdf</code> 这样的结构</div>
         </div></div>
       </div>
-
-      <div class="d-flex flex-wrap gap-2 align-items-center mt-2">
-        {% if t.attachments and attachment_status %}
-          <span class="small">网盘上 {{ attachment_status.done }} / {{ attachment_status.total }} 个附件{% if attachment_status.running %}，正在传…{% endif %}</span>
-          {% if attachment_status.missing %}<span class="small text-warning">两边都找不到文件 {{ attachment_status.missing }} 个</span>{% endif %}
-          {% if attachment_status.changed %}<span class="small text-warning">网盘上被改过 {{ attachment_status.changed }} 个（没有覆盖）</span>{% endif %}
-          {% if attachment_status.error %}<span class="small text-danger">{{ attachment_status.error }}</span>{% endif %}
-          <form method="post" action="/drives/{{ t.id }}/attachments"><input type="hidden" name="on" value="1"><button class="btn btn-sm btn-outline-primary" type="submit">立即核对并补传</button></form>
-          {% if attachment_status.tidying %}<span class="small">正在整理文件名…</span>{% else %}
-          <form method="post" action="/drives/{{ t.id }}/tidy" onsubmit="return confirm('按现在的文献信息和命名规则，把网盘上已传的文件改成该有的名字（只在网盘内部改名，不重传）？');"><button class="btn btn-sm btn-outline-primary" type="submit">按命名规则整理文件名</button></form>{% endif %}
-          {% if attachment_status.tidy_error %}<span class="small text-danger">{{ attachment_status.tidy_error }}</span>{% endif %}
-          {% if attachment_status.checking %}<span class="small">正在核对…</span>{% else %}
-          <form method="post" action="/drives/{{ t.id }}/check"><button class="btn btn-sm btn-outline-primary" type="submit">检查索引</button></form>{% endif %}
-          {% if attachment_status.check_refound %}<span class="small text-success">上次按内容找回了 {{ attachment_status.check_refound }} 个被挪动的文件</span>{% endif %}
-          {% if attachment_status.check_lost %}<span class="small text-danger">网盘和服务器上都没有 {{ attachment_status.check_lost }} 个</span>{% endif %}
-          {% if attachment_status.check_changed %}
-            <span class="small text-warning">网盘上有 {{ attachment_status.check_changed }} 个文件的内容被改过</span>
-            <form method="post" action="/drives/{{ t.id }}/check" onsubmit="return confirm('接受网盘上的新版本：更新这些附件记录里的内容信息，并把新文件取回服务器。只读网盘，不会改网盘上的文件。继续？');"><input type="hidden" name="accept" value="1"><button class="btn btn-sm btn-outline-warning" type="submit">接受新版本</button></form>
-          {% endif %}
-          <form method="post" action="/drives/{{ t.id }}/attachments"><button class="btn btn-sm btn-outline-secondary" type="submit">不再往这里存附件</button></form>
-        {% else %}
-          <form method="post" action="/drives/{{ t.id }}/attachments"
-                onsubmit="return confirm('把你所有文库的附件存到这个网盘？之后新增的也会自动传。{% if attachment_status %}原来存附件的网盘不会再更新，它上面的文件不会被删。{% endif %}');">
-            <input type="hidden" name="on" value="1"><button class="btn btn-sm btn-outline-primary" type="submit">附件存到这个网盘</button></form>
-          {% if attachment_status %}
-            {% if attachment_status.migrating %}<span class="small">正在迁移附件到网盘…（{{ attachment_status.migrate_done }} / {{ attachment_status.total }}）</span>{% else %}
-            <form method="post" action="/drives/{{ t.id }}/migrate"
-                  onsubmit="return confirm('把现在网盘上的全部附件复制到这个网盘（要下载再上传，可能比较久），全部成功后自动切换到这里。旧网盘上的文件不会删。开始？');">
-              <button class="btn btn-sm btn-outline-primary" type="submit">把现有附件迁到这个网盘</button></form>{% endif %}
-            {% if attachment_status.migrate_error %}<span class="small text-danger">{{ attachment_status.migrate_error }}</span>{% endif %}
-          {% endif %}
-        {% endif %}
-      </div>
-
-      {% if t.attachments %}
-        <div class="mt-2 d-flex flex-wrap gap-2 align-items-center">
-          <span class="small">服务器上只留缓存：<strong>{{ "已开启" if t.attachment_evict else "已关闭" }}</strong>
-            <span class="text-muted">（传好并核对过的附件，超出上限就删最久没用的，用到时再从网盘取回）</span></span>
-          <form method="post" action="/drives/{{ t.id }}/evict" class="d-flex gap-2 align-items-center"
-                {% if not t.attachment_evict %}onsubmit="return confirm('开启后，传好并核对过的附件超出缓存上限就会删掉服务器上的副本，打开时再从网盘取回（会慢一点）。所有引用同一个文件的文库都满足条件才会删。确定开启？');"{% endif %}>
-            <input type="hidden" name="on" value="1">
-            <label class="small mb-0">缓存上限</label>
-            <input class="form-control form-control-sm" style="width:6rem" type="number" min="0" name="cache_mb" value="{{ t.attachment_cache_mb }}">
-            <span class="small">MB</span>
-            <button class="btn btn-sm btn-outline-primary" type="submit">{{ "保存" if t.attachment_evict else "开启" }}</button>
-          </form>
-          {% if t.attachment_evict %}
-          <form method="post" action="/drives/{{ t.id }}/evict"><button class="btn btn-sm btn-outline-secondary" type="submit">关闭</button></form>
-          {% endif %}
-        </div>
-      {% endif %}
-
-      {% if t.attachments and t.attachment_from %}
-        <div class="alert alert-warning mt-2 mb-0">
-          附件文件夹改了：旧位置 <code>{{ t.attachment_from }}/</code> 里的文件还没搬到新位置。
-          {% if attachment_status and attachment_status.moving %}
-            <strong>正在搬…</strong>
-          {% else %}
-            搬的时候在网盘内部移动，不用重新上传，已经有的文件不会被覆盖。
-            <form method="post" action="/drives/{{ t.id }}/move" class="d-inline"><button class="btn btn-sm btn-warning ms-2" type="submit">搬到新位置</button></form>
-          {% endif %}
-          {% if attachment_status and attachment_status.move_error %}<div class="small text-danger mt-1">{{ attachment_status.move_error }}</div>{% endif %}
-        </div>
-      {% endif %}
 
       <details class="mt-2"><summary class="small">修改连接和文件夹</summary>
         <form method="post" action="/drives/{{ t.id }}/update" class="row g-2 mt-1">

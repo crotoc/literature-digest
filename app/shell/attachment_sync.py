@@ -336,11 +336,12 @@ class MigrateResult:
     failed: int = 0
     error: str = ""
     switched: bool = False
+    cancelled: bool = False   # 用户中途取消：已复制的留在新网盘上，没有切换
 
 
 def migrate(
     db: Session, account_id: int, dest_id: int, *, secret_key: str, blob_store,
-    progress: Callable[[MigrateResult], None] | None = None,
+    progress: Callable[[MigrateResult], None] | None = None, should_stop: Callable[[], bool] | None = None,
 ) -> MigrateResult:
     """把附件从当前的附件网盘整个复制到另一个网盘（指针是相对路径，不用改），全部成功才把
     「附件存在这里」切到新网盘。旧网盘上的文件不删。可以中断重来：新网盘上已有的同样大小的文件跳过。"""
@@ -360,6 +361,9 @@ def migrate(
         attachments = [a for a in list_attachments_for_library(db, library_id=library.id) if a.remote_path]
         db.commit()
         for attachment in attachments:
+            if should_stop and should_stop():
+                result.cancelled = True
+                return result
             result.total += 1
             src = f"{source_target.attachment_folder}/{attachment.remote_path}"
             dst = f"{dest_target.attachment_folder}/{attachment.remote_path}"
