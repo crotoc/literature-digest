@@ -1,0 +1,103 @@
+{% from "_feedback.html" import slot as fb %}
+{#- 网盘备份：存储目标的列表和添加。路由在 `app/pages/backups/page.py`。 -#}
+{%- macro options(tier_labels, frequencies, tiers, secrets, keep, frequency, hour) %}
+  <div class="col-12">
+    {% for key, label in tier_labels.items() %}
+      <label class="form-check">
+        <input class="form-check-input" type="checkbox" name="tiers" value="{{ key }}" {% if key in tiers %}checked{% endif %}>
+        <span class="form-check-label">{{ label }}</span>
+      </label>
+    {% endfor %}
+    <label class="form-check">
+      <input class="form-check-input" type="checkbox" name="include_secrets" value="1" {% if secrets %}checked{% endif %}>
+      <span class="form-check-label">带上密钥（恢复后不用重新填 API key 等）</span>
+    </label>
+  </div>
+  <div class="col-sm-4"><label class="form-label">多久备份一次</label>
+    <select class="form-select" name="frequency">
+      {% for value, label in frequencies.items() %}<option value="{{ value }}" {% if value == frequency %}selected{% endif %}>{{ label }}</option>{% endfor %}
+    </select></div>
+  <div class="col-sm-4"><label class="form-label">几点（UTC，0–23）</label>
+    <input class="form-control" type="number" name="hour" min="0" max="23" value="{{ hour }}"></div>
+  <div class="col-sm-4"><label class="form-label">网盘上保留几份</label>
+    <input class="form-control" type="number" name="keep" min="1" max="100" value="{{ keep }}"></div>
+{%- endmacro %}
+
+<div class="col-12" id="bk-settings">
+  <div class="card"><div class="card-body">
+    <h4 class="card-title">网盘备份设置（统一一份）</h4>
+    {{ fb(feedback, "bk-settings") }}
+    <p class="text-muted">下面勾了「备份到这里」的网盘都按这一份来：备份什么、多久一次、留几份。
+      某个网盘需要不同的，可以在它自己那里改成「单独设置」。</p>
+    <form method="post" action="/backups/settings" class="row g-2">
+      {{ options(tier_labels, frequencies, shared.tiers, shared.include_secrets, shared.keep, shared.frequency, shared.hour) }}
+      <div class="col-12"><label class="form-label">默认备份网盘（上面的「立即备份」用它）</label>
+        <select class="form-select" name="default_target_id">
+          {% for t in targets if t.backup %}<option value="{{ t.id }}" {% if default_backup and default_backup.id == t.id %}selected{% endif %}>{{ t.name }}</option>
+          {% else %}<option value="">（还没有勾选备份的网盘）</option>{% endfor %}
+        </select></div>
+      <div class="col-12"><button class="btn btn-sm btn-primary" type="submit">保存统一设置</button></div>
+    </form>
+  </div></div>
+</div>
+
+<div class="col-12" id="bk-targets">
+  <div class="card"><div class="card-body">
+    <h4 class="card-title">备份到哪些网盘</h4>
+    {{ fb(feedback, "bk-targets") }}
+    <p class="text-muted">上传的是口令加密的快照，不是实时同步。超过 50 MB 的备份会分成几段存放。
+      网盘的连接、备份文件夹和附件文件夹在 <a href="/drives">设置 → 网盘</a>。</p>
+    {% if default_backup %}
+      <form method="post" action="/backups/targets/{{ default_backup.id }}/run" class="mb-3">
+        <button class="btn btn-primary" type="submit">立即备份到默认网盘「{{ default_backup.name }}」</button>
+      </form>
+    {% endif %}
+
+    {% for t in targets %}
+      <div class="border rounded p-3 mb-2">
+        <div class="d-flex flex-wrap gap-2 align-items-center">
+          <form method="post" action="/backups/targets/{{ t.id }}/enable" class="m-0">
+            <label class="form-check form-switch m-0">
+              <input class="form-check-input" type="checkbox" name="on" value="1" {% if t.backup %}checked{% endif %}
+                     onchange="this.form.requestSubmit()">
+              <span class="form-check-label"><strong>{{ t.name }}</strong></span>
+            </label>
+          </form>
+          <span class="small text-muted text-break">{{ t.url }} → {{ t.folder }}/</span>
+          {% if t.backup_default %}<span class="badge bg-blue-lt">默认备份网盘</span>{% endif %}
+          {% if t.attachments %}<span class="badge bg-secondary-lt">附件存在这里</span>{% endif %}
+          {% if t.backup %}
+            <span class="badge bg-secondary-lt">{{ frequencies[t.frequency] }}{% if t.frequency %} {{ '%02d' % t.hour }}:00 UTC{% endif %}{% if t.own_settings %} · 单独设置{% endif %}</span>
+            <span class="ms-auto d-flex gap-1">
+              <form method="post" action="/backups/targets/{{ t.id }}/run"><button class="btn btn-sm btn-outline-primary" type="submit">立即备份</button></form>
+            </span>
+          {% else %}
+            <span class="badge bg-secondary-lt">不备份到这里</span>
+          {% endif %}
+        </div>
+        {% if t.backup and t.attachments and 'files' in t.tiers %}
+          <div class="small text-warning mt-1">备份里包含「文献文件」，而这个网盘本来就存着全部附件：同样的文件会在网盘上多存一份，占空间。</div>
+        {% endif %}
+        {% if t.last_message %}<div class="small {{ 'text-muted' if t.last_ok else 'text-danger' }}">{{ t.last_message }}{% if t.last_at %}（{{ t.last_at.strftime('%Y-%m-%d %H:%M') }} UTC）{% endif %}</div>{% endif %}
+        {% if t.backup %}
+        <details class="mt-2"><summary class="small">单独设置 / 备份口令</summary>
+          <form method="post" action="/backups/targets/{{ t.id }}/update" class="row g-2 mt-1">
+            <div class="col-12"><label class="form-check">
+              <input class="form-check-input" type="checkbox" name="own" value="1" {% if t.own_settings %}checked{% endif %}
+                     onchange="this.form.querySelector('.own-fields').hidden=!this.checked">
+              <span class="form-check-label">这个网盘用自己的内容、频率和份数（不勾就跟上面的统一设置走）</span></label></div>
+            <div class="own-fields row g-2 m-0 p-0" {% if not t.own_settings %}hidden{% endif %}>
+              {{ options(tier_labels, frequencies, t.tiers, t.include_secrets, t.keep, t.frequency, t.hour) }}
+            </div>
+            <div class="col-12"><label class="form-label">新的备份口令（不改就留空；只影响以后的备份）</label>
+              <input class="form-control" type="password" name="passphrase" autocomplete="new-password"></div>
+            <div class="col-12"><button class="btn btn-sm btn-primary" type="submit">保存</button></div>
+          </form>
+        </details>
+        {% endif %}
+      </div>
+    {% else %}
+      <div class="text-muted">还没有连接网盘。先到 <a href="/drives">设置 → 网盘</a> 添加一个。</div>
+    {% endfor %}
+  </div></div>
+</div>

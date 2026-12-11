@@ -1,0 +1,143 @@
+  {#- 浏览器扩展令牌。**§39 那份布局规范的第一张照抄件**（AI 点评模板是规范的
+      来源）：card-header + `?` 气泡 / 一行一个令牌 / card-body 一个 ＋。
+
+      和改之前（一张 `<table>` + 三段 `<p class="muted">` + 一直摊着的新建表单）
+      比，变的只有排版，后端一行都没动——吊销和生成那两条路由原样。
+
+      id="extension"：操作完带着 #extension 跳回来，不然用户每次都被扔到页面
+      顶部，而这张卡片在页面下半截。 -#}
+  <div class="card mb-3" id="extension" data-tab="extension">
+    <div class="card-header d-flex align-items-center">
+      <strong>浏览器扩展</strong>
+      {%- if api_tokens %}
+      <span class="text-secondary small ms-2">现在有 {{ api_tokens | length }} 个令牌、可用 {{ api_tokens | rejectattr("revoked") | list | length }} 个</span>
+      {%- endif %}
+      {#- 说明全在这儿（§39.F1/F4）：原来那两段"扩展是干什么的 / 不会上传什么"
+          和末尾那段装法一个字没删，只是不占正文了。 -#}
+      <details class="help-pop ms-auto">
+        <summary title="这张卡片是干什么的" aria-label="这张卡片是干什么的">?</summary>
+        <div class="help-pop-panel card p-3">
+          <p>
+            服务端取不到的 PDF（机构订阅、出版商登录、Cloudflare 人机验证），交给装在
+            <strong>你自己浏览器</strong>里的扩展去取：登录态、SSO、验证码都在你那边完成，
+            服务端只收到最后那份 PDF。
+          </p>
+          <p>
+            扩展<strong>不会上传 cookie、密码或页面正文</strong>，只上报"这个页面有没有
+            验证码 / 登录框 / PDF 链接"。
+          </p>
+          <p>
+            一个令牌 = 一台浏览器。明文<strong>只在生成那一次显示</strong>（库里只存哈希，
+            所以事后谁也调不出来）——丢了就再发一个，旧的吊销掉。吊销之后那台浏览器下一次
+            轮询就会收到 401。
+          </p>
+          <p class="mb-0">
+            装法：先点下面的「下载扩展 ZIP」，解压；<code>chrome://extensions</code> →
+            打开「开发者模式」→「加载已解压的扩展程序」→ 选那个目录 → 点扩展图标，
+            填服务器地址和这个令牌。
+          </p>
+        </div>
+      </details>
+    </div>
+
+    {#- 新令牌的明文。**摆在列表上面**：这一刻它是整页最要紧的东西，而列表在它
+        下面还有好几行。只有刚生成完那一次才渲染（那条路由直接渲染这一页，不
+        重定向——重定向会把明文带进 URL → 浏览器历史 + 访问日志）。 -#}
+    {% if new_api_token %}
+    <div class="card-body pb-0">
+      <div class="alert alert-success mb-0">
+        <div class="mb-1"><strong>这是你的新令牌，只显示这一次：</strong></div>
+        <code class="user-select-all d-block p-2" style="word-break: break-all;">{{ new_api_token }}</code>
+        <div class="mt-1 muted">离开这一页就看不到了（库里只存哈希）。丢了就再发一个，旧的吊销掉。</div>
+      </div>
+    </div>
+    {% endif %}
+
+    <div class="list-group list-group-flush">
+      {% for token in api_tokens %}
+      <div class="list-group-item">
+        {#- 行头不能 flex-wrap：名字长了是省略号截断，不是把按钮推到下一行
+            （§39.B3，左边 min-width:0 + 右边 flex:0 0 auto）。 -#}
+        <div class="d-flex justify-content-between align-items-start gap-2 settings-row-head">
+          <div class="settings-row-main">
+            <div class="settings-row-title">
+              <span class="fw-bold">{{ token.name or "（未命名）" }}</span>
+            </div>
+            {#- 一行里**只有这一块面板**（§39.D1），🔑 那个图标开合它。前缀/建于/
+                最近使用三项都是"偶尔要查一眼"的东西，摊在行上就是原来那张表格。 -#}
+            <div class="settings-panels">
+              <div class="settings-panel" data-panel="info" hidden>前缀 {{ token.lookup_prefix }}
+建于 {{ token.created_at | local_time("%Y-%m-%d %H:%M") }}
+最近使用 {{ token.last_used_at | local_time("%Y-%m-%d %H:%M") if token.last_used_at else "还没用过" }}</div>
+            </div>
+          </div>
+          <div class="d-flex gap-2 align-items-center settings-row-actions">
+            <span class="settings-marks">
+              {#- 圆点在这里表示的是**这个令牌用过没有**，不是"面板里有没有
+                  东西"——前缀和建于永远都有，一个永远亮着的点不传递任何信息。
+                  "装上了还在用 / 发了一直没动过"才是扫一眼想知道的事。 -#}
+              <button type="button" class="settings-mark-icon" data-panel="info"
+                      onclick="__toggleSettingsPanel(this)"
+                      title="{{ '前缀、建于、最近使用——点开看' if token.last_used_at else '前缀和建于——点开看（这个令牌还没被用过）' }}"
+                      aria-label="{{ '令牌详情，用过了' if token.last_used_at else '令牌详情，还没用过' }}"
+              >🔑<span class="settings-mark-dot" {% if not token.last_used_at %}style="visibility:hidden"{% endif %}></span></button>
+              <span class="settings-state-dot {{ 'is-off' if token.revoked else 'is-on' }}"
+                    title="{{ '已吊销：这台浏览器下一次轮询会收到 401' if token.revoked else '可用：扩展拿这个令牌就能取件' }}"
+                    aria-label="{{ '已吊销' if token.revoked else '可用' }}"></span>
+            </span>
+
+            {#- 吊销过的行没有这个按钮，但**位置要留着**（§39.C3）：不留的话这一
+                行的按钮组变窄，前面那组标记就跟着右移，几行并排看是歪的。 -#}
+            {% if token.revoked %}
+            <span class="btn btn-sm btn-outline-secondary" style="visibility:hidden" aria-hidden="true">吊销</span>
+            {% else %}
+            <form method="post" action="/settings/extension/tokens/{{ token.id }}/revoke">
+              <button type="submit" class="btn btn-sm btn-outline-secondary"
+                      title="吊销这个令牌。装了它的那台浏览器下一次轮询就会收到 401；这一行会留着（看得出什么时候停用的）"
+                      aria-label="吊销令牌「{{ token.name or '未命名' }}」">吊销</button>
+            </form>
+            {% endif %}
+          </div>
+        </div>
+      </div>
+      {% else %}
+      <div class="list-group-item text-secondary">
+        还没有令牌。装扩展之前先点下面那个 <strong>＋</strong> 发一个；点标题栏那个 <strong>?</strong> 看装法。
+      </div>
+      {% endfor %}
+    </div>
+
+    <div class="card-body">
+      <div class="d-flex gap-2 align-items-center flex-wrap">
+        {#- ＋ 和 AI 点评模板那张用的是**同一个 JS**（`__toggleSettingsEdit` 按
+            `data-edit-panel` 找面板），所以这里只换了面板 id：`tok-new`。没有
+            JS 的时候 `?edit=tok-new` 整页回来、那一块是开着的。 -#}
+        <a class="btn btn-sm btn-primary"
+           href="/settings?tab=extension&edit=tok-new#extension"
+           data-edit-panel="tok-new" onclick="return __toggleSettingsEdit(this)"
+           title="发一个新的访问令牌：起个名字（比如 办公室 Chrome），生成之后明文只显示这一次">＋ 发一个令牌</a>
+        {#- ZIP 不是"新建"，所以不收进那个面板里——它是常用入口，摆在外面。 -#}
+        <a class="btn btn-sm" href="/api/extension/dist/download"
+           title="下载扩展的源码包，解压之后在 chrome://extensions 里「加载已解压的扩展程序」">下载扩展 ZIP</a>
+      </div>
+      {% set open_new_token = edit_panel == "tok-new" %}
+      {#- action 上那个 `#extension` 是**给浏览器看的**（片段从不发给服务端）：
+          这条路由直接渲染整页、没法像别处那样靠 303 带 anchor 回来，而明文在
+          页面下半截——不带的话用户落在顶部，看不到刚生成的那串东西。 -#}
+      <form method="post" action="/settings/extension/tokens/create#extension"
+            class="settings-edit" id="tok-new"
+            {% if not open_new_token %}hidden{% endif %}>
+        <label class="settings-field-label muted" for="tok-name">名字</label>
+        <input type="text" class="form-control form-control-sm" name="name" id="tok-name"
+               placeholder="这个令牌装在哪台机器上，比如「办公室 Chrome」"
+               aria-label="新令牌的名字">
+        <div class="settings-edit-actions">
+          <span class="muted settings-edit-note">明文只显示这一次——生成完当场复制。</span>
+          <button type="button" class="btn btn-sm btn-ghost-secondary ms-auto"
+                  onclick="__cancelSettingsEdit(this)"
+                  title="收起来，不生成">取消</button>
+          <button type="submit" class="btn btn-sm btn-primary">生成令牌</button>
+        </div>
+      </form>
+    </div>
+  </div>

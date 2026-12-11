@@ -1,0 +1,53 @@
+{% extends "settings_layout.html" %}
+{#- 在另一个群里重建这套话题：预览页。路由在 app/pages/settings/page.py，逻辑在 app/shell/telegram_mirror.py。 -#}
+{% block title %}重建话题 · 设置 · ScholarMind{% endblock %}
+{% block pane %}
+<div class="row g-3">
+  <div class="col-12">
+    <h3 class="mb-1">在新群里重建这套话题</h3>
+    <p class="text-muted mb-0">
+      从旧群 <code>{{ source }}</code> 复制到新群「{{ target.name }}」（<code>{{ target.config.get("chat_id") }}</code>）。
+      下面每一行会在新群里建一个话题，并建一条对应的目的地；推送话题下每个研究意图的专属话题也会在新群里各建一个。
+      <strong>不会改你现在选中的默认推送和命令频道</strong>，除非勾选下面的开关。
+    </p>
+  </div>
+  {% if error %}<div class="col-12"><div class="alert alert-danger mb-0">{{ error }}</div></div>{% endif %}
+  <div class="col-12"><div class="card"><div class="card-body">
+    {% if not items %}
+      <div class="text-muted">旧群里没有可以复制的话题目的地。</div>
+    {% else %}
+    <form method="post" action="/settings/telegram/mirror">
+      <input type="hidden" name="source" value="{{ source }}">
+      <input type="hidden" name="target_id" value="{{ target.id }}">
+      <table class="table table-sm align-middle">
+        <thead><tr><th>旧的目的地</th><th>用途</th><th>在新群里的话题名</th><th>意向专属话题</th><th></th></tr></thead>
+        <tbody>
+        {% for item in items %}
+          <tr>
+            <td>{{ item.source_name }}
+              {% if item.is_default %}<span class="badge text-bg-primary ms-1">★ 默认推送</span>{% endif %}
+              {% if item.is_command %}<span class="badge text-bg-info ms-1">🤖 命令频道</span>{% endif %}</td>
+            <td>{{ '推送' if 'push' in item.purposes }}{{ '、' if 'push' in item.purposes and 'command' in item.purposes }}{{ '命令' if 'command' in item.purposes }}</td>
+            <td>
+              <input type="hidden" name="source_ids" value="{{ item.source_id }}">
+              <input class="form-control form-control-sm" name="titles" value="{{ item.title }}" {% if item.done %}disabled{% endif %}>
+              {% if item.done %}<input type="hidden" name="titles" value="{{ item.title }}">{% endif %}
+            </td>
+            <td>{{ item.intent_topics }} 个</td>
+            <td>{% if item.done %}<span class="badge text-bg-secondary">已建过，跳过</span>{% endif %}</td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+      <div class="form-check mb-2">
+        <input class="form-check-input" type="checkbox" name="switch" id="mirror-switch">
+        <label class="form-check-label" for="mirror-switch">同时把新的设为默认推送 / 命令频道（原来选中的是哪条，就换成它在新群里的那条）</label>
+      </div>
+      <div class="small text-secondary mb-2">Telegram 限制建话题的频率，大约需要 {{ seconds }} 秒，请耐心等页面返回。中途失败的会列出来，再点一次会接着做没做完的，已建好的不会重复。</div>
+      <button type="submit" class="btn btn-primary">开始重建</button>
+      <a class="btn btn-outline-secondary" href="/settings?tab=telegram">返回</a>
+    </form>
+    {% endif %}
+  </div></div></div>
+</div>
+{% endblock %}

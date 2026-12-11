@@ -1,0 +1,48 @@
+  <div class="card mb-3" id="citation" data-tab="citation">
+    <div class="card-header d-flex align-items-center">
+      <strong>引用样式</strong>
+      <span class="text-secondary small ms-2">现在是 {{ current_style }}</span>
+      <details class="help-pop ms-auto">
+        <summary title="这张卡片是干什么的" aria-label="这张卡片是干什么的">?</summary>
+        <div class="help-pop-panel card p-3">
+          {#- ★ 2026-10-23 改成真话。原来这儿写的是「文献库页每张卡片下面那串
+              格式化引用、以及「引用▾ → 复制 Citation」」——**两处都不存在**：
+              卡片下面没有格式化引用那一串，「引用▾」里也没有叫 Citation 的项。
+              那一轮同时把真正的消费方接上了（下面说的就是它），在那之前这个
+              设置**存得下来但什么都不影响**。 -#}
+          <p>
+            文献库页工具栏「<strong>引用▾ → 复制格式化引用</strong>」用的就是这个样式：
+            选中几篇、点一下，一行一条写进剪贴板（= 一段可以直接贴进稿子的参考文献
+            列表）。<strong>这是目前唯一一处</strong>用到它的地方。
+          </p>
+          <p>
+            <strong>导出不受它影响。</strong> RIS / BibTeX / CSL-JSON 三种格式本身就带
+            结构，样式只是"渲染给人读"的那一层——换样式不会改变导出文件的内容。
+            卡片 ⋯ 里那个「下载引用文件」同理（它给的是 RIS）。
+            「复制 Citation Key」「复制 LaTeX cite」也不受影响：citekey 的拼法是
+            另一套规则（第一作者姓 + 年 + 标题首词）。
+          </p>
+          <p>
+            两种样式<strong>对字段的要求不一样</strong>：APA 要期刊<strong>全称</strong>，
+            Vancouver 要<strong>缩写</strong>（编辑表单里那两个框分开填就是为了这个）。
+            所以同一篇文献换个样式，差别可能不只是标点。
+          </p>
+          <p class="mb-0">
+            <strong>现在只有这两种。</strong> 真正的 CSL 样式库有上千种（Nature / Science /
+            Cell / NEJM 各有自己的一条），接它要一个真的 CSL 引擎——那是单独一轮，
+            不是往这个下拉里多塞几个名字就行（渲染器只有两个，塞进去的也渲染不出来）。
+          </p>
+        </div>
+      </details>
+    </div>
+    <div class="card-body">
+      <form method="post" action="/settings/citation-style" class="settings-form d-flex gap-2 align-items-center flex-wrap">
+        <select name="style" class="form-select w-auto">
+          {% for style in styles %}
+            <option value="{{ style }}" {% if style == current_style %}selected{% endif %}>{{ style }}</option>
+          {% endfor %}
+        </select>
+        <button type="submit" class="btn btn-primary">保存</button>
+      </form>
+    </div>
+  </div>

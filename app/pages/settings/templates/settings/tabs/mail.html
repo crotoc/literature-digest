@@ -1,0 +1,265 @@
+  {#- 加/改一条发信配置的字段。「编辑」和「＋」两块面板**必须同形**（§39.E1），
+      所以是一个宏，不是抄两遍——抄两遍的话加一个字段只会加到一处。 -#}
+  {%- macro mail_fields(mid, name, cfg, has_secret) -%}
+          <label class="settings-field-label muted" for="mail-name-{{ mid }}">名字</label>
+          <input type="text" class="form-control form-control-sm" name="name" id="mail-name-{{ mid }}"
+                 value="{{ name }}" placeholder="留空就用服务器地址" maxlength="100">
+
+          <label class="settings-field-label muted" for="mail-host-{{ mid }}">发信服务器</label>
+          <input type="text" class="form-control form-control-sm" name="host" id="mail-host-{{ mid }}"
+                 value="{{ cfg.host }}" placeholder="smtp.gmail.com" required>
+
+          <div class="d-flex gap-2 flex-wrap">
+            <div>
+              <label class="settings-field-label muted" for="mail-port-{{ mid }}">端口（留空用默认）</label>
+              <input type="number" class="form-control form-control-sm" name="port" id="mail-port-{{ mid }}"
+                     value="{{ cfg.port }}" placeholder="587" style="width:7rem">
+            </div>
+            <div>
+              <label class="settings-field-label muted" for="mail-security-{{ mid }}">加密方式</label>
+              {#- 选项**从 adapter 的清单来**（`SECURITY_MODES`），不在这儿写死一份：
+                  写死的那份会和 adapter 真支持的那些漂，而漂的后果是某种方式在
+                  页面上根本选不到、且没有任何报错。 -#}
+              <select name="security" id="mail-security-{{ mid }}" class="form-select form-select-sm" style="width:9rem">
+                {% for mode, label in mail_security_modes %}
+                <option value="{{ mode }}" {% if cfg.security == mode %}selected{% endif %}>{{ label }}</option>
+                {% endfor %}
+              </select>
+            </div>
+          </div>
+
+          <label class="settings-field-label muted" for="mail-username-{{ mid }}">用户名（登录账号；内网中继可以留空）</label>
+          <input type="text" class="form-control form-control-sm" name="username" id="mail-username-{{ mid }}"
+                 value="{{ cfg.username }}" placeholder="me@gmail.com">
+
+          <label class="settings-field-label muted" for="mail-from-{{ mid }}">发件人（留空 = 和用户名一样）</label>
+          <input type="text" class="form-control form-control-sm" name="from_addr" id="mail-from-{{ mid }}"
+                 value="{{ cfg.from_addr }}" placeholder="名字 &lt;me@gmail.com&gt;">
+
+          {#- ★ 密码**永远不回填到页面上**，所以这个框每次打开都是空的，
+              留空 = 不改原来那个。于是「我没打算改」和「我要清掉」在这个框里
+              长得一模一样——所以「清掉」是下面那个**独立的按钮**，不靠一个值的
+              缺席来表达。 -#}
+          <label class="settings-field-label muted" for="mail-password-{{ mid }}">应用密码{% if has_secret %}（已存，留空就是不改）{% endif %}</label>
+          <input type="password" class="form-control form-control-sm" name="password" id="mail-password-{{ mid }}"
+                 value="" autocomplete="new-password"
+                 placeholder="{% if has_secret %}········{% else %}不是登录密码，见 ? 里的说明{% endif %}">
+  {%- endmacro -%}
+
+  {# 邮件发送：**列表 + 一条生效**（§39.G）。分享面板要把那条公开链接用邮件发
+     出去，而服务端发信就必须有一套 SMTP 凭据——这张卡片就是那套凭据的入口。
+     id="mail"：分享面板里那条「去配置」指的就是 /settings#mail。
+
+     2026-10-23 从「一个账号恰好一条」改成这个形状（用户：「邮件发送也是一样，
+     都按照一个逻辑」）。「用哪个发」有一个定好的答案（启用着的里面挑 ★，没有
+     ★ 就第一条），★ 就是那个答案的显示；理由见 `features/mail_delivery` 的
+     docstring 和 README。
+
+     ★ **「测一下」在这张卡片上是按行给的**，和机构代理那张不一样：SMTP 凭据
+     本来就在服务端，所以服务端自己就能测，也就能按行测。代理那条必须交给浏览器
+     扩展（代理会话在用户自己的浏览器里），而那条命令循环是账号级的、没有载体
+     能带「刚才测的是哪一行」（§52.6）。 #}
+  <div class="card mb-3" id="mail" data-tab="mail">
+    <div class="card-header d-flex align-items-center">
+      <strong>邮件发送（SMTP）</strong>
+      <span class="text-secondary small ms-2">
+        {%- if mail_profiles -%}
+          现在有 {{ mail_profiles | length }} 条、{% if active_mail_id %}生效的是「{{ (mail_profiles | selectattr("id", "equalto", active_mail_id) | first).name }}」{% else %}一条都没生效（发不出信）{% endif %}
+        {%- else -%}
+          还没配
+        {%- endif -%}
+      </span>
+      {#- 说明全在这儿（§39.F1/F4）：原来那四段 prose 和两家应用密码的取法一个字
+          没删，只是不占正文了。那段写得细是因为"密码填哪个"是实际配置时唯一会
+          卡住的一步，而各家的路径还不一样。 -#}
+      <details class="help-pop ms-auto">
+        <summary title="这张卡片是干什么的" aria-label="这张卡片是干什么的">?</summary>
+        <div class="help-pop-panel card p-3">
+          <p>
+            配好之后，文献库页的「Share」面板就能直接把分享链接<strong>用邮件发给别人</strong>。
+            留空不配也不影响别的功能——分享链接复制出来自己发一样用。
+          </p>
+          <p>
+            可以配<strong>好几条</strong>（工作邮箱、私人邮箱、学校的中继），但
+            <strong>发信只用一条</strong>：带 ★ 的那条。规则是
+            <strong>在启用着的里面挑 ★，没设过 ★ 就用第一条启用的</strong>——所以
+            只配一条的人什么都不用点。<strong>「启用」和「生效」是两件事</strong>：
+            前者是"这条能不能用"，后者是"不指定时用哪条"，所以停用 ★ 那一条之后
+            会退到别的启用着的那条，而不是直接发不出信。
+          </p>
+          <p>
+            <strong>密码填的不是登录密码</strong>，是邮箱单独给出的<strong>应用密码</strong>
+            （两家都要先开两步验证，否则生成入口根本不显示）：
+          </p>
+          <ul>
+            <li>
+              <strong>Gmail</strong> — <code>smtp.gmail.com</code> : <code>587</code> :
+              STARTTLS。应用密码在 <code>myaccount.google.com/apppasswords</code>，生成的是
+              16 位，<strong>填的时候把空格去掉</strong>（显示成四段只是为了好读）。
+              学校/单位的 Workspace 账号可能被管理员禁了这一项。
+            </li>
+            <li>
+              <strong>Outlook / Hotmail</strong> — <code>smtp-mail.outlook.com</code> :
+              <code>587</code> : STARTTLS。应用密码在 account.microsoft.com → 安全 →
+              高级安全选项。微软正在逐步关掉 SMTP 基本认证，所以这里拿到 <code>535</code>
+              很可能是这条路已经关了，换 Gmail 或者学校的邮件中继。
+            </li>
+          </ul>
+          <p>
+            <strong>发件人留空就用用户名。</strong> 两者不一致时很多服务商会直接拒信，
+            所以"没填"的正确含义是"和登录账号一样"。写成
+            <code>名字 &lt;a@b.com&gt;</code> 也认。
+          </p>
+          <p>
+            密码<strong>加密后存在库里，不会回填到这个页面上</strong>——所以那个框每次
+            打开都是空的，<strong>留空 = 不改原来那个</strong>。真要清掉它（有些内网
+            中继不要认证），用编辑面板里那个<strong>「清掉密码」</strong>按钮——
+            "我没打算改"和"我要清掉"不能靠同一个空框来表达。
+          </p>
+          <p>
+            「测一下」只是<strong>连一次、登一次、校验一下发件人</strong>，
+            <strong>不会真发信</strong>——往别人收件箱里扔一封测试信是副作用，而你多半
+            只是想确认配置对不对。它<strong>按行给</strong>，测的就是那一行自己的凭据；
+            显示的是<strong>上一次</strong>测试的结论（鼠标悬停看时间），不是此刻的真相：
+            应用密码会被吊销，服务商也会改策略。
+          </p>
+          <p class="mb-0">
+            <strong>删一条不需要确认，但它会把那条存着的应用密码一起带走。</strong>
+            应用密码在服务商那边通常<strong>只显示一次</strong>，所以重新配要去那边
+            再生成一个新的（旧的拿不回来）。
+          </p>
+        </div>
+      </details>
+    </div>
+    <div class="list-group list-group-flush">
+      {% for profile in mail_profiles %}
+      {% set cfg = mail_configs[profile.id] %}
+      <div class="list-group-item">
+        <div class="d-flex justify-content-between align-items-start gap-2 settings-row-head">
+          <div class="settings-row-main">
+            <div class="settings-row-title">
+              <span class="fw-bold">{{ profile.name }}</span>
+            </div>
+            <div class="settings-panels">
+              <div class="settings-panel" data-panel="spec" hidden>{{ cfg.host }}{% if cfg.port %}:{{ cfg.port }}{% endif %}（加密：{{ cfg.security }}）
+用户名：{{ cfg.username or "（没填——不认证）" }}
+发件人：{{ cfg.from_addr or "（没填）" }}
+应用密码：{% if profile.has_secret %}已存（页面上看不到，也取不回来）{% else %}没存{% endif %}</div>
+              <div class="settings-panel" data-panel="check" hidden>{% if profile.last_checked_at %}上次测试：{{ profile.last_checked_at }}
+结果：{% if profile.last_check_ok %}通了——{{ profile.last_check_message or "（没记）" }}{% else %}没通——{{ profile.last_check_message or "（没记）" }}{% endif %}
+
+「测一下」只连接+登录+校验发件人，**不发信**，所以它测不出"信能不能到达对方收件箱"。{% else %}还没测过这一条。点右边那个「测一下」——它只连接+登录，不会真发信。{% endif %}</div>
+            </div>
+          </div>
+          <div class="d-flex gap-2 align-items-center settings-row-actions">
+            <span class="settings-marks">
+              {#- 📧 **不画圆点**：服务器地址是必填的（空的存不进来），这一格永远
+                  有内容，一个永远亮着的点不传递任何信息（§41.2/§42.2/§53.5）。
+                  对齐靠 `.settings-mark-icon` 的 min-width，不靠圆点元素本身（§41.7）。
+
+                  **也没有单独的"密码存了没有"标记**：那一排标记是个模板，不是
+                  清单（§39.B2/C）。密码存没存写在 📧 面板里就够了，而"能不能用"
+                  由 ✓ 更直接地回答。 -#}
+              <button type="button" class="settings-mark-icon" data-panel="spec"
+                      onclick="__toggleSettingsPanel(this)"
+                      title="服务器 / 用户名 / 发件人 / 密码存了没有——点开看" aria-label="这条配置的内容">📧</button>
+              <button type="button" class="settings-mark-icon" data-panel="check"
+                      onclick="__toggleSettingsPanel(this)"
+                      title="{% if not profile.last_checked_at %}还没测过这条{% elif profile.last_check_ok %}上次测试通了（{{ profile.last_checked_at }}）——点开看{% else %}上次测试没通——点开看原因{% endif %}"
+                      aria-label="{% if not profile.last_checked_at %}还没测过{% elif profile.last_check_ok %}上次测试通了{% else %}上次测试没通{% endif %}"
+              >✓<span class="settings-mark-dot" {% if not profile.last_checked_at %}style="visibility:hidden"{% endif %}></span><sup class="settings-mark-warn" aria-hidden="true" {% if not (profile.last_checked_at and not profile.last_check_ok) %}style="visibility:hidden"{% endif %}>!</sup></button>
+              {#- ★ = 发信实际会用的那一条。**永远渲染、靠 visibility 显隐**（§39.C3）。 -#}
+              <span class="settings-mark-flag" aria-hidden="{{ "false" if profile.id == active_mail_id else "true" }}"
+                    {% if profile.id != active_mail_id %}style="visibility:hidden"{% endif %}
+                    title="生效中：发信用的就是这一条（整张卡片只有一个 ★）">★</span>
+              <span class="settings-state-dot {{ 'is-on' if profile.enabled else 'is-off' }}"
+                    title="{{ '启用中：可以被用' if profile.enabled else '已停用：不会被用' }}"
+                    aria-label="{{ '启用中' if profile.enabled else '已停用' }}"></span>
+            </span>
+
+            <a class="btn btn-sm btn-outline-secondary"
+               href="/settings?tab=mail&edit=mail-edit-{{ profile.id }}#mail"
+               data-edit-panel="mail-edit-{{ profile.id }}"
+               onclick="return __toggleSettingsEdit(this)"
+               title="改名字 / 服务器 / 用户名 / 发件人 / 换密码">编辑</a>
+            {#- 已经生效的那一行没有这个按钮，但**位置要留着**（§39.C3）：不留的话
+                这一行的按钮组变窄，前面那组标记跟着右移，几行并排看是歪的。
+                占位用 span 而不是 disabled 的按钮——那仍然是个按钮，读屏会念出来。 -#}
+            {% if profile.id == active_mail_id %}
+            <span class="btn btn-sm btn-outline-secondary" style="visibility:hidden" aria-hidden="true">设为生效</span>
+            {% else %}
+            <form method="post" action="/settings/mail-profiles/{{ profile.id }}/set-active">
+              <button type="submit" class="btn btn-sm btn-outline-secondary"
+                      title="发信时改用这一条（会把 ★ 从原来那条挪过来）"
+                      aria-label="把「{{ profile.name }}」设为生效">设为生效</button>
+            </form>
+            {% endif %}
+            {#- 启停传的是**目标值**，不是"翻一下"：这个按钮是从一屏可能已经过期的
+                HTML 上点的（§39.G2，§49 抓到过四个真实反例，而且单次点击看着
+                完全正常）。 -#}
+            <form method="post" action="/settings/mail-profiles/{{ profile.id }}/toggle">
+              <input type="hidden" name="enabled" value="{{ '0' if profile.enabled else '1' }}">
+              <button type="submit" class="btn btn-sm btn-outline-secondary"
+                      title="{% if profile.enabled %}停用之后这条不会被用（★ 在它身上的话会退到别的启用着的那条）{% else %}启用它（★ 不在它身上的话还要点「设为生效」）{% endif %}">{{ "停用" if profile.enabled else "启用" }}</button>
+            </form>
+            <form method="post" action="/settings/mail-profiles/{{ profile.id }}/test">
+              <button type="submit" class="btn btn-sm btn-outline-secondary"
+                      title="连一次、登一次、校验发件人——不会真发信。测的是这一行自己的凭据"
+                      aria-label="测试「{{ profile.name }}」">测一下</button>
+            </form>
+            {#- 删一条**不拦**（§10.4 可撤销的不拦），但代价要在按下去之前就看见：
+                存着的那个应用密码会一起没了，而应用密码在服务商那边通常只显示
+                一次。为什么没给它一个确认框，见 `delete_mail_profile` 的 docstring。 -#}
+            <form method="post" action="/settings/mail-profiles/{{ profile.id }}/delete">
+              <button type="submit" class="btn btn-sm btn-outline-secondary"
+                      title="删掉这条配置。{% if profile.has_secret %}存着的那个应用密码会一起没了——它在服务商那边通常只显示一次，重新配要再生成一个新的{% else %}这条没存密码{% endif %}"
+                      aria-label="删除发信配置「{{ profile.name }}」">删除</button>
+            </form>
+          </div>
+        </div>
+
+        {% set open_edit = edit_panel == "mail-edit-" ~ profile.id %}
+        <form method="post" action="/settings/mail-profiles/{{ profile.id }}/update"
+              class="settings-edit" id="mail-edit-{{ profile.id }}"
+              {% if not open_edit %}hidden{% endif %}>
+          {{ mail_fields(profile.id, profile.name, cfg, profile.has_secret) }}
+          <div class="settings-edit-actions">
+            {% if profile.has_secret %}
+            {#- 「清掉密码」是**另一条路由**，但这块面板本身就是一个 `<form>`，
+                不能再嵌一个（§0.3）。所以它是同一个表单里带 `formaction` 的提交
+                按钮，而且必须 **formnovalidate**——不然浏览器会先拦下来要求
+                「发信服务器」必填，而清密码根本不读那几个字段（§41.3 那个
+                「删掉定时」用的是同一招）。 -#}
+            <button type="submit" class="btn btn-sm" formnovalidate
+                    formaction="/settings/mail-profiles/{{ profile.id }}/clear-password"
+                    title="把存着的应用密码清掉（有些内网中继不要认证）。清掉之后要重新填一个新的才能再发信">清掉密码</button>
+            {% endif %}
+            <button type="button" class="btn btn-sm"
+                    onclick="__cancelSettingsEdit(this)">取消</button>
+            <button type="submit" class="btn btn-sm btn-primary">保存</button>
+          </div>
+        </form>
+      </div>
+      {% else %}
+      <div class="list-group-item text-secondary">
+        还没有发信配置——点下面那个 ＋ 加一条。不配也行，只是分享链接只能自己
+        复制出去发。标题栏那个 <code>?</code> 里有 Gmail / Outlook 的填法
+        （密码填的不是登录密码）。
+      </div>
+      {% endfor %}
+    </div>
+    <div class="card-body">
+      <button type="button" class="btn btn-sm"
+              data-edit-panel="mail-new" onclick="__toggleSettingsEdit(this)"
+              title="加一条发信配置">＋ 加一个发信配置</button>
+      <form method="post" action="/settings/mail-profiles" class="settings-edit" id="mail-new"
+            {% if edit_panel != "mail-new" %}hidden{% endif %}>
+        {{ mail_fields(0, "", {"host": "", "port": "", "username": "", "from_addr": "", "security": "starttls"}, false) }}
+        <div class="settings-edit-actions">
+          <button type="button" class="btn btn-sm"
+                  onclick="__cancelSettingsEdit(this)">取消</button>
+          <button type="submit" class="btn btn-sm btn-primary">保存</button>
+        </div>
+      </form>
+    </div>
+  </div>

@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+
+{% block title %}聊「{{ work.title }}」· ScholarMind{% endblock %}
+
+{# 独立页面用全高、无 Tabler 默认 `.container` 边距的外壳——这是直接访问
+   `/chat` URL（没有 JS，或分享出去的链接）落地的样子；库内卡片的 💬 入口
+   平时会被 JS 拦下来，改成从右边滑出一个抽屉（见 `library/index.html`），
+   两边渲染的是同一份 `_chat_panel.html`，样子完全一致。 #}
+{% block container_class %}chat-page-shell{% if embed %} chat-embed{% endif %}{% endblock %}
+
+{# `?embed=1`：放在别的页面的 iframe 里，不要站点导航和返回条。 #}
+{% block nav %}{% if not embed %}{{ super() }}{% endif %}{% endblock %}
+
+{% block content %}
+  {% if not embed %}
+    <div class="chat-page-topbar">
+      <a href="/l/{{ slug_and_id }}/">← 返回文库</a>
+    </div>
+  {% endif %}
+  <div data-chat-shell>
+    {% include "library/_chat_panel.html" %}
+  </div>
+{% endblock %}
+
+{% block body_end %}
+  <script src="/static/chat.js?v={{ static_version('chat.js') }}"></script>
+  {# 没有 JS 时靠整页定时刷新取回答（手里有没发出去的草稿时不刷，免得冲掉）。 #}
+  {% if pending and not draft %}<noscript><meta http-equiv="refresh" content="5"></noscript>{% endif %}
+{% endblock %}

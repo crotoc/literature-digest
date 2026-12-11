@@ -1,0 +1,447 @@
+  {#- AI 点评模板。一行 = 一个模板，一个模板在卡片的 🤖 里写出一段。
+
+      id="ai-review"：文献卡片上那个「改模板」链接指到这里，各处操作完也带着
+      #ai-review 跳回来，不然用户每次都被扔到页面顶部。
+
+      **形状照 v1 的 intent 列表**（用户 2026-10-20："之前那个 18000 端口的旧
+      代码的 hash 的展示和 intent 的展示…很好。最好都是一个逻辑，这样会非常
+      直观。你现在搞的这一套其实看起来很累。"）：
+        card-header + `?` 气泡（说明文字收在里面，不占正文）
+        list-group 一行一个模板：名字 + 已停用徽标 + 两行灰字摘要
+                                 右边 [编辑][停用|启用][↑][↓][删除]
+        行内**向下展开**的编辑面板（三个输入 + ✨ 用 AI 生成要求 + 取消/保存）
+        card-body 一条横排的新建行：[名字][一句描述] ＋
+
+      控件级的说明仍然走 `title`（鼠标悬停），只有卡片这一级有 `?`——每个控件
+      都挂一个气泡的话，又会变成满屏的问号。 -#}
+  <div class="card mb-3" id="ai-review" data-tab="ai-review">
+    <div class="card-header d-flex align-items-center">
+      <strong>AI 点评模板</strong>
+      {%- if review_templates %}
+      {#- 这句话的措辞是 2026-10-20 定下来的（原来是正文里一行"现在选中
+          3 / 3 个模板"，用户点名说那是多余的）：合进标题栏一行，不再占正文。 -#}
+      <span class="text-secondary small ms-2">现在有 {{ review_templates | length }} 个、勾中 {{ review_selected_count }} 个，最多 {{ review_template_max }} 个</span>
+      {%- endif %}
+      {#- 说明文字全在这里。点一下出来，点任何别的地方收起（__helpPop*）。 -#}
+      <details class="help-pop ms-auto">
+        <summary title="这张卡片是干什么的" aria-label="这张卡片是干什么的">?</summary>
+        <div class="help-pop-panel card p-3">
+          <p>
+            一行 = 一个模板，一个模板写出一段。勾上的那几个会在<strong>一次请求</strong>里一起写出来，
+            按这里的顺序放到文献卡片的 🤖 里，每一段都可以手改再保存（手改过的下次点评默认不会被覆盖）。
+          </p>
+          <p>
+            上限是 {{ review_template_max }} 个——再多的话一次要写的东西会超过模型自己的长度上限，后面几段就缺了。
+          </p>
+          <p>
+            <strong>描述</strong>用自己的话写"我想要什么样的点评"；点「✨ 用 AI 生成要求」把它编译成给模型看的要求，
+            编译完<strong>不会自动保存</strong>——看一眼、改也行，再点保存。
+            只填描述也能用（点评时直接拿描述当要求），编译只是让每篇写出来的形状更一致。
+          </p>
+          <p class="mb-1">几句可以照着写的描述：</p>
+          <ul class="ai-template-examples mb-0">
+            <li>我想要一段能替代读摘要的速读，一段话读完就知道要不要打开原文</li>
+            <li>我想知道它的做法站不站得住：样本量、有没有对照、统计怎么做的，看不出来的别替它圆</li>
+            <li>我想知道这篇对我这个方向有什么具体用处，关系不大就直说</li>
+          </ul>
+        </div>
+      </details>
+    </div>
+    <div class="list-group list-group-flush">
+      {% for template in review_templates %}
+      <div class="list-group-item">
+        {#- **按钮组永远和标题同一行**（用户 2026-10-21："按钮放到标题显示哪一
+            行，不要因为描述太长就挤到了另一行"）。所以这一行**不能 flex-wrap**：
+            描述长了是让它省略号截断（左边 `min-width:0` + 右边 `flex:0 0 auto`，
+            和附件行同一套办法，见 app.css），不是把按钮推到下一行。 -#}
+        <div class="d-flex justify-content-between align-items-start gap-2 settings-row-head">
+        {#- 左半边。有要求的时候包一层 <details>：**标题旁边那个倒三角**点一下
+            才显示 AI 写的那段要求，默认收着（用户 2026-10-21 要的）。
+
+            用原生 <details>/<summary> 的自带三角：它本来就是个会跟着展开翻转的
+            倒三角，键盘和读屏也现成——自己画一个只会多一套状态。
+            没有要求的时候不套 <details>：没东西可展开，摆一个点了没反应的三角
+            比没有更糟。 -#}
+        {#- 左半边：**名字一行 + 一排图标**，就这么多。
+
+            照文献页文章卡那一套（§3.4 图标行 + §3.5 内嵌面板区，用户
+            2026-10-21："使用图标打开标签页的方式，这样节省位置"）：
+              · 只有图标，没有文字标签，说明全走 `title` + `aria-label`；
+              · **有圆点就表示有内容**，不点开也看得出来；
+              · 点一个展开一块，点第二个第一块自动收起（互斥**只在这一行内**，
+                别的行各开各的——和卡片那边一模一样的心智模型）。
+
+            描述和要求各自一个"标签页"（用户："手写要求也可以是一个标签，ai 是
+            一个标签"）：要求那个图标**本身就是它的来源**——`✨` = AI 生成的，
+            `✍` = 手写的，没有要求时是空心的 `✍`。所以不需要另挂一个徽标去说
+            "这是谁写的"。判定在 domain（`instruction_is_*` 两个函数）：
+            **不能凭"要求非空"就说是 AI 写的**，手写的也非空。 -#}
+        <div class="settings-row-main">
+          <div class="settings-row-title">
+            <span class="fw-bold">{{ template.name }}</span>
+          </div>
+          {#- 面板区：一行里**只有这一块地方**，两个面板共用（= 卡片那边
+              `.work-panels` 的做法）。只读地看一眼，要改走「编辑」——两个可编辑
+              的同名输入框摆在一起，用户改了上面那个、存的却是下面那个。 -#}
+          <div class="settings-panels">
+            <div class="settings-panel" data-panel="desc" hidden>{{ template.description }}</div>
+            <div class="settings-panel" data-panel="inst" hidden>{{ template.instruction }}</div>
+          </div>
+        </div>
+          {#- 标记**不单起一行**，固定摆在按钮组最前面（用户 2026-10-21："放到
+              编辑的前面如何"）：这样每一行的标记都在同一个横坐标上，扫一眼就能
+              比；跟在名字后面的话位置随名字长短飘。 -#}
+          <div class="d-flex gap-2 align-items-center settings-row-actions">
+            <span class="settings-marks">
+              {#- **圆点和 `!` 永远渲染，靠 `visibility` 显隐。**
+                  用 `display` 的话，有没有内容会让整组宽度变——每一行的图标就
+                  落在不同的横坐标上，一排看下来是歪的（用户 2026-10-21："现在
+                  占位有问题，看起来丑"）。= 卡片 `⋯` 那一招（§5.2："用
+                  visibility 不用 display，这样按钮始终占位、不会跳动"）。 -#}
+              <button type="button" class="settings-mark-icon" data-panel="desc"
+                      onclick="__toggleSettingsPanel(this)"
+                      title="{{ '描述（你自己那句人话）——点开看' if template.description else '描述：还没写' }}"
+                      aria-label="{{ '描述，已经写了' if template.description else '描述，还没写' }}"
+              >📝<span class="settings-mark-dot" {% if not template.description %}style="visibility:hidden"{% endif %}></span></button>
+              <button type="button" class="settings-mark-icon" data-panel="inst"
+                      onclick="__toggleSettingsPanel(this)"
+                      title="{% if not template.instruction %}给模型的要求：还没有——点评时直接拿描述当要求{% elif review_stale[template.id] %}给模型的要求（AI 生成的，但描述后来改过了，建议重新生成）——点开看{% elif review_ai_written[template.id] %}给模型的要求（AI 生成的）——点开看{% else %}给模型的要求（手写的，或者 AI 写完又被手改过）——点开看{% endif %}"
+                      aria-label="{% if not template.instruction %}还没有要求{% elif review_ai_written[template.id] %}AI 生成的要求{% else %}手写的要求{% endif %}"
+              >{{ '✨' if review_ai_written[template.id] else '✍' }}<span class="settings-mark-dot" {% if not template.instruction %}style="visibility:hidden"{% endif %}></span><sup class="settings-mark-warn" aria-hidden="true" {% if not review_stale[template.id] %}style="visibility:hidden"{% endif %}>!</sup></button>
+              <span class="settings-state-dot {{ 'is-on' if template.enabled else 'is-off' }}"
+                    title="{{ '启用中：点评时会用这个模板' if template.enabled else '已停用：点评时不会用它' }}"
+                    aria-label="{{ '启用中' if template.enabled else '已停用' }}"></span>
+            </span>
+
+            {#- 是**链接**不是按钮：没有 JS 的时候 `?edit=<面板id>` 整页回来、
+                那一行是开着的（v1 的 intent 列表就是这么做的）。有 JS 时
+                `__toggleSettingsEdit` 就地展开并 return false 拦掉跳转。
+                `data-edit-panel` 和 URL 里那个值是**同一个字符串**，两条路不用
+                各自拼一遍 id 的格式。 -#}
+            <a class="btn btn-sm btn-outline-secondary"
+               href="/settings?tab=ai-review&edit=tpl-edit-{{ template.id }}#ai-review"
+               data-edit-panel="tpl-edit-{{ template.id }}"
+               onclick="return __toggleSettingsEdit(this)"
+               title="改名字 / 描述 / 给模型的要求">编辑</a>
+            <form method="post" action="/settings/ai-review-templates/{{ template.id }}/toggle">
+              <input type="hidden" name="enabled" value="{{ '0' if template.enabled else '1' }}">
+              <button type="submit" class="btn btn-sm btn-outline-secondary"
+                      title="点评的时候用不用这个模板">{{ '停用' if template.enabled else '启用' }}</button>
+            </form>
+            {#- 顺序 = 卡片上那几段的先后。两个按钮一个表单，靠 name=direction
+                区分——提交按钮的 name/value 只在点它的时候才进请求体，这里正是
+                要利用这一点。 -#}
+            <form method="post" action="/settings/ai-review-templates/{{ template.id }}/move"
+                  class="d-flex gap-1">
+              <button type="submit" name="direction" value="up"
+                      class="btn btn-sm btn-outline-secondary"
+                      title="上移一位" aria-label="把「{{ template.name }}」上移一位">↑</button>
+              <button type="submit" name="direction" value="down"
+                      class="btn btn-sm btn-outline-secondary"
+                      title="下移一位" aria-label="把「{{ template.name }}」下移一位">↓</button>
+            </form>
+            <form method="post" action="/settings/ai-review-templates/{{ template.id }}/delete">
+              <button type="submit" class="btn btn-sm btn-outline-secondary"
+                      title="删掉这个模板。已经生成的那几段留着（卡片上标成「模板已删」）——那些字可能是你自己改过的">删除</button>
+            </form>
+          </div>
+        </div>
+
+        {#- 行内的编辑面板：向下展开，不是弹窗。
+
+            默认 `hidden`，有 JS 时「编辑」按钮开关它。`edit_panel` 是给
+            **没有 JS** 那条路和"存失败了重新渲染"用的（服务端带着
+            `?edit=<面板id>` 回来，那一块就是开着的）；AI 刚编译出要求时
+            也要开着，否则用户看不到结果。 -#}
+        {% set open_edit = edit_panel == "tpl-edit-" ~ template.id
+                           or (review_proposal and review_proposal.template_id == template.id) %}
+        <form method="post" action="/settings/ai-review-templates/{{ template.id }}"
+              class="settings-edit" id="tpl-edit-{{ template.id }}"
+              {% if not open_edit %}hidden{% endif %}>
+          <label class="settings-field-label muted" for="tpl-name-{{ template.id }}">名字</label>
+          <input type="text" class="form-control form-control-sm" name="name"
+                 id="tpl-name-{{ template.id }}" value="{{ template.name }}"
+                 aria-label="模板名字" required>
+          <label class="settings-field-label muted" for="tpl-desc-{{ template.id }}">描述（用你自己的话）</label>
+          <textarea class="form-control form-control-sm" name="description" rows="2"
+                    id="tpl-desc-{{ template.id }}"
+                    aria-label="{{ template.name }} 的描述"
+                    placeholder="我想要什么样的点评。比如：我想知道它的做法站不站得住——样本量、对照、统计怎么做的">{{ template.description }}</textarea>
+          <label class="settings-field-label muted" for="tpl-inst-{{ template.id }}">给模型的要求（可以手改）</label>
+          {%- if review_stale[template.id] %}
+          <p class="text-secondary small mb-0">描述改过了，这段要求还是按旧描述生成的——点「✨ 重新生成要求」更新一下。</p>
+          {%- endif %}
+          {#- 隐藏字段 = 这段要求是从哪句描述来的。点「生成」时 JS 写进去，手改
+              要求时（oninput）又清空——手改过就不该再声称是 AI 写的。 -#}
+          <input type="hidden" name="instruction_from_description"
+                 id="tpl-src-{{ template.id }}"
+                 value="{{ template.instruction_from_description }}">
+          <textarea class="form-control form-control-sm" name="instruction" rows="4"
+                    id="tpl-inst-{{ template.id }}"
+                    data-instruction-for="{{ template.id }}"
+                    oninput="__forgetAiSource(this)"
+                    aria-label="{{ template.name }} 的要求"
+                    placeholder="留空就直接拿上面那段描述当要求用">{% if review_proposal and review_proposal.template_id == template.id %}{{ review_proposal.instruction }}{% else %}{{ template.instruction }}{% endif %}</textarea>
+          <div class="settings-edit-actions">
+            {#- 文案跟着状态变：已经有要求了就是「重新生成」——用户 2026-10-21
+                "ai 还要可以重新生成，因为我有可能改描述啊"。按钮本来就一直能
+                再点（编译完 `finally` 里会解禁），变的只是说法。 -#}
+            <button type="button" class="btn btn-sm btn-ghost-secondary"
+                    data-template-id="{{ template.id }}"
+                    onclick="__compileTemplate(this)"
+                    title="让 AI 把上面那段描述编译成下面给模型看的要求。编译完不会自动保存——看一眼再点保存">{{ '✨ 重新生成要求' if template.instruction else '✨ 用 AI 生成要求' }}</button>
+            <span class="muted settings-edit-note" aria-live="polite"></span>
+            <button type="button" class="btn btn-sm btn-ghost-secondary ms-auto"
+                    onclick="__cancelSettingsEdit(this)"
+                    title="收起来，这次改的不保存">取消</button>
+            <button type="submit" class="btn btn-sm btn-primary">保存</button>
+          </div>
+        </form>
+      </div>
+      {% else %}
+      <div class="list-group-item text-secondary">
+        还没有模板。点下面那个 <strong>＋</strong> 写一个——名字 + 一句人话就行；点标题栏那个 <strong>?</strong> 看几个能照着写的例子。
+      </div>
+      {% endfor %}
+    </div>
+    <div class="card-body">
+      {#- 新建和「编辑」**同一个形状**（用户 2026-10-21："添加的出现展开框，应该是
+          按按 + 号，展开名字、一句人话、生成、保存、取消的按钮"）：按 ＋ 向下
+          展开，不是一条一直摊在那儿的横排表单。
+
+          面板的 id 是 `tpl-edit-0`、链接的 `data-edit-for` 是 `0`，所以它和每行
+          那个编辑面板**走同一个 JS**（`__toggleSettingsEdit` 本来就按
+          `data-edit-panel` 找面板、并且一次只开一块）——新建和编辑互相顶掉，
+          不会同时摊开两个。`0` 也正是编译路由里"还没有 id"的那个身份。 -#}
+      {% set open_new = edit_panel == "tpl-edit-0"
+                        or (review_proposal and review_proposal.template_id == 0) %}
+      <a class="btn btn-sm btn-primary"
+         href="/settings?tab=ai-review&edit=tpl-edit-0#ai-review"
+         data-edit-panel="tpl-edit-0" onclick="return __toggleSettingsEdit(this)"
+         title="加一个点评模板：起个名字，再用一句人话说想要什么样的点评">＋ 加一个模板</a>
+      <form method="post" action="/settings/ai-review-templates"
+            class="settings-edit" id="tpl-edit-0"
+            {% if not open_new %}hidden{% endif %}>
+        <label class="settings-field-label muted" for="tpl-name-0">名字</label>
+        <input type="text" class="form-control form-control-sm" name="name"
+               id="tpl-name-0"
+               value="{% if review_proposal and review_proposal.template_id == 0 %}{{ review_proposal.name }}{% endif %}"
+               placeholder="比如「方法学审稿」" aria-label="新模板的名字" required>
+        <label class="settings-field-label muted" for="tpl-desc-0">描述（用你自己的话）</label>
+        <textarea class="form-control form-control-sm" name="description" rows="2"
+                  id="tpl-desc-0"
+                  aria-label="新模板的描述"
+                  placeholder="一句人话：我想要什么样的点评"></textarea>
+        <label class="settings-field-label muted" for="tpl-inst-0">给模型的要求（可以空着）</label>
+        <input type="hidden" name="instruction_from_description" id="tpl-src-0" value="">
+        <textarea class="form-control form-control-sm" name="instruction" rows="4"
+                  id="tpl-inst-0"
+                  data-instruction-for="0"
+                  oninput="__forgetAiSource(this)"
+                  aria-label="新模板的要求"
+                  placeholder="留空就直接拿上面那段描述当要求用">{% if review_proposal and review_proposal.template_id == 0 %}{{ review_proposal.instruction }}{% endif %}</textarea>
+        <div class="settings-edit-actions">
+          <button type="button" class="btn btn-sm btn-ghost-secondary"
+                  data-template-id="0" onclick="__compileTemplate(this)"
+                  title="让 AI 把上面那段描述编译成下面给模型看的要求。编译完不会自动保存——看一眼再点保存">✨ 用 AI 生成要求</button>
+          <span class="muted settings-edit-note" aria-live="polite"></span>
+          <button type="button" class="btn btn-sm btn-ghost-secondary ms-auto"
+                  onclick="__cancelSettingsEdit(this)"
+                  title="收起来，这次填的不保存">取消</button>
+          <button type="submit" class="btn btn-sm btn-primary">保存</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  {#- AI 标签模板（⑧.6，2026-11-10）。一行 = 一个模板，勾上的那几个的
+      要求会**合并进一次请求**，一起给一篇文献挑标签——不是像点评那样
+      一个模板写一段，所以没有"按模板显示小节"这件事（见
+      `domain/ai_tag_templates/README.md`）。
+
+      和上面"AI 点评模板"卡片**结构完全照抄**，只换了：id/锚点
+      （`ai-tag-templates`）、路由前缀（`/settings/ai-tag-templates`）、
+      字段 id 前缀（`ttpl-` 不是 `tpl-`）、JS 函数（`__compileTagTemplate`/
+      `__forgetAiTagSource`，和点评那两个函数逻辑一样，只是endpoint和
+      字段前缀不同——两份各自维护，不提炼成共享函数，理由同
+      `features/tag_grouping` README 里"两个 AI 适配器分发表各自维护一份"
+      那条：这是两件产品上独立的东西，共享实现只会让"改一个要不要改另一个"
+      变成每次都要想的问题。
+
+      `data-tab="ai-review"`：和这个 tab 下第一张卡片共用同一个 tab id
+      （= "标签分组"挂在"标签库"tab 下面那个做法），因为菜单项
+      2026-11-10 已经改名"AI 模板"，涵盖这两张卡片。 -#}
+  <div class="card mb-3" id="ai-tag-templates" data-tab="ai-review">
+    <div class="card-header d-flex align-items-center">
+      <strong>AI 标签模板</strong>
+      {%- if tag_templates %}
+      <span class="text-secondary small ms-2">现在有 {{ tag_templates | length }} 个、勾中 {{ tag_template_selected_count }} 个，最多 {{ tag_template_max }} 个</span>
+      {%- endif %}
+      <details class="help-pop ms-auto">
+        <summary title="这张卡片是干什么的" aria-label="这张卡片是干什么的">?</summary>
+        <div class="help-pop-panel card p-3">
+          <p>
+            一行 = 一个模板，每个模板说明"按什么角度挑标签"。勾上的那几个会在<strong>一次请求</strong>里综合
+            全部角度，给一篇文献打出<strong>一份合并后的标签列表</strong>（不是每个模板各出一份）。
+          </p>
+          <p>
+            上限是 {{ tag_template_max }} 个——这里的上限不是怕截断（打标签不像点评要写一整段），
+            是防止一个账号无限堆模板、把合并提示词拖得又长又重复。
+          </p>
+          <p>
+            <strong>描述</strong>用自己的话写"我想按什么角度打标签"；点「✨ 用 AI 生成要求」把它编译成给模型看的要求，
+            编译完<strong>不会自动保存</strong>——看一眼、改也行，再点保存。
+            只填描述也能用（打标签时直接拿描述当要求），编译只是让每次打出来的标签更稳。
+          </p>
+          <p class="mb-1">几句可以照着写的描述：</p>
+          <ul class="ai-template-examples mb-0">
+            <li>按研究方法打标签：实验设计、样本量、统计方法这类线索</li>
+            <li>按研究对象打标签：物种、细胞类型、疾病或组织这类线索</li>
+            <li>按这篇文献对我的研究方向有什么具体用处打标签</li>
+          </ul>
+        </div>
+      </details>
+    </div>
+    <div class="list-group list-group-flush">
+      {% for template in tag_templates %}
+      <div class="list-group-item">
+        <div class="d-flex justify-content-between align-items-start gap-2 settings-row-head">
+        <div class="settings-row-main">
+          <div class="settings-row-title">
+            <span class="fw-bold">{{ template.name }}</span>
+          </div>
+          <div class="settings-panels">
+            <div class="settings-panel" data-panel="desc" hidden>{{ template.description }}</div>
+            <div class="settings-panel" data-panel="inst" hidden>{{ template.instruction }}</div>
+          </div>
+        </div>
+          <div class="d-flex gap-2 align-items-center settings-row-actions">
+            <span class="settings-marks">
+              <button type="button" class="settings-mark-icon" data-panel="desc"
+                      onclick="__toggleSettingsPanel(this)"
+                      title="{{ '描述（你自己那句人话）——点开看' if template.description else '描述：还没写' }}"
+                      aria-label="{{ '描述，已经写了' if template.description else '描述，还没写' }}"
+              >📝<span class="settings-mark-dot" {% if not template.description %}style="visibility:hidden"{% endif %}></span></button>
+              <button type="button" class="settings-mark-icon" data-panel="inst"
+                      onclick="__toggleSettingsPanel(this)"
+                      title="{% if not template.instruction %}给模型的要求：还没有——打标签时直接拿描述当要求{% elif tag_template_stale[template.id] %}给模型的要求（AI 生成的，但描述后来改过了，建议重新生成）——点开看{% elif tag_template_ai_written[template.id] %}给模型的要求（AI 生成的）——点开看{% else %}给模型的要求（手写的，或者 AI 写完又被手改过）——点开看{% endif %}"
+                      aria-label="{% if not template.instruction %}还没有要求{% elif tag_template_ai_written[template.id] %}AI 生成的要求{% else %}手写的要求{% endif %}"
+              >{{ '✨' if tag_template_ai_written[template.id] else '✍' }}<span class="settings-mark-dot" {% if not template.instruction %}style="visibility:hidden"{% endif %}></span><sup class="settings-mark-warn" aria-hidden="true" {% if not tag_template_stale[template.id] %}style="visibility:hidden"{% endif %}>!</sup></button>
+              <span class="settings-state-dot {{ 'is-on' if template.enabled else 'is-off' }}"
+                    title="{{ '启用中：打标签时会用这个模板' if template.enabled else '已停用：打标签时不会用它' }}"
+                    aria-label="{{ '启用中' if template.enabled else '已停用' }}"></span>
+            </span>
+
+            <a class="btn btn-sm btn-outline-secondary"
+               href="/settings?tab=ai-review&edit=ttpl-edit-{{ template.id }}#ai-tag-templates"
+               data-edit-panel="ttpl-edit-{{ template.id }}"
+               onclick="return __toggleSettingsEdit(this)"
+               title="改名字 / 描述 / 给模型的要求">编辑</a>
+            <form method="post" action="/settings/ai-tag-templates/{{ template.id }}/toggle">
+              <input type="hidden" name="enabled" value="{{ '0' if template.enabled else '1' }}">
+              <button type="submit" class="btn btn-sm btn-outline-secondary"
+                      title="打标签的时候用不用这个模板">{{ '停用' if template.enabled else '启用' }}</button>
+            </form>
+            <form method="post" action="/settings/ai-tag-templates/{{ template.id }}/move"
+                  class="d-flex gap-1">
+              <button type="submit" name="direction" value="up"
+                      class="btn btn-sm btn-outline-secondary"
+                      title="上移一位" aria-label="把「{{ template.name }}」上移一位">↑</button>
+              <button type="submit" name="direction" value="down"
+                      class="btn btn-sm btn-outline-secondary"
+                      title="下移一位" aria-label="把「{{ template.name }}」下移一位">↓</button>
+            </form>
+            <form method="post" action="/settings/ai-tag-templates/{{ template.id }}/delete">
+              <button type="submit" class="btn btn-sm btn-outline-secondary"
+                      title="删掉这个模板——没有"小节"要处理，删了就是删了">删除</button>
+            </form>
+          </div>
+        </div>
+
+        {% set open_edit = edit_panel == "ttpl-edit-" ~ template.id
+                           or (tag_template_proposal and tag_template_proposal.template_id == template.id) %}
+        <form method="post" action="/settings/ai-tag-templates/{{ template.id }}"
+              class="settings-edit" id="ttpl-edit-{{ template.id }}"
+              {% if not open_edit %}hidden{% endif %}>
+          <label class="settings-field-label muted" for="ttpl-name-{{ template.id }}">名字</label>
+          <input type="text" class="form-control form-control-sm" name="name"
+                 id="ttpl-name-{{ template.id }}" value="{{ template.name }}"
+                 aria-label="模板名字" required>
+          <label class="settings-field-label muted" for="ttpl-desc-{{ template.id }}">描述（用你自己的话）</label>
+          <textarea class="form-control form-control-sm" name="description" rows="2"
+                    id="ttpl-desc-{{ template.id }}"
+                    aria-label="{{ template.name }} 的描述"
+                    placeholder="我想按什么角度打标签。比如：按研究方法——实验设计、样本量、统计方法这类线索">{{ template.description }}</textarea>
+          <label class="settings-field-label muted" for="ttpl-inst-{{ template.id }}">给模型的要求（可以手改）</label>
+          {%- if tag_template_stale[template.id] %}
+          <p class="text-secondary small mb-0">描述改过了，这段要求还是按旧描述生成的——点「✨ 重新生成要求」更新一下。</p>
+          {%- endif %}
+          <input type="hidden" name="instruction_from_description"
+                 id="ttpl-src-{{ template.id }}"
+                 value="{{ template.instruction_from_description }}">
+          <textarea class="form-control form-control-sm" name="instruction" rows="4"
+                    id="ttpl-inst-{{ template.id }}"
+                    data-instruction-for="{{ template.id }}"
+                    oninput="__forgetAiTagSource(this)"
+                    aria-label="{{ template.name }} 的要求"
+                    placeholder="留空就直接拿上面那段描述当要求用">{% if tag_template_proposal and tag_template_proposal.template_id == template.id %}{{ tag_template_proposal.instruction }}{% else %}{{ template.instruction }}{% endif %}</textarea>
+          <div class="settings-edit-actions">
+            <button type="button" class="btn btn-sm btn-ghost-secondary"
+                    data-template-id="{{ template.id }}"
+                    onclick="__compileTagTemplate(this)"
+                    title="让 AI 把上面那段描述编译成下面给模型看的要求。编译完不会自动保存——看一眼再点保存">{{ '✨ 重新生成要求' if template.instruction else '✨ 用 AI 生成要求' }}</button>
+            <span class="muted settings-edit-note" aria-live="polite"></span>
+            <button type="button" class="btn btn-sm btn-ghost-secondary ms-auto"
+                    onclick="__cancelSettingsEdit(this)"
+                    title="收起来，这次改的不保存">取消</button>
+            <button type="submit" class="btn btn-sm btn-primary">保存</button>
+          </div>
+        </form>
+      </div>
+      {% else %}
+      <div class="list-group-item text-secondary">
+        还没有模板。点下面那个 <strong>＋</strong> 写一个——名字 + 一句人话就行；点标题栏那个 <strong>?</strong> 看几个能照着写的例子。
+      </div>
+      {% endfor %}
+    </div>
+    <div class="card-body">
+      {% set open_new = edit_panel == "ttpl-edit-0"
+                        or (tag_template_proposal and tag_template_proposal.template_id == 0) %}
+      <a class="btn btn-sm btn-primary"
+         href="/settings?tab=ai-review&edit=ttpl-edit-0#ai-tag-templates"
+         data-edit-panel="ttpl-edit-0" onclick="return __toggleSettingsEdit(this)"
+         title="加一个标签模板：起个名字，再用一句人话说想按什么角度打标签">＋ 加一个模板</a>
+      <form method="post" action="/settings/ai-tag-templates"
+            class="settings-edit" id="ttpl-edit-0"
+            {% if not open_new %}hidden{% endif %}>
+        <label class="settings-field-label muted" for="ttpl-name-0">名字</label>
+        <input type="text" class="form-control form-control-sm" name="name"
+               id="ttpl-name-0"
+               value="{% if tag_template_proposal and tag_template_proposal.template_id == 0 %}{{ tag_template_proposal.name }}{% endif %}"
+               placeholder="比如「研究方法」" aria-label="新模板的名字" required>
+        <label class="settings-field-label muted" for="ttpl-desc-0">描述（用你自己的话）</label>
+        <textarea class="form-control form-control-sm" name="description" rows="2"
+                  id="ttpl-desc-0"
+                  aria-label="新模板的描述"
+                  placeholder="一句人话：我想按什么角度打标签"></textarea>
+        <label class="settings-field-label muted" for="ttpl-inst-0">给模型的要求（可以空着）</label>
+        <input type="hidden" name="instruction_from_description" id="ttpl-src-0" value="">
+        <textarea class="form-control form-control-sm" name="instruction" rows="4"
+                  id="ttpl-inst-0"
+                  data-instruction-for="0"
+                  oninput="__forgetAiTagSource(this)"
+                  aria-label="新模板的要求"
+                  placeholder="留空就直接拿上面那段描述当要求用">{% if tag_template_proposal and tag_template_proposal.template_id == 0 %}{{ tag_template_proposal.instruction }}{% endif %}</textarea>
+        <div class="settings-edit-actions">
+          <button type="button" class="btn btn-sm btn-ghost-secondary"
+                  data-template-id="0" onclick="__compileTagTemplate(this)"
+                  title="让 AI 把上面那段描述编译成下面给模型看的要求。编译完不会自动保存——看一眼再点保存">✨ 用 AI 生成要求</button>
+          <span class="muted settings-edit-note" aria-live="polite"></span>
+          <button type="button" class="btn btn-sm btn-ghost-secondary ms-auto"
+                  onclick="__cancelSettingsEdit(this)"
+                  title="收起来，这次填的不保存">取消</button>
+          <button type="submit" class="btn btn-sm btn-primary">保存</button>
+        </div>
+      </form>
+    </div>
+  </div>

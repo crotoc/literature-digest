@@ -1,0 +1,218 @@
+  {#- 数据源凭据。**§39 的第 4 张**，和第 3 张（AI 模型连接）同构：列表 +
+      单个 `★` 默认标记。但有两处**不能照抄**，都写在下面：
+
+      ① 每个来源长什么样由 `features.connection_setup.SourceSpec` 登记
+         （2026-11-30 从硬编码的 crossref/pubmed 二选一改成表驱动，加
+         NIH RePORTER 就是加一条登记，不用再改这张模板的分支逻辑）：
+         crossref 有明文配置项 `mailto`（看得见），pubmed 有加密凭据
+         `api_key`（永远看不见），nih_reporter 两者都没有。"框空着"的
+         意思因此按字段类型走，不是按 source 硬编码（见 `/update` 那条
+         路由的 docstring）。
+
+      ② ★ 的作用范围和 AI 那张不一样：`is_default` 是按 (账号, kind) 存的，
+         所以**整张卡片只有一个 ★**；而 `features/{metadata_lookup,discovery}`
+         是**按 source 各自挑**的（先看这个 source 下有没有 ★，没有就拿这个
+         source 下第一条启用着的）。给 Crossref 设了默认不影响 PubMed。
+         这件事页面上表达不出来，只能在 `?` 里说清楚。 -#}
+  <div class="card mb-3" id="sources" data-tab="sources">
+    <div class="card-header d-flex align-items-center">
+      <strong>数据源凭据</strong>
+      {%- if connections %}
+      <span class="text-secondary small ms-2">现在有 {{ connections | length }} 个、启用 {{ connections | selectattr("enabled") | list | length }} 个</span>
+      {%- endif %}
+      <details class="help-pop ms-auto">
+        <summary title="这张卡片是干什么的" aria-label="这张卡片是干什么的">?</summary>
+        <div class="help-pop-panel card p-3">
+          <p>
+            Crossref / PubMed / NIH RePORTER 的访问凭据。<strong>两条路会用到它</strong>：「自动更新元数据」
+            （按 DOI / PMID 去补作者、年份、期刊名），以及研究意图每次去发现新文献/资助项目。
+            不配也能用，只是走匿名额度——容易被限流（NIH RePORTER 本身不需要任何凭据）。
+          </p>
+          <p class="small text-secondary">
+            {%- for spec in source_specs %}{{ spec.label }}：<code>{{ spec.base_url }}</code>{% if not loop.last %}<br>{% endif %}{% endfor -%}
+          </p>
+          <p>
+            <strong>Crossref</strong> 没有 key，只有一个 <strong>mailto</strong>：填上自己的邮箱就进
+            polite pool（它公开承诺的更宽额度）。这个值是明文存的，页面上看得见，所以
+            <strong>把框清空就是去掉它</strong>。
+          </p>
+          <p>
+            <strong>PubMed</strong> 的凭据是 <strong>API key</strong>（NCBI 账号里生成），
+            <strong>加密存库、永不回填到页面上</strong>。所以「编辑」里那个框
+            <strong>留空就是别动它</strong>，不是清空——否则改一下名字就把 key 弄丢了。
+          </p>
+          <p>
+            <strong>NIH RePORTER</strong> 不需要填任何东西——登记一条主要是为了能在这里
+            统一看到、启停，和另外两个来源共用同一套管理界面。
+          </p>
+          <p>
+            <strong>绿点 / 红点</strong>说的是这条能不能用，<strong>★</strong> 说的是不指定时用哪条
+            ——两件事。
+          </p>
+          <p class="mb-0">
+            ★ <strong>整张卡片只有一个</strong>，但每个来源是<strong>各自挑</strong>的：
+            先看这个 source 下有没有 ★，没有就用这个 source 下第一条启用着的。
+            所以给 Crossref 设了默认<strong>不影响</strong> PubMed/NIH RePORTER——那边还是
+            "第一条启用的"说话。「测一下」会真的去打一次那个 API。
+          </p>
+        </div>
+      </details>
+    </div>
+    <div class="list-group list-group-flush">
+      {% for connection in connections %}
+      {% set source = connection.config.source %}
+      {% set spec = source_spec_by_key[source] %}
+      <div class="list-group-item">
+        <div class="d-flex justify-content-between align-items-start gap-2 settings-row-head">
+          <div class="settings-row-main">
+            <div class="settings-row-title">
+              <span class="fw-bold">{{ connection.name }}</span>
+            </div>
+            <div class="settings-panels">
+              <div class="settings-panel" data-panel="spec" hidden>来源：{{ spec.label }}
+API 地址：{{ spec.base_url }}
+{% if spec.plain_field %}{{ spec.plain_label }}：{{ connection.config.get(spec.plain_field) or "（没填——走匿名额度，容易被限流）" }}{% elif spec.secret_field %}{{ spec.secret_label }}：{% if connection.has_secret %}配好了（加密存库，页面上看不到）{% else %}还没填——走匿名额度，容易被限流{% endif %}{% else %}不需要任何凭据{% endif %}</div>
+              <div class="settings-panel" data-panel="check" hidden>{% if connection.last_checked_at %}上次测试：{{ connection.last_checked_at }}
+结果：{% if connection.last_check_ok %}通了{% else %}没通——{{ connection.last_check_message }}{% endif %}{% else %}还没测过。点右边「测一下」会真的去打一次那个 API。{% endif %}</div>
+            </div>
+          </div>
+          <div class="d-flex gap-2 align-items-center settings-row-actions">
+            <span class="settings-marks">
+              {#- ⚙ **不画圆点**：来源是必填的，这一格永远有内容，一个永远亮着的
+                  点不传递任何信息（§41.7 对 §39.C3 的那条修正：对齐靠
+                  `.settings-mark-icon` 的 min-width，不靠圆点元素本身）。 -#}
+              <button type="button" class="settings-mark-icon" data-panel="spec"
+                      onclick="__toggleSettingsPanel(this)"
+                      title="来源 / {% if spec.plain_field %}{{ spec.plain_label }}{% elif spec.secret_field %}{{ spec.secret_label }} 配了没有{% else %}不需要凭据{% endif %}——点开看"
+                      aria-label="连接参数">⚙</button>
+              <button type="button" class="settings-mark-icon" data-panel="check"
+                      onclick="__toggleSettingsPanel(this)"
+                      title="{% if not connection.last_checked_at %}还没测过这条连接{% elif connection.last_check_ok %}上次测试通了（{{ connection.last_checked_at }}）——点开看{% else %}上次测试没通——点开看原因{% endif %}"
+                      aria-label="{% if not connection.last_checked_at %}还没测过{% elif connection.last_check_ok %}上次测试通了{% else %}上次测试没通{% endif %}"
+              >✓<span class="settings-mark-dot" {% if not connection.last_checked_at %}style="visibility:hidden"{% endif %}></span><sup class="settings-mark-warn" aria-hidden="true" {% if not (connection.last_checked_at and not connection.last_check_ok) %}style="visibility:hidden"{% endif %}>!</sup></button>
+              {#- ★ = 默认那一条。**永远渲染、靠 visibility 显隐**（§39.C3）。 -#}
+              <span class="settings-mark-flag" aria-hidden="{{ "false" if connection.is_default else "true" }}"
+                    {% if not connection.is_default %}style="visibility:hidden"{% endif %}
+                    title="默认：这个来源要用凭据时优先用这一条（整张卡片只有一个 ★，而两个来源是各自挑的——点标题栏那个 ? 看说明）">★</span>
+              <span class="settings-state-dot {{ 'is-on' if connection.enabled else 'is-off' }}"
+                    title="{{ '启用中：可以被用' if connection.enabled else '已停用：不会被用' }}"
+                    aria-label="{{ '启用中' if connection.enabled else '已停用' }}"></span>
+            </span>
+
+            <a class="btn btn-sm btn-outline-secondary"
+               href="/settings?tab=sources&edit=src-edit-{{ connection.id }}#sources"
+               data-edit-panel="src-edit-{{ connection.id }}"
+               onclick="return __toggleSettingsEdit(this)"
+               title="改名字{% if spec.plain_field %} / 改{{ spec.plain_label }}{% elif spec.secret_field %} / 换{{ spec.secret_label }}{% endif %}">编辑</a>
+            {#- 已经是默认的那一行没有这个按钮，但**位置要留着**（§39.C3）：
+                不留的话这一行的按钮组变窄，前面那组标记跟着右移。 -#}
+            {% if connection.is_default %}
+            <span class="btn btn-sm btn-outline-secondary" style="visibility:hidden" aria-hidden="true">设为默认</span>
+            {% else %}
+            <form method="post" action="/settings/connections/{{ connection.id }}/set-default">
+              <button type="submit" class="btn btn-sm btn-outline-secondary"
+                      title="把这一条设成默认（只对 {{ spec.label }} 这个来源起作用）"
+                      aria-label="把「{{ connection.name }}」设为默认">设为默认</button>
+            </form>
+            {% endif %}
+            <form method="post" action="/settings/connections/{{ connection.id }}/check">
+              <button type="submit" class="btn btn-sm btn-outline-secondary"
+                      title="真的去打一次 {{ spec.label }} 的 API（要几秒）。结果记在 ✓ 那个图标里">测一下</button>
+            </form>
+            <form method="post" action="/settings/connections/{{ connection.id }}/toggle">
+              <input type="hidden" name="enabled" value="{{ '0' if connection.enabled else '1' }}">
+              <button type="submit" class="btn btn-sm btn-outline-secondary"
+                      title="停用之后这条不会被用（这个来源会退到别的启用着的那条，一条都没有就走匿名额度）">{{ "停用" if connection.enabled else "启用" }}</button>
+            </form>
+            <form method="post" action="/settings/connections/{{ connection.id }}/delete">
+              <button type="submit" class="btn btn-sm btn-outline-secondary"
+                      title="删掉这条凭据。已经补回来的元数据都留着"
+                      aria-label="删除凭据「{{ connection.name }}」">删除</button>
+            </form>
+          </div>
+        </div>
+
+        {% set open_edit = edit_panel == "src-edit-" ~ connection.id %}
+        <form method="post" action="/settings/connections/{{ connection.id }}/update"
+              class="settings-edit" id="src-edit-{{ connection.id }}"
+              {% if not open_edit %}hidden{% endif %}>
+          <label class="settings-field-label muted" for="src-name-{{ connection.id }}">连接名</label>
+          <input type="text" class="form-control form-control-sm" name="name"
+                 id="src-name-{{ connection.id }}" value="{{ connection.name }}"
+                 aria-label="连接名" required>
+          {#- 按这条连接真实的 `SourceSpec` 只渲染它真的有的那一个字段。
+              明文/凭据两种"框空着"的意思正好相反，所以 placeholder 必须
+              各说各的——这是用户唯一能看到的依据。像 NIH RePORTER 这种
+              两者都没有的来源，这里什么输入框都不画（没有可改的字段）。 -#}
+          {% if spec.plain_field %}
+          <label class="settings-field-label muted" for="src-plain-{{ connection.id }}">{{ spec.plain_label }}</label>
+          <input type="text" class="form-control form-control-sm" name="plain_value"
+                 id="src-plain-{{ connection.id }}" value="{{ connection.config.get(spec.plain_field) or '' }}"
+                 placeholder="清空就是去掉它（明文存，页面上看得见）" aria-label="{{ spec.plain_label }}">
+          {% elif spec.secret_field %}
+          <label class="settings-field-label muted" for="src-secret-{{ connection.id }}">新{{ spec.secret_label }}（留空 = 别动）</label>
+          <input type="password" class="form-control form-control-sm" name="secret_value"
+                 id="src-secret-{{ connection.id }}" autocomplete="new-password"
+                 placeholder="加密存库，页面上永远看不到——留空就是别动它"
+                 aria-label="新{{ spec.secret_label }}">
+          {% else %}
+          <p class="muted mb-0">{{ spec.label }} 不需要填任何东西。</p>
+          {% endif %}
+          {#- source 不给改：换 source 等于换一条连接（一边只有 mailto、一边只有
+              加密凭据，连 adapter 都不是同一个），当成"改一个字段"会留下一条拼
+              起来不自洽的记录。要换就删了重建。 -#}
+          <div class="settings-edit-actions">
+            <span class="muted settings-edit-note">来源是 {{ spec.label }}，不能改（换来源 = 换一条凭据）。</span>
+            <button type="button" class="btn btn-sm btn-ghost-secondary ms-auto"
+                    onclick="__cancelSettingsEdit(this)"
+                    title="收起来，这次改的不保存">取消</button>
+            <button type="submit" class="btn btn-sm btn-primary">保存</button>
+          </div>
+        </form>
+      </div>
+      {% else %}
+      <div class="list-group-item text-secondary">
+        还没有数据源凭据。不配也能用，只是走匿名额度、容易被限流——点下面那个 <strong>＋</strong> 配一个；点标题栏那个 <strong>?</strong> 看每个来源各要填什么。
+      </div>
+      {% endfor %}
+    </div>
+    <div class="card-body">
+      <a class="btn btn-sm btn-primary"
+         href="/settings?tab=sources&edit=src-new#sources"
+         data-edit-panel="src-new" onclick="return __toggleSettingsEdit(this)"
+         title="配一个数据源凭据：按选的来源填对应字段，有的来源（比如 NIH RePORTER）什么都不用填">＋ 加一个凭据</a>
+      {% set open_new = edit_panel == "src-new" %}
+      <form method="post" action="/settings/connections/create"
+            class="settings-edit" id="src-new"
+            {% if not open_new %}hidden{% endif %}>
+        <label class="settings-field-label muted" for="src-source-new">来源</label>
+        <select name="source" id="src-source-new" class="form-select form-select-sm" aria-label="来源">
+          {% for spec in source_specs %}
+            <option value="{{ spec.key }}">{{ spec.label }}</option>
+          {% endfor %}
+        </select>
+        <label class="settings-field-label muted" for="src-name-new">连接名</label>
+        <input type="text" class="form-control form-control-sm" name="name" id="src-name-new"
+               placeholder="随便起个名，比如「Crossref（我的邮箱）」" aria-label="连接名" required>
+        {#- 新建这一块**两个字段都摆出来**：source 是在同一个表单里选的，服务端
+            渲染的时候还不知道选哪个，没法条件渲染。填错那一边会被
+            `features/connection_setup` 拒掉并给一句人话，所以标签里按
+            `SourceSpec` 动态写清楚哪个字段对应哪些来源——加新来源不用
+            改这段模板。 -#}
+        <label class="settings-field-label muted" for="src-plain-new">明文配置项（<strong>{{ source_specs | selectattr("plain_field") | map(attribute="label") | join("、") }}</strong> 要填）</label>
+        <input type="text" class="form-control form-control-sm" name="plain_value" id="src-plain-new"
+               placeholder="按选的来源填，比如 Crossref 的邮箱——填了就进 polite pool" aria-label="明文配置项">
+        <label class="settings-field-label muted" for="src-secret-new">凭据（<strong>{{ source_specs | selectattr("secret_field") | map(attribute="label") | join("、") }}</strong> 要填）</label>
+        <input type="password" class="form-control form-control-sm" name="secret_value" id="src-secret-new"
+               autocomplete="new-password" placeholder="按选的来源填，比如 PubMed 的 API key——加密存库"
+               aria-label="凭据">
+        <div class="settings-edit-actions">
+          <span class="muted settings-edit-note">两个字段按上面选的来源各填一个就行，填错那边会被拒。</span>
+          <button type="button" class="btn btn-sm btn-ghost-secondary ms-auto"
+                  onclick="__cancelSettingsEdit(this)"
+                  title="收起来，这次填的不保存">取消</button>
+          <button type="submit" class="btn btn-sm btn-primary">保存</button>
+        </div>
+      </form>
+    </div>
+  </div>

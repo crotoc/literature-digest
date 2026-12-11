@@ -1,0 +1,184 @@
+  {#- AI 模型连接。**§39 的第 3 张**，也是第一张有「默认」这个概念的
+      （§39.G）：多个可用，但只有一个是"没特别指定时用的那个"。
+
+      「启用」和「默认」是**两件事**，所以是两种标记（§39.G1）：
+        · 绿点/红点 = 这条能不能用（`enabled`）
+        · `★`       = 不指定时用哪条（`is_default`）
+      混成一个标记以后必然解释不清：停用掉默认那条之后，"默认"这个属性还在
+      库里，而它已经不能用了——两个标记各说一件事，这一屏才看得懂。 -#}
+  <div class="card mb-3" id="ai" data-tab="ai">
+    <div class="card-header d-flex align-items-center">
+      <strong>AI 模型连接</strong>
+      {%- if ai_profiles %}
+      <span class="text-secondary small ms-2">现在有 {{ ai_profiles | length }} 个、启用 {{ ai_profiles | selectattr("enabled") | list | length }} 个</span>
+      {%- endif %}
+      <details class="help-pop ms-auto">
+        <summary title="这张卡片是干什么的" aria-label="这张卡片是干什么的">?</summary>
+        <div class="help-pop-panel card p-3">
+          <p>
+            AI 打标签、AI 点评、AI 分组提案、编译研究意图的检索式——全都用这里的连接。
+          </p>
+          <p>
+            可以配好几个，但<strong>只有一个是默认</strong>（行上挂 <strong>★</strong> 那个）。
+            上面那几件事都不会问你用哪个，一律用默认那个；所以换模型就是在这儿换一下默认。
+          </p>
+          <p>
+            <strong>绿点 / 红点</strong>说的是这条能不能用，<strong>★</strong> 说的是不指定时用哪条
+            ——两件事。停用掉默认那条之后它就不会被用了（会退到别的启用着的那个）。
+          </p>
+          <p class="mb-0">
+            API key <strong>加密存库、永不回填到页面上</strong>。所以「编辑」里那个 key 框
+            <strong>留空就是别动它</strong>，不是清空——否则改一下模型名就把 key 弄丢了。
+            「测一下」会真的去连一次那个端点。
+          </p>
+        </div>
+      </details>
+    </div>
+    <div class="list-group list-group-flush">
+      {% for profile in ai_profiles %}
+      <div class="list-group-item">
+        <div class="d-flex justify-content-between align-items-start gap-2 settings-row-head">
+          <div class="settings-row-main">
+            <div class="settings-row-title">
+              <span class="fw-bold">{{ profile.name }}</span>
+            </div>
+            <div class="settings-panels">
+              <div class="settings-panel" data-panel="spec" hidden>provider：{{ profile.config.provider }}
+模型：{{ profile.config.model }}
+base_url：{{ profile.config.base_url or "（用官方默认端点）" }}</div>
+              <div class="settings-panel" data-panel="check" hidden>{% if profile.last_checked_at %}上次测试：{{ profile.last_checked_at }}
+结果：{% if profile.last_check_ok %}通了{% else %}没通——{{ profile.last_check_message }}{% endif %}{% else %}还没测过。点右边「测一下」会真的去连一次那个端点。{% endif %}</div>
+            </div>
+          </div>
+          <div class="d-flex gap-2 align-items-center settings-row-actions">
+            <span class="settings-marks">
+              {#- ⚙ **不画圆点**：provider 和模型是必填的，这一格永远有内容，
+                  一个永远亮着的点不传递任何信息（= 研究意图那张的 📝）。 -#}
+              <button type="button" class="settings-mark-icon" data-panel="spec"
+                      onclick="__toggleSettingsPanel(this)"
+                      title="provider / 模型 / base_url——点开看"
+                      aria-label="连接参数">⚙</button>
+              <button type="button" class="settings-mark-icon" data-panel="check"
+                      onclick="__toggleSettingsPanel(this)"
+                      title="{% if not profile.last_checked_at %}还没测过这条连接{% elif profile.last_check_ok %}上次测试通了（{{ profile.last_checked_at }}）——点开看{% else %}上次测试没通——点开看原因{% endif %}"
+                      aria-label="{% if not profile.last_checked_at %}还没测过{% elif profile.last_check_ok %}上次测试通了{% else %}上次测试没通{% endif %}"
+              >✓<span class="settings-mark-dot" {% if not profile.last_checked_at %}style="visibility:hidden"{% endif %}></span><sup class="settings-mark-warn" aria-hidden="true" {% if not (profile.last_checked_at and not profile.last_check_ok) %}style="visibility:hidden"{% endif %}>!</sup></button>
+              {#- ★ = 默认那一条。**永远渲染、靠 visibility 显隐**，否则这一格
+                  的宽度会一行一个样，几行并排看是歪的（§39.C3）。 -#}
+              <span class="settings-mark-flag" aria-hidden="{{ "false" if profile.is_default else "true" }}"
+                    {% if not profile.is_default %}style="visibility:hidden"{% endif %}
+                    title="默认：AI 打标签 / 点评 / 分组提案 / 编译检索式都用这一条">★</span>
+              <span class="settings-state-dot {{ 'is-on' if profile.enabled else 'is-off' }}"
+                    title="{{ '启用中：可以被用' if profile.enabled else '已停用：不会被用' }}"
+                    aria-label="{{ '启用中' if profile.enabled else '已停用' }}"></span>
+            </span>
+
+            <a class="btn btn-sm btn-outline-secondary"
+               href="/settings?tab=ai&edit=ai-edit-{{ profile.id }}#ai"
+               data-edit-panel="ai-edit-{{ profile.id }}"
+               onclick="return __toggleSettingsEdit(this)"
+               title="改名字 / 模型 / base_url / 换 API key">编辑</a>
+            {#- 已经是默认的那一行没有这个按钮，但**位置要留着**（§39.C3）：
+                不留的话这一行的按钮组变窄，前面那组标记跟着右移。 -#}
+            {% if profile.is_default %}
+            <span class="btn btn-sm btn-outline-secondary" style="visibility:hidden" aria-hidden="true">设为默认</span>
+            {% else %}
+            <form method="post" action="/settings/ai-profiles/{{ profile.id }}/set-default">
+              <button type="submit" class="btn btn-sm btn-outline-secondary"
+                      title="把这一条设成默认：以后 AI 那几件事都用它"
+                      aria-label="把「{{ profile.name }}」设为默认">设为默认</button>
+            </form>
+            {% endif %}
+            <form method="post" action="/settings/ai-profiles/{{ profile.id }}/check">
+              <button type="submit" class="btn btn-sm btn-outline-secondary"
+                      title="真的去连一次这个端点（要几秒）。结果记在 ✓ 那个图标里">测一下</button>
+            </form>
+            <form method="post" action="/settings/ai-profiles/{{ profile.id }}/toggle">
+              <input type="hidden" name="enabled" value="{{ '0' if profile.enabled else '1' }}">
+              <button type="submit" class="btn btn-sm btn-outline-secondary"
+                      title="停用之后这条不会被用（默认那条被停用的话，会退到别的启用着的那个）">{{ "停用" if profile.enabled else "启用" }}</button>
+            </form>
+            <form method="post" action="/settings/ai-profiles/{{ profile.id }}/delete">
+              <button type="submit" class="btn btn-sm btn-outline-secondary"
+                      title="删掉这条连接。已经产出的标签、点评、检索式都留着"
+                      aria-label="删除连接「{{ profile.name }}」">删除</button>
+            </form>
+          </div>
+        </div>
+
+        {% set open_edit = edit_panel == "ai-edit-" ~ profile.id %}
+        <form method="post" action="/settings/ai-profiles/{{ profile.id }}/update"
+              class="settings-edit" id="ai-edit-{{ profile.id }}"
+              {% if not open_edit %}hidden{% endif %}>
+          <label class="settings-field-label muted" for="ai-name-{{ profile.id }}">连接名</label>
+          <input type="text" class="form-control form-control-sm" name="name"
+                 id="ai-name-{{ profile.id }}" value="{{ profile.name }}"
+                 aria-label="连接名" required>
+          <label class="settings-field-label muted" for="ai-model-{{ profile.id }}">模型</label>
+          <input type="text" class="form-control form-control-sm" name="model"
+                 id="ai-model-{{ profile.id }}" value="{{ profile.config.model }}"
+                 placeholder="比如 gpt-4o-mini" aria-label="模型名" required>
+          <label class="settings-field-label muted" for="ai-base-{{ profile.id }}">base_url（自建 / 代理端点才填）</label>
+          <input type="text" class="form-control form-control-sm" name="base_url"
+                 id="ai-base-{{ profile.id }}" value="{{ profile.config.base_url or '' }}"
+                 placeholder="留空 = 用官方默认端点" aria-label="base_url">
+          {#- provider 不给改：换 provider 等于换一条连接（请求格式、鉴权头、
+              甚至 key 本身都不一样），当成"改一个字段"会留下一条拼起来不自洽
+              的记录。要换就删了重建。 -#}
+          <label class="settings-field-label muted" for="ai-key-{{ profile.id }}">新 API key（留空 = 别动）</label>
+          <input type="password" class="form-control form-control-sm" name="api_key"
+                 id="ai-key-{{ profile.id }}" autocomplete="new-password"
+                 placeholder="加密存库，页面上永远看不到——留空就是别动它"
+                 aria-label="新 API key">
+          <div class="settings-edit-actions">
+            <span class="muted settings-edit-note">provider 是 {{ profile.config.provider }}，不能改（换 provider = 换一条连接）。</span>
+            <button type="button" class="btn btn-sm btn-ghost-secondary ms-auto"
+                    onclick="__cancelSettingsEdit(this)"
+                    title="收起来，这次改的不保存">取消</button>
+            <button type="submit" class="btn btn-sm btn-primary">保存</button>
+          </div>
+        </form>
+      </div>
+      {% else %}
+      <div class="list-group-item text-secondary">
+        还没有 AI 连接。点下面那个 <strong>＋</strong> 配一个——AI 打标签 / 点评 / 分组提案都要用它；点标题栏那个 <strong>?</strong> 看「默认」是什么意思。
+      </div>
+      {% endfor %}
+    </div>
+    <div class="card-body">
+      <a class="btn btn-sm btn-primary"
+         href="/settings?tab=ai&edit=ai-new#ai"
+         data-edit-panel="ai-new" onclick="return __toggleSettingsEdit(this)"
+         title="配一个 AI 连接：provider、模型、API key">＋ 加一个连接</a>
+      {% set open_new = edit_panel == "ai-new" %}
+      <form method="post" action="/settings/ai-profiles/create"
+            class="settings-edit" id="ai-new"
+            {% if not open_new %}hidden{% endif %}>
+        <label class="settings-field-label muted" for="ai-provider-new">provider</label>
+        <select name="provider" id="ai-provider-new" class="form-select form-select-sm" aria-label="provider">
+          {% for provider in ai_providers %}
+            <option value="{{ provider }}">{{ provider }}</option>
+          {% endfor %}
+        </select>
+        <label class="settings-field-label muted" for="ai-name-new">连接名</label>
+        <input type="text" class="form-control form-control-sm" name="name" id="ai-name-new"
+               placeholder="随便起个名，比如「Deepseek」" aria-label="连接名" required>
+        <label class="settings-field-label muted" for="ai-model-new">模型</label>
+        <input type="text" class="form-control form-control-sm" name="model" id="ai-model-new"
+               placeholder="比如 gpt-4o-mini" aria-label="模型名" required>
+        <label class="settings-field-label muted" for="ai-key-new">API key</label>
+        <input type="password" class="form-control form-control-sm" name="api_key" id="ai-key-new"
+               autocomplete="new-password" placeholder="加密存库，页面上永远看不到"
+               aria-label="API key" required>
+        <label class="settings-field-label muted" for="ai-base-new">base_url（自建 / 代理端点才填）</label>
+        <input type="text" class="form-control form-control-sm" name="base_url" id="ai-base-new"
+               placeholder="留空 = 用官方默认端点" aria-label="base_url">
+        <div class="settings-edit-actions">
+          <button type="button" class="btn btn-sm btn-ghost-secondary ms-auto"
+                  onclick="__cancelSettingsEdit(this)"
+                  title="收起来，这次填的不保存">取消</button>
+          <button type="submit" class="btn btn-sm btn-primary">保存</button>
+        </div>
+      </form>
+    </div>
+  </div>

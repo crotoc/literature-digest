@@ -1,0 +1,689 @@
+{% extends "settings_layout.html" %}
+{#- 设置页 = 左边菜单 + 右边**当前这一个** tab（`?tab=<id>`）。服务端只查、只渲染当前 tab 的内容
+    （`page.py` 的 `_TAB_CONTEXTS`），每个 tab 一个文件在 `settings/tabs/`。加一个 tab：
+    `app/shell/settings_tabs.py` 加一行菜单、这里加一个同名文件、page.py 加一个取数函数。 -#}
+{% block banner %}
+  {#- 操作结果：有 `feedback_at`（= 卡片 id）就由 base.html 的脚本挪进那张卡片里、紧挨着功能；
+      没有（或找不到那张卡片）就留在这里的页面顶部。 -#}
+  {% if error or notice %}
+  <div class="ld-feedback" data-fresh {% if feedback_at %}data-ld-slot="{{ feedback_at }}"{% endif %}>
+    {% if error %}
+      <div class="alert alert-danger d-flex gap-2 mt-2 mb-2"><div class="flex-grow-1">{{ error }}</div><button type="button" class="btn-close" aria-label="关闭" onclick="this.closest('.ld-feedback').remove()"></button></div>
+    {% endif %}
+    {% if notice %}
+      <div class="alert alert-info d-flex gap-2 mt-2 mb-2"><div class="flex-grow-1">{{ notice }}</div><button type="button" class="btn-close" aria-label="关闭" onclick="this.closest('.ld-feedback').remove()"></button></div>
+    {% endif %}
+  </div>
+  {% endif %}
+
+  {#- 「去登录」走完之后的结论（通了/没通）从 JS 轮询里来，不是整页重定向，
+      所以用不了上面那条 `notice`——这是它的轮询版本：固定在页面最下面，
+      显示一会儿自己消失，成功失败都走这一条，不单独为失败再开一个地方。 -#}
+  <div id="ld-toast" class="d-none" role="status" aria-live="polite"
+       style="position:fixed;left:50%;bottom:20px;transform:translateX(-50%);
+              z-index:1050;padding:.5rem 1rem;border-radius:.375rem;color:#fff;
+              box-shadow:0 2px 8px rgba(0,0,0,.2);max-width:90vw;"></div>
+{% endblock %}
+
+{% block pane %}
+  {% include "settings/tabs/" ~ active_tab ~ ".html" %}
+{% endblock %}
+
+{% block body_end %}
+  <script>
+    // ── 提案卡片上的「取消」和「×」 ──────────────────────────────────────
+    //
+    // 两个都是**纯客户端**：提案不落库（只有「确认」会真的合并），所以"不要
+    // 这一条"和"关掉整张卡"就是把对应的 DOM 删掉，没有服务端动作，也不该有
+    // ——给它们各开一条路由等于让用户以为自己改了什么。
+    // `node` 可以是「取消」按钮，也可以是那一行的 <form> 本身
+    // （`__mergeOneProposal` 合并成功之后直接把表单传进来）。
+    function __dismissOneProposal(node) {
+      var form = node.closest('.ai-proposal-form');
+      if (!form) { return; }
+      var card = form.closest('.ai-proposal-list');
+      form.remove();
+      // 一条条取消到最后一条时，剩一张只有标题的空卡片很怪，整张收掉。
+      if (card && !card.querySelector('.ai-proposal-form')) { card.remove(); }
+    }
+
+    // ── 确认一条合并建议：只去掉那一条 ───────────────────────────────────
+    //
+    // 为什么要拦下来：提案**不落库**（features/tag_grouping 刻意的产品选择：
+    // 只提案，点「确认」才真改库），而「确认」原来是普通表单 POST + 303，
+    // 整页一刷新那份提案就没了——用户 2026-10-20："只点了一组，整个推荐都
+    // 关闭了，这是不对的。"
+    //
+    // 合并成功之后要换的只有标签池那一块（名字/篇数/颜色都变了）；剩下的几条
+    // 建议**不用重算**：提案之间是互斥的（服务端那个 claimed 集合保证一个标签
+    // 最多被一组占用），所以合掉一组不会让别的组失效。
+    // 真正发请求、换标签池、挪掉这一行的那部分——抽成**返回 promise** 的版本，
+    // 这样批量确认（见下面 `__batchConfirmProposals`）才能等一条做完再做下一条。
+    // `__mergeOneProposal` 是喂给 `onsubmit` 的同步外壳：inline 事件属性只认
+    // 严格等于 `false` 才会取消默认提交，promise 对象做不到这件事，所以两个
+    // 不能合成一个。
+    // `skipRender`：批量确认连续点几十条时用——每条本来都要让服务端重渲染
+    // 一次整个标签池（几百个标签，实测单条 ~0.45-0.5s），批量二三十条时
+    // 这笔钱重复付了二三十遍，而中间那些渲染结果刚显示出来就被下一条盖掉，
+    // 没人看得到，是 2026-12-04 用户反馈"确认的过程有点延迟"的真正原因。
+    // 批量循环（`__batchConfirmProposals`）对中间那些条目传 `true`：后端
+    // 照常把那条操作提交掉，只是跳过渲染直接回空响应；最后一条照常不传，
+    // 换回最新的标签池。单条手动点"确认"不受影响，还是立刻看到结果。
+    function __submitProposalForm(form, skipRender) {
+      var pool = document.getElementById('tag-pool');
+      if (!pool || !window.fetch) { return Promise.resolve(); }
+      var button = form.querySelector('button[type="submit"]');
+      if (button) { button.disabled = true; }
+
+      var body = new FormData(form);
+      body.set('fragment', 'true');
+      // 换回来的标签池要和现在看着的是同一段（搜索词、显示行数）
+      body.set('tag_q', pool.dataset.tagQ || '');
+      body.set('tags_shown', pool.dataset.tagsShown || '50');
+      if (skipRender) { body.set('skip_render', 'true'); }
+      return fetch(form.action, { method: 'POST', body: body, credentials: 'same-origin' })
+        .then(function (r) {
+          return r.text().then(function (text) {
+            if (!r.ok) { throw new Error(text || '操作没成功'); }
+            return text;
+          });
+        })
+        .then(function (html) {
+          if (!skipRender) {
+            var freshPool = document.getElementById('tag-pool');
+            if (freshPool) { freshPool.outerHTML = html; }   // 标签池换成操作后的样子
+          }
+          __dismissOneProposal(form.querySelector('.ai-proposal-cancel') || form);
+        })
+        .catch(function (err) {
+          // 失败就把这一行留着（用户可以改个名字再试，或者批量确认接着做
+          // 下一条），错误写在行内——页面顶部那条全局横幅在这儿滚不到。
+          var note = form.querySelector('.ai-proposal-error');
+          if (!note) {
+            note = document.createElement('span');
+            note.className = 'ai-proposal-error muted';
+            form.appendChild(note);
+          }
+          note.textContent = String(err && err.message ? err.message : err);
+          if (button) { button.disabled = false; }
+          // 不往外 re-throw：批量确认靠这个 promise 总是 resolve 来判断
+          // "这一条处理完了，继续下一条"，一条失败不该卡住整批。
+        });
+    }
+
+    function __mergeOneProposal(form) {
+      var pool = document.getElementById('tag-pool');
+      if (!pool || !window.fetch) { return true; }   // 没 JS/没这块 → 整页提交
+      __submitProposalForm(form);
+      return false;
+    }
+
+    function __dismissProposals(btn) {
+      var card = btn.closest('.ai-proposal-list');
+      if (card) { card.remove(); }
+    }
+
+    // ── 批量确认：勾选任意几条，一次性按顺序替用户点那几条各自的「确认」 ──
+    //
+    // 2026-12-04：提案一次几十条，一条条点"确认"太慢。`.proposal-select`
+    // 复选框和批量按钮都是**纯前端**——没有新的后端接口，就是循环复用每条
+    // 自己那个 `<form>`/`action`，和手动一条条点效果完全一样，只是省了手。
+    //
+    // **按顺序一条等一条做**，不并发：`__submitProposalForm` 每次调用都在
+    // 当时那一刻重新 `getElementById('tag-pool')`，只要上一条的 DOM 替换
+    // 已经做完，下一条拿到的就是最新的那个节点；并发发的话谁先谁后替换
+    // `#tag-pool` 就说不准了，萝卜青菜挑一个说不清楚的賭不值得。
+    function __selectAllProposals(btn, checked) {
+      var group = btn.closest('.proposal-batch-group');
+      if (!group) { return; }
+      group.querySelectorAll('.proposal-select').forEach(function (cb) { cb.checked = checked; });
+    }
+
+    function __batchConfirmProposals(btn) {
+      var group = btn.closest('.proposal-batch-group');
+      if (!group) { return; }
+      var forms = Array.prototype.map.call(
+        group.querySelectorAll('.proposal-select:checked'),
+        function (cb) { return cb.closest('.ai-proposal-form'); }
+      ).filter(Boolean);
+      if (!forms.length) { return; }
+      btn.disabled = true;
+      var i = 0;
+      function next() {
+        if (i >= forms.length) { btn.disabled = false; return; }
+        var form = forms[i++];
+        var isLast = i >= forms.length;   // 只有最后一条才真的渲染标签池
+        __submitProposalForm(form, !isLast).then(next);
+      }
+      next();
+    }
+
+    // 批量取消：纯前端，不发请求——跟单条"取消"一样，提案不落库，勾掉的
+    // 这些只是从列表里去掉，什么都不改。
+    function __batchDismissProposals(btn) {
+      var group = btn.closest('.proposal-batch-group');
+      if (!group) { return; }
+      var forms = Array.prototype.map.call(
+        group.querySelectorAll('.proposal-select:checked'),
+        function (cb) { return cb.closest('.ai-proposal-form'); }
+      ).filter(Boolean);
+      forms.forEach(__dismissOneProposal);
+    }
+
+    // ── AI 标签提案：只换结果那一块 ──────────────────────────────────────
+    //
+    // 这一下要调 LLM，几秒到几十秒。原来是整页重渲染，渲染完还把人弹回页面
+    // 顶部（标签卡片在中间）。现在只换 `#tag-proposals` 的 outerHTML。
+    //
+    // **等待状态必须有**：一个点下去几十秒没动静的按钮，用户会以为它坏了，
+    // 然后再点一次 —— 那就是又一次 LLM 调用（花钱的）。所以按钮先禁掉。
+    function __proposeTags(form, label, slotId) {
+      var slot = document.getElementById(slotId || 'tag-proposals');
+      if (!slot || !window.fetch) { return true; }   // 没 JS/没这块 → 让它整页提交
+      var button = form.querySelector('button[type="submit"]');
+      if (button) { button.disabled = true; }
+      slot.innerHTML = '<p class="muted mt-2 mb-0">正在问 AI（' + label + '）…</p>';
+
+      var body = new FormData(form);
+      body.set('fragment', 'true');
+      fetch(form.action, { method: 'POST', body: body, credentials: 'same-origin' })
+        .then(function (r) { return r.text(); })
+        .then(function (html) { slot.outerHTML = html; })
+        .catch(function () {
+          slot.innerHTML = '<div class="alert alert-danger mt-2 mb-0">没问到，网络或者服务端出问题了</div>';
+        })
+        .finally(function () { if (button) { button.disabled = false; } });
+      return false;   // 拦住表单自己的整页提交
+    }
+
+    // ── AI 提案跑完了没：接住全局那套 `/activity` 轮询 ───────────────────
+    //
+    // `__proposeTags` 现在只排队（见 `app/pages/settings/page.py` 的
+    // `_enqueue_tag_proposal`），拿到的第一份 HTML 是"正在后台算"那个占位
+    // （`_tag_proposal_pending.html`），**不是**最终结果——提示词是整个
+    // 标签池，几十秒到接近两分钟才有答案，不能让这一次 HTTP 请求攥着等
+    // 那么久。真正的"跑完了"由 `base.html` 里那套通用轮询
+    // （`GET /activity`，看 `tag_grouping_propose` 这个 kind 有没有任务
+    // 从活跃变不活跃）发现，发现了就调这个全局钩子——和文献库页用同一套
+    // 机制（那边挂在 `library/index.html`），这里是设置页自己的实现。
+    //
+    // 轮询只说"这个 kind 刚有动静"，不说是哪一条 job，所以这里反过来扫
+    // 页面上所有带 `data-pending-job-id` 的占位，各自去问一遍结果——问到
+    // 还没跑完的就原样换回占位（幂等，等下一轮轮询再问），不会出错。
+    //
+    // **页面刚加载时也要跑一次**（不只是等轮询信号）：`recent_propose_job_ids`
+    // （`app/pages/settings/page.py`）会把这个库最近一次每种提案的 job id
+    // 整页渲染时原样标成"待解析"——不管它其实是还在跑还是早就跑完了。
+    // 不在加载时主动问一次的话，一条其实已经跑完的 job 会一直显示"正在
+    // 后台算"，等到用户凑巧在这条 job 跑完**之后**又触发一次 `/activity`
+    // 轮询才会被动发现，期间看起来就是"提交了却看不到结果"——而这正是
+    // 这个函数要堵上的那个洞。
+    function __resolvePendingProposals() {
+      document.querySelectorAll('[data-pending-job-id]').forEach(function (el) {
+        var jobId = el.dataset.pendingJobId;
+        fetch('/settings/tags/propose-result/' + jobId, { credentials: 'same-origin' })
+          .then(function (r) { return r.text(); })
+          .then(function (html) { el.outerHTML = html; })
+          .catch(function () {});
+      });
+    }
+    window.__onBackgroundWorkDone = function (kinds) {
+      if (kinds.indexOf('tag_grouping_propose') === -1) { return; }
+      __resolvePendingProposals();
+    };
+    __resolvePendingProposals();
+
+    // ── 「用 AI 写要求」：把描述编译成要求，填进框里但**不保存** ─────────
+    //
+    // 为什么不整页重渲染（两个 AI 标签提案按钮是那么做的）：要换的只是一个
+    // textarea 的内容，而这一行里还有用户没保存的改动（名字、顺序、描述），
+    // 整块换掉会把它们冲掉。所以这里只回一小段 JSON，填框，别的都不动。
+    //
+    // 没有 JS 的时候这个按钮是 type="button"、点了没反应——但那一行的「保存」
+    // 照旧能用，而且服务端那条路由（不带 fragment）会整页重渲染并把编译结果
+    // 填进框里。渐进增强的那条路在服务端，不在这儿。
+    // ── 卡片标题栏那个 `?` ───────────────────────────────────────────────
+    //
+    // 用户 2026-10-20 要的："把那些设置里面的说明都用一个 ? 放到对应的位置，
+    // 鼠标点击出现，鼠标再点击任意位置就消失。"
+    //
+    // 两个监听，和文献库页那组工具栏下拉是同一套（照抄它的理由，不是巧合：
+    // 那边踩过的坑在这边一样会踩）：
+    //   1) `toggle` **必须用捕获阶段**——这个事件不冒泡，不加 true 收不到。
+    //      一个气泡打开时把别的全关掉。
+    //   2) 点击目标不在任何气泡里 → 全关（点外面收起）。
+    document.addEventListener('toggle', function (evt) {
+      var node = evt.target;
+      if (!node.classList || !node.classList.contains('help-pop') || !node.open) { return; }
+      document.querySelectorAll('.help-pop[open]').forEach(function (other) {
+        if (other !== node) { other.open = false; }
+      });
+    }, true);
+
+    document.addEventListener('click', function (evt) {
+      if (evt.target.closest && evt.target.closest('.help-pop')) { return; }
+      document.querySelectorAll('.help-pop[open]').forEach(function (pop) { pop.open = false; });
+    });
+
+    // ── 标签库标题栏那几个下拉（批量 / 三个 AI 提案）互斥 ────────────────
+    //
+    // 抄 `app/pages/library/templates/library/index.html` 的
+    // `TOOLBAR_DROPDOWN_SELECTOR` 那套（同一个坑：`toggle` 不冒泡，必须
+    // 用捕获阶段），范围缩小成这页实际有的 `.dropdown-toolbar`。
+    //
+    // **收起不等于清空**：开一个新的会把其它已开的收起，但那只是 `<details>`
+    // 的 `open` 属性变了，槏位里的提案结果（进行中/已出结果）原样留在 DOM
+    // 里——下次点开那个下拉还在，不会因为被别的下拉顶掉就丢。用户 2026-12-03：
+    // "我有可能同时跑，这样的话我可以在三个窗口之间切换……直到我点击关闭，
+    // 才会把那次的结果给清掉。"
+    var TAG_PROPOSAL_DROPDOWN_SELECTOR = '.dropdown-toolbar';
+    document.addEventListener('toggle', function (evt) {
+      var node = evt.target;
+      if (!node.matches || !node.matches(TAG_PROPOSAL_DROPDOWN_SELECTOR) || !node.open) { return; }
+      document.querySelectorAll(TAG_PROPOSAL_DROPDOWN_SELECTOR).forEach(function (other) {
+        if (other !== node) { other.open = false; }
+      });
+    }, true);
+
+    document.addEventListener('click', function (evt) {
+      // ★ 用 `composedPath()`，不用 `evt.target.closest(...)`：点"取消"那一下，
+      // `__dismissOneProposal` 在同一次点击的处理过程中就把那个按钮所在的
+      // `<form>` 从 DOM 里摘掉了（`form.remove()`），等事件冒泡到这里
+      // `evt.target` 早就没有父节点链了，`.closest()` 找不到任何祖先，
+      // 于是误判成"点在下拉外面"，把用户正在操作的那个下拉也收起来——
+      // 2026-12-04 用户反馈"点单条取消会顺带关闭下拉"就是这个。
+      // `composedPath()` 记录的是**派发那一刻**的路径，不随后续 DOM 变动改变，
+      // 不管点击目标是不是在处理过程中被挪走，这里拿到的都是点击发生时
+      // 真正的祖先链。
+      var path = evt.composedPath ? evt.composedPath() : [evt.target];
+      var insideDropdown = path.some(function (node) {
+        return node.matches && node.matches(TAG_PROPOSAL_DROPDOWN_SELECTOR);
+      });
+      if (insideDropdown) { return; }
+      document.querySelectorAll(TAG_PROPOSAL_DROPDOWN_SELECTOR + '[open]').forEach(function (details) {
+        details.open = false;
+      });
+    });
+
+    // ── 列表行上那几个"标签页"图标（设置页公共件，§39.D1）──────────────
+    //
+    // **每一张列表式的设置卡片共用这两个函数**（AI 点评模板的 描述/要求、
+    // 扩展令牌的 🔑，以后别的卡片同理）。它们只认 `.settings-panel` /
+    // `.settings-mark-icon` 这两个类和 `data-panel`，不认识任何一张卡片的业务
+    // ——所以加一张卡片不用在这里加代码。
+    //
+    // 和文献卡片的 `__showWorkPanel` / `__toggleWorkPanel` 是**同一套**（那边的
+    // 注释在 library/index.html）：点一个展开一块、再点收起、点第二个第一块自动
+    // 关掉，而**互斥只在同一行内**——别的行各开各的。
+    // 没有复用那两个函数：它们在另一个 page 的模板里，而跨 page 复用模板 JS 没有
+    // 任何通路（CSS 是全局的，JS 不是）。所以这里是第二份实现，改一边记得看另一边。
+    function __showSettingsPanel(row, name) {
+      row.querySelectorAll('.settings-panel').forEach(function (panel) {
+        panel.hidden = panel.dataset.panel !== name;
+      });
+      row.querySelectorAll('.settings-mark-icon').forEach(function (icon) {
+        icon.classList.toggle('active', icon.dataset.panel === name);
+      });
+    }
+
+    function __toggleSettingsPanel(btn) {
+      var row = btn.closest('.list-group-item');
+      if (!row) { return; }
+      var name = btn.dataset.panel;
+      var panel = row.querySelector('.settings-panel[data-panel="' + name + '"]');
+      __showSettingsPanel(row, panel && panel.hidden ? name : null);
+    }
+
+    // ── 行内编辑面板（设置页公共件，§39.D5）──────────────────────────────
+    //
+    // 「编辑」和「＋ …」都是指向 `?edit=<面板id>` 的**链接**，这个函数是它们
+    // 的就地版本：展开那一块、`return false` 拦掉跳转。没有 JS 的时候 onclick
+    // 压根不跑，链接照常走——整页回来、那一块是开着的。
+    //
+    // **要开哪一块由 `data-edit-panel` 说，这个函数不拼 id**：所以每张卡片各用
+    // 自己的前缀（`tpl-edit-<id>` / `tok-new` / …），而这里一份实现通吃。
+    //
+    // 一次只开一块：同时摊开好几个又回到"看起来很累"那个状态，而且服务端那个
+    // `?edit=` 本来也只表达得了一块。
+    function __toggleSettingsEdit(link) {
+      var panel = document.getElementById(link.dataset.editPanel || '');
+      // 找不到就放行给那条链接——整页回来一样能开，别把用户卡在"点了没反应"。
+      if (!panel) { return true; }
+      var opening = panel.hidden;
+      document.querySelectorAll('.settings-edit').forEach(function (other) {
+        if (other !== panel) { other.hidden = true; }
+      });
+      panel.hidden = !opening;
+      if (opening) {
+        var name = panel.querySelector('input[name="name"]');
+        if (name) { name.focus(); }
+      }
+      return false;
+    }
+
+    // 取消 = 收起来 **并且把这次的改动丢掉**。不 reset 的话下次点开看到的是
+    // 上次没保存的半成品，而用户以为那就是存着的内容。
+    function __cancelSettingsEdit(btn) {
+      var panel = btn.closest('.settings-edit');
+      if (!panel) { return; }
+      panel.reset();
+      var note = panel.querySelector('.settings-edit-note');
+      if (note) { note.textContent = ''; }
+      panel.hidden = true;
+    }
+
+    // 手改了要求 → 忘掉"这是 AI 从哪句描述写的"。
+    // 不清的话，改完存下来页面还会挂着「✨ AI 生成」的徽标——那就是在说瞎话。
+    function __forgetAiSource(textarea) {
+      var id = textarea.dataset.instructionFor;
+      var src = document.getElementById('tpl-src-' + id);
+      if (src) { src.value = ''; }
+    }
+
+    function __compileTemplate(btn) {
+      var id = btn.dataset.templateId;
+      var desc = document.getElementById('tpl-desc-' + id);
+      var inst = document.getElementById('tpl-inst-' + id);
+      var src = document.getElementById('tpl-src-' + id);
+      var note = btn.parentElement.querySelector('.settings-edit-note');
+      if (!desc || !inst) { return; }
+      if (!desc.value.trim()) {
+        if (note) { note.textContent = '先用自己的话写一句想要什么样的点评'; }
+        desc.focus();
+        return;
+      }
+      var form = btn.closest('form');
+      var nameInput = form ? form.querySelector('input[name="name"]') : null;
+
+      btn.disabled = true;
+      if (note) { note.textContent = '正在问 AI…'; }
+
+      var body = new URLSearchParams();
+      body.set('template_id', id);
+      body.set('name', nameInput ? nameInput.value : '');
+      body.set('description', desc.value);
+      body.set('fragment', 'true');
+      fetch('/settings/ai-review-templates/compile', {
+        method: 'POST', body: body, credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' }
+      })
+        .then(function (r) { return r.json(); })
+        .then(function (data) {
+          if (data.instruction) {
+            inst.value = data.instruction;
+            // 记下这段要求是从**刚才发出去的那句描述**编译来的。存下来之后
+            // 行上那个 ✨ 徽标才有依据；描述以后再改，徽标会变成「描述改过了」。
+            if (src) { src.value = desc.value; }
+            // 已经有要求了，按钮的说法该变成"重新生成"（描述改了就会再点一次）。
+            btn.textContent = '✨ 重新生成要求';
+            if (note) { note.textContent = 'AI 写好了——看一眼，改也行，然后点保存'; }
+          } else if (note) {
+            note.textContent = data.error || '没写出来，再点一次';
+          }
+        })
+        .catch(function () {
+          if (note) { note.textContent = '没问到，网络或者服务端出问题了'; }
+        })
+        .finally(function () { btn.disabled = false; });
+    }
+
+    // AI 标签模板版的上面那两个函数——逻辑一样，字段前缀（ttpl-）和 endpoint
+    // 不同。两份各自维护，不提炼成共享函数（理由见 index.html 里那张卡片的
+    // 模板注释）。
+    function __forgetAiTagSource(textarea) {
+      var id = textarea.dataset.instructionFor;
+      var src = document.getElementById('ttpl-src-' + id);
+      if (src) { src.value = ''; }
+    }
+
+    function __compileTagTemplate(btn) {
+      var id = btn.dataset.templateId;
+      var desc = document.getElementById('ttpl-desc-' + id);
+      var inst = document.getElementById('ttpl-inst-' + id);
+      var src = document.getElementById('ttpl-src-' + id);
+      var note = btn.parentElement.querySelector('.settings-edit-note');
+      if (!desc || !inst) { return; }
+      if (!desc.value.trim()) {
+        if (note) { note.textContent = '先用自己的话写一句想按什么角度打标签'; }
+        desc.focus();
+        return;
+      }
+      var form = btn.closest('form');
+      var nameInput = form ? form.querySelector('input[name="name"]') : null;
+
+      btn.disabled = true;
+      if (note) { note.textContent = '正在问 AI…'; }
+
+      var body = new URLSearchParams();
+      body.set('template_id', id);
+      body.set('name', nameInput ? nameInput.value : '');
+      body.set('description', desc.value);
+      body.set('fragment', 'true');
+      fetch('/settings/ai-tag-templates/compile', {
+        method: 'POST', body: body, credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' }
+      })
+        .then(function (r) { return r.json(); })
+        .then(function (data) {
+          if (data.instruction) {
+            inst.value = data.instruction;
+            if (src) { src.value = desc.value; }
+            btn.textContent = '✨ 重新生成要求';
+            if (note) { note.textContent = 'AI 写好了——看一眼，改也行，然后点保存'; }
+          } else if (note) {
+            note.textContent = data.error || '没写出来，再点一次';
+          }
+        })
+        .catch(function () {
+          if (note) { note.textContent = '没问到，网络或者服务端出问题了'; }
+        })
+        .finally(function () { btn.disabled = false; });
+    }
+
+    // ── 日志：展开才加载 ──────────────────────────────────────────────────
+    //
+    // 服务端那边整页上下文已经不读日志文件了（见 page.py 里 `_logs_tab`
+    // 的那段注释），所以这几行不是"优化加载体验"，而是日志条目**唯一**的来源。
+    function __logFilterParams() {
+      var params = new URLSearchParams();
+      var level = document.getElementById('log-min-level');
+      var search = document.getElementById('log-search');
+      if (level && level.value) { params.set('log_min_level', level.value); }
+      if (search && search.value) { params.set('log_search', search.value); }
+      return params;
+    }
+
+    function __loadLogEntries() {
+      var body = document.getElementById('log-entries-body');
+      if (!body) { return; }
+      // 筛选时也会走到这里，所以先打开那个 <details>——不然用户按了回车
+      // 却什么都看不到。
+      var details = body.closest('details');
+      if (details && !details.open) { details.open = true; }
+      body.innerHTML = '<p class="muted mb-0">加载中…</p>';
+      fetch('/settings/logs/fragment?' + __logFilterParams().toString(), { credentials: 'same-origin' })
+        .then(function (r) { return r.text(); })
+        .then(function (html) { body.innerHTML = html; })
+        .catch(function () { body.innerHTML = '<p class="muted mb-0">加载失败</p>'; });
+    }
+
+    // 只在**展开**那一下拉；收起不拉，也不清空（再展开时直接看到上次那批，
+    // 要刷新就点「筛选」）。`toggle` 事件不冒泡，所以这是内联的 ontoggle，
+    // 不是全局监听。
+    function __onLogsToggle(details) {
+      if (details.open && !details.dataset.loaded) {
+        details.dataset.loaded = '1';
+        __loadLogEntries();
+      }
+    }
+
+    // 导出按当前这两个输入框拼 URL。原来它是一个 <a href>，服务端把筛选条件
+    // 渲染进去——现在筛选条件只在浏览器这边，服务端不知道。
+    function __exportLog() {
+      window.location.href = '/settings/logs/export?' + __logFilterParams().toString();
+    }
+
+    // 从机构清单里挑一所：**只把名字和地址填进框里，不提交任何东西**。
+    // 清单会过期、学校也会换入口，所以它只是个省打字的入口——真正说话的是
+    // 用户存下来的那条地址，所以还得他自己点「保存」。
+    function __pickInstitution(btn) {
+      var panel = btn.closest('.settings-edit');
+      if (!panel) { return; }
+      var name = panel.querySelector('input[name="name"]');
+      var template = panel.querySelector('input[name="template"]');
+      if (template) { template.value = btn.dataset.template || ''; }
+      if (name) { name.value = btn.dataset.name || ''; }
+      var slot = panel.querySelector('[data-picks-slot]');
+      if (slot) {
+        // textContent 不是 innerHTML：学校名字是数据，不是标记。
+        slot.innerHTML = '';
+        var note = document.createElement('span');
+        note.className = 'muted';
+        note.style.fontSize = '.85rem';
+        note.textContent = '挑了「' + (btn.dataset.name || '') + '」——填进下面两个框了，还要点「保存」';
+        slot.appendChild(note);
+      }
+    }
+
+    // 搜机构清单。**按需拉**：1002 条、86 KB，铺进每一次 /settings 就是
+    // §33.6 那个"为没人看的东西付费"的原样重犯。
+    function __searchInstitutions(input) {
+      var panel = input.closest('.settings-edit');
+      var slot = panel ? panel.querySelector('[data-picks-slot]') : null;
+      if (!slot) { return; }
+      // 打字很快，不防抖的话一个词能打出七八个请求。
+      if (input.__pickTimer) { clearTimeout(input.__pickTimer); }
+      input.__pickTimer = setTimeout(function () {
+        fetch('/settings/proxies/search?q=' + encodeURIComponent(input.value.trim()), {
+          headers: { 'Accept': 'text/html' },
+          credentials: 'same-origin',
+        })
+          .then(function (r) { return r.ok ? r.text() : null; })
+          .then(function (html) { if (html !== null) { slot.innerHTML = html; } })
+          .catch(function () { /* 拉不到就把原来那句留着，用户照样能自己填 */ });
+      }, 200);
+    }
+
+    // 叫醒扩展已经由 base.html 的全站 fetch 拦截层统一处理（任何 POST 成功
+    // 之后自动喊一声），这里不用再各自调一次。
+
+    // 「测一下」：**只发命令，不刷新整页**，和文献库卡片上那个「在线查找 PDF」
+    // 一模一样的做法（用户要求："点测试的时候应该是像之前下载的流程一样，不弹出
+    // 窗口，确认了成功就好"）。
+    //
+    // 为什么需要轮询：测试是交给**浏览器扩展**去跑的（代理的登录状态只在用户自己
+    // 的 profile 里，服务端连不了），它下一轮唤醒才会去连、几秒到半分钟才有结果。
+    // 不轮询的话用户点完只能自己一遍遍刷新页面。
+    (function () {
+      var form = document.getElementById('proxy-test-form');
+      var slot = document.getElementById('proxy-test-status');
+      if (!form || !slot) { return; }
+
+      function show(text, bad) {
+        slot.textContent = text;
+        slot.classList.toggle('proxy-test-bad', !!bad);
+      }
+
+      // 一直问到"不在测了"为止。封顶 30 次 × 3 秒 = 90 秒：扩展最慢 30 秒一轮，
+      // 再加上连一次代理的时间，90 秒还没有结果就是真出问题了，别无限问下去。
+      var tries = 0;
+      function poll() {
+        if (tries++ > 30) { show('测了很久没有结果，刷新这一页再看看', true); return; }
+        fetch('/settings/proxies/status', { headers: { 'Accept': 'application/json' } })
+          .then(function (r) { return r.ok ? r.json() : null; })
+          .then(function (d) {
+            if (!d) { return; }
+            if (d.running) { setTimeout(poll, 3000); return; }
+            show(d.label, !d.ok);
+          })
+          .catch(function () { setTimeout(poll, 3000); });
+      }
+
+      form.addEventListener('submit', function (evt) {
+        evt.preventDefault();
+        show('正在测…', false);
+        fetch(form.action, {
+          method: 'POST',
+          body: new FormData(form),
+          redirect: 'manual',
+          credentials: 'same-origin',
+        })
+          .catch(function () { /* 失败了轮询也会把真实状态拿回来 */ });
+        tries = 0;
+        setTimeout(poll, 1500);
+      });
+    })();
+
+    // 「去登录」：和上面「测一下」同一套写法（同一条命令循环，`start_proxy_login`
+    // 的 docstring 说明了两者只在"开隐形标签页还是真标签页"这一点上分叉）。
+    //
+    // 登完之后的结论（通没通）**不在 login-status 这条里**——`_finish_proxy_test`
+    // 两边写的是同一个住处，所以登录 job 一结束就直接去刷 `#proxy-test-status`
+    // 拿那句话，不用这里再编一份。
+    (function () {
+      var form = document.getElementById('proxy-login-form');
+      var slot = document.getElementById('proxy-login-status');
+      var testSlot = document.getElementById('proxy-test-status');
+      if (!form || !slot) { return; }
+
+      // 页面最下面那个会自己消失的提示条——登录走完，不管通没通都走这一条
+      // （用户要求："无论成功失败，都放一段时间消失就好了"），不单独为失败
+      // 再开一个地方。
+      function toast(text, bad) {
+        var el = document.getElementById('ld-toast');
+        if (!el) { return; }
+        el.textContent = text;
+        el.style.background = bad ? '#d63939' : '#2fb344';
+        el.classList.remove('d-none');
+        clearTimeout(el.__hideTimer);
+        el.__hideTimer = setTimeout(function () { el.classList.add('d-none'); }, 6000);
+      }
+
+      function refreshTestLabel() {
+        fetch('/settings/proxies/status', { headers: { 'Accept': 'application/json' } })
+          .then(function (r) { return r.ok ? r.json() : null; })
+          .then(function (d) {
+            if (!d) { return; }
+            if (testSlot) {
+              testSlot.textContent = d.label;
+              testSlot.classList.toggle('proxy-test-bad', !!(d.tested_at && !d.ok));
+            }
+            toast(d.label, !d.ok);
+          })
+          .catch(function () { /* 下一次「测一下」自己会刷新 */ });
+      }
+
+      // 封顶 100 次 × 3 秒 = 5 分钟：和 `start_proxy_login` 给的耐心钟
+      // （`PATIENCE_FOR_HUMAN_SECONDS`）对得上，等人走 SSO 本来就比"测一下"
+      // 悄悄连一次慢得多，不能照抄那条 30 次的封顶。
+      var tries = 0;
+      function poll() {
+        if (tries++ > 100) { slot.textContent = '等太久了，刷新这一页再看看'; return; }
+        fetch('/settings/proxies/login-status', { headers: { 'Accept': 'application/json' } })
+          .then(function (r) { return r.ok ? r.json() : null; })
+          .then(function (d) {
+            if (!d) { return; }
+            if (d.running) { setTimeout(poll, 3000); return; }
+            slot.textContent = '';
+            refreshTestLabel();
+          })
+          .catch(function () { setTimeout(poll, 3000); });
+      }
+
+      form.addEventListener('submit', function (evt) {
+        evt.preventDefault();
+        slot.textContent = '正在等你登录…';
+        fetch(form.action, {
+          method: 'POST',
+          body: new FormData(form),
+          redirect: 'manual',
+          credentials: 'same-origin',
+        })
+          .catch(function () { /* 失败了轮询也会把真实状态拿回来 */ });
+        tries = 0;
+        setTimeout(poll, 1500);
+      });
+    })();
+  </script>
+{% endblock %}
+

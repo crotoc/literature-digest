@@ -1,0 +1,714 @@
+{% extends "base.html" %}
+{% block title %}AI 控制 · ScholarMind{% endblock %}
+{% block container_class %}container-wide{% endblock %}
+{% block head_extra %}
+<style>
+  .aic { display: flex; gap: 1rem; height: calc(100vh - 150px); min-height: 420px; }
+  .aic-side { width: 240px; flex: none; display: flex; flex-direction: column; min-height: 0; }
+  .aic-side input { margin-bottom: .4rem; }
+  .aic-tabs { flex: 1; min-height: 0; overflow-y: auto; }
+  .aic-tab { display: flex; align-items: center; justify-content: space-between; gap: .25rem;
+             padding: .45rem .6rem; border-radius: .4rem; text-decoration: none; color: inherit; }
+  .aic-tab:hover { background: rgba(0,0,0,.05); }
+  .aic-tab.active { background: rgba(32,107,196,.12); font-weight: 600; }
+  .aic-tab.closed { opacity: .6; }
+  .aic-tab .name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .aic-tab .del { flex: none; border: 0; background: none; color: inherit; opacity: 0; padding: 0 .25rem; cursor: pointer; }
+  .aic-tab:hover .del, .aic-tab.active .del { opacity: .55; }
+  .aic-tab .del:hover { opacity: 1; }
+  .aic-tab .tag { flex: none; font-size: .7rem; opacity: .6; }
+  .aic-empty { padding: .5rem .6rem; font-size: .85rem; opacity: .6; }
+  .aic-roombar { display: flex; gap: .4rem; justify-content: flex-end; align-items: center; margin-bottom: .4rem; }
+  .aic-roombar[hidden] { display: none; }
+  .aic-roombar .title { min-width: 0; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .aic-roombar .note { flex: none; font-size: .85rem; opacity: .7; }
+  .aic-more { position: relative; }
+  .aic-more > summary { list-style: none; cursor: pointer; }
+  .aic-more > summary::-webkit-details-marker { display: none; }
+  .aic-menu { position: absolute; right: 0; top: 100%; z-index: 20; margin-top: .2rem; min-width: 11rem;
+              background: var(--tblr-body-bg, #fff); border: 1px solid rgba(128,128,128,.35); border-radius: .4rem;
+              box-shadow: 0 4px 12px rgba(0,0,0,.15); }
+  .aic-menu button { display: block; width: 100%; text-align: left; border: 0; background: none; color: #d63939;
+                     padding: .45rem .7rem; cursor: pointer; }
+  .aic-menu button:hover { background: rgba(214,57,57,.1); }
+  .aic-dot { flex: none; width: .55rem; height: .55rem; border-radius: 50%; background: #d63939; }
+  .aic-think { flex: none; font-size: .7rem; font-weight: 400; font-style: italic; opacity: .65; }
+  .aic-msg.pending { opacity: .6; }
+  .aic-paper, .aic-frames { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  .aic-frames iframe { flex: 1; width: 100%; border: 1px solid rgba(128,128,128,.3); border-radius: .5rem; }
+  .aic-actions { margin-bottom: .4rem; }
+  .aic-actions .aic-log { max-height: 30vh; }
+  .aic-log.paper > :not(.keep) { display: none !important; }
+  .aic-paper[hidden], .aic-logs[hidden], .aic-form[hidden], .aic-frames iframe[hidden] { display: none; }
+  .aic-main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  .aic-logs { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  .aic-log[hidden] { display: none; }
+  .aic-log { flex: 1; overflow-y: auto; padding: .5rem; border: 1px solid rgba(0,0,0,.12); border-radius: .5rem; }
+  .aic-msg { margin: .4rem 0; display: flex; flex-direction: column; }
+  .aic-msg.in { align-items: flex-end; }
+  .aic-bubble { max-width: 85%; padding: .5rem .75rem; border-radius: .6rem; white-space: pre-wrap;
+                word-break: break-word; background: rgba(0,0,0,.06); }
+  .aic-msg.in .aic-bubble { background: rgba(32,107,196,.14); }
+  .aic-btns { margin-top: .35rem; display: flex; gap: .4rem; flex-wrap: wrap; }
+  .aic-form { display: flex; gap: .5rem; margin-top: .6rem; }
+  .aic-form textarea { flex: 1; resize: none; }
+  .aic-from { font-size: .72rem; opacity: .55; margin-bottom: .1rem; }
+  .aic-hint { font-size: .85rem; opacity: .7; margin: .4rem 0 0; }
+  .aic-typing { opacity: .6; font-style: italic; margin: .4rem .2rem; }
+  .aic-main { position: relative; }
+  .aic-bar { display: flex; justify-content: flex-end; margin-bottom: .4rem; }
+  .aic-panel { position: absolute; inset: 0; z-index: 5; display: flex; flex-direction: column; gap: .5rem;
+               padding: .6rem; background: var(--tblr-body-bg, #fff); border: 1px solid rgba(128,128,128,.3);
+               border-radius: .5rem; }
+  .aic-view { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: .5rem; }
+  .aic-panel[hidden], .aic-view[hidden] { display: none; }
+  .aic-row { display: flex; align-items: center; gap: .5rem; }
+  .aic-scroll { flex: 1; overflow-y: auto; }
+  .aic-seg { display: block; width: 100%; text-align: left; border: 0; border-bottom: 1px solid rgba(128,128,128,.2);
+             background: none; color: inherit; padding: .5rem .3rem; cursor: pointer; }
+  .aic-seg:hover { background: rgba(128,128,128,.1); }
+  .aic-seg div { word-break: break-word; }
+</style>
+{% endblock %}
+{% block content %}
+<div class="aic" id="aic" data-room="{{ room_id }}">
+  <div class="aic-side">
+    <input class="form-control form-control-sm" type="search" id="aic-rs" maxlength="200"
+           placeholder="搜会话（标题和聊天内容，含已关闭的）" autocomplete="off">
+    <nav class="aic-tabs" id="aic-tabs"></nav>
+  </div>
+  <section class="aic-main">
+    {# 关闭 = 从列表收起（记录保留）；删除 = 连记录一起删，二次确认 #}
+    <div class="aic-roombar" id="aic-roombar" hidden>
+      <strong class="title" id="aic-roomtitle"></strong>
+      <span class="note" id="aic-roomnote"></span>
+      <button class="btn btn-sm btn-outline-primary" type="button" id="aic-reopen" hidden>重新打开</button>
+      <button class="btn btn-sm btn-outline-secondary" type="button" id="aic-end" hidden>结束聊天（摘要写进备注）</button>
+      <button class="btn btn-sm btn-outline-secondary" type="button" id="aic-archive" title="只从列表收起，记录保留，可搜到、可重新打开">关闭</button>
+      <details class="aic-more" id="aic-more">
+        <summary class="btn btn-sm btn-outline-secondary" title="更多">⋯</summary>
+        <div class="aic-menu"><button type="button" id="aic-delete">删除这个会话…</button></div>
+      </details>
+    </div>
+    {#- 操作失败的提示：就在会话顶栏下面（代替浏览器自带的 alert() 弹窗）；点 × 关掉，下次操作成功也会收起 -#}
+    <div id="aic-feedback" class="ld-fb-slot" aria-live="polite"></div>
+    {# 目录只属于「命令」栏：切到别的会话时整块藏起来（切标签不重新加载页面，所以总要渲染） #}
+    <div id="aic-dir-wrap"{% if room_id %} hidden{% endif %}>
+    <div class="aic-bar">
+      <button class="btn btn-sm btn-outline-secondary" type="button" id="aic-dir-open">目录</button>
+    </div>
+    <div class="aic-panel" id="aic-dir" hidden>
+      <div class="aic-view" id="aic-dir-list-view">
+        <form class="aic-row" id="aic-dir-search">
+          <input class="form-control" type="search" id="aic-dir-q" maxlength="200" placeholder="搜标题、摘要、标签和原文">
+          <button class="btn btn-outline-primary text-nowrap" type="submit">搜索</button>
+          <button class="btn btn-outline-secondary text-nowrap" type="button" id="aic-dir-close">关闭</button>
+        </form>
+        <div class="aic-from">停顿超过 30 分钟（或换了话题）的对话才会进目录；正在聊的这段看下面的对话框。</div>
+        <div class="aic-scroll" id="aic-dir-scroll">
+          <div id="aic-dir-list"></div>
+          <div class="aic-hint" id="aic-dir-status"></div>
+          <div class="text-center my-2">
+            <button class="btn btn-sm btn-outline-secondary" type="button" id="aic-dir-more" hidden>加载更多</button>
+          </div>
+        </div>
+      </div>
+      <div class="aic-view" id="aic-dir-detail-view" hidden>
+        <div class="aic-row">
+          <button class="btn btn-sm btn-outline-secondary text-nowrap" type="button" id="aic-dir-back">← 返回目录</button>
+          <strong id="aic-dir-title"></strong>
+        </div>
+        <div class="aic-scroll" id="aic-dir-messages"></div>
+      </div>
+    </div>
+    </div>
+    {# 聊文献的会话：嵌文献库的聊天面板；这里只放 AI 控制会话独有的东西 #}
+    <div class="aic-paper" id="aic-paper" hidden>
+      <details class="aic-actions" id="aic-actions" hidden>
+        <summary id="aic-actions-title">待办按钮与聊天总结</summary>
+        <div id="aic-actions-body"></div>
+      </details>
+      <div class="aic-frames" id="aic-frames"></div>
+    </div>
+    <div class="aic-logs" id="aic-logs"></div>
+    <div class="aic-typing" id="aic-typing" hidden>AI 正在处理…</div>
+    <form class="aic-form" id="aic-form">
+      <textarea class="form-control" id="aic-text" rows="2" autocomplete="off"
+                placeholder="直接说要做什么，例如：把 PMID 34069890 加进文献库；聊聊某某这篇  （Enter 换行，Ctrl+Enter 发送）"></textarea>
+      <button class="btn btn-primary" type="submit">发送</button>
+    </form>
+    <p class="aic-hint" id="aic-foot">和 Telegram 机器人是同一个脑子。要让它回话，后台的 <code>literature-digest-bot</code> 服务必须在运行。</p>
+  </section>
+</div>
+<script>
+(function () {
+  var root = document.getElementById('aic');
+  var room = parseInt(root.dataset.room, 10) || 0;   // 当前看着的会话，0 = 命令栏
+  var logs = document.getElementById('aic-logs');
+  var tabs = document.getElementById('aic-tabs');
+  var typing = document.getElementById('aic-typing');
+  var form = document.getElementById('aic-form');
+  var text = document.getElementById('aic-text');
+  var dirWrap = document.getElementById('aic-dir-wrap');
+  var paperView = document.getElementById('aic-paper'), frames = document.getElementById('aic-frames');
+  var endBtn = document.getElementById('aic-end'), actions = document.getElementById('aic-actions');
+  var actionsTitle = document.getElementById('aic-actions-title'), actionsBody = document.getElementById('aic-actions-body');
+  var foot = document.getElementById('aic-foot');
+  var rooms = {{ rooms | tojson }}, latest = {{ latest | tojson }}, mirrored = {{ 'true' if mirror else 'false' }};
+  var timer = null, placeholder = text.placeholder, drawnTabs = '';
+  var states = {};   // 每个打开过的会话一份：消息 DOM、游标、去重表、草稿、滚动位置…切标签只是换显示哪一份
+  var read = {};     // 每个会话看到过的最大消息 id，比它新的回复算未读
+  Object.keys(latest).forEach(function (id) { read[id] = latest[id].id; });
+
+  function api(path, body) {
+    var opts = body ? { method: 'POST', body: new URLSearchParams(body), credentials: 'same-origin' }
+                    : { credentials: 'same-origin' };
+    return fetch(path, opts).then(function (r) {
+      if (r.status === 401) { location.href = '/login'; return Promise.reject(); }
+      return r.json().then(function (j) {
+        if (!r.ok) { var err = new Error(j.detail || r.status); err.status = r.status; throw err; }
+        return j;
+      });
+    });
+  }
+
+  function roomUrl(id) { return id ? '/ai?room=' + id : '/ai'; }
+  /* 普通左键点会话链接 → 页面内切换；带修饰键/中键的照旧交给浏览器（新标签页打开）。 */
+  function openInPage(a, id) {
+    a.onclick = function (ev) {
+      if (ev.button || ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.altKey) { return; }
+      ev.preventDefault();
+      if (id && !findRoom(id)) {      // 搜出来的已关闭会话：先放进本地列表，页面才知道它的状态
+        searchHits.forEach(function (x) { if (x.id === id) { rooms = rooms.concat([x]); } });
+      }
+      show(id, 'push');
+    };
+  }
+
+  /* 消息里形如 /ai?room=5 的相对链接渲染成可点的跳转（Agent 开聊天会话时发的）。 */
+  function linkify(el, s) {
+    var re = /(\/ai\?room=(\d+))/g, last = 0, m;
+    while ((m = re.exec(s)) !== null) {
+      el.appendChild(document.createTextNode(s.slice(last, m.index)));
+      var a = document.createElement('a'); a.href = m[1]; a.textContent = '打开会话'; el.appendChild(a);
+      openInPage(a, parseInt(m[2], 10));
+      last = m.index + m[1].length;
+    }
+    el.appendChild(document.createTextNode(s.slice(last)));
+  }
+
+  function originTag(box, origin) {
+    if (origin === 'telegram' || (origin === 'web' && telegramOn())) {
+      var tag = document.createElement('div'); tag.className = 'aic-from';
+      tag.textContent = origin === 'telegram' ? '📱 来自 Telegram' : '🖥 桌面'; box.appendChild(tag);
+    }
+  }
+
+  /* 机器人结束聊天时发的总结，和点「全部打上」后的回执（文案见 app/bot/agent.py）。 */
+  var CHAT_END = /^(⏲[^\n]*\n)?(聊天结束：《|聊天已结束，但整理摘要失败)|^🏷 已给《/;
+  /* 只存在于 AI 控制会话里、嵌入的聊天面板看不到的消息：带按钮的，和结束总结。 */
+  function keeps(m) { return m.direction === 'out' && (!!m.buttons || CHAT_END.test(m.body)); }
+
+  function build(st, m) {
+    if (st.seen[m.id]) { return null; }     // 并发的两次请求拿到同一批消息时不重复画
+    st.seen[m.id] = true;
+    var box = document.createElement('div'); box.className = 'aic-msg ' + m.direction + (keeps(m) ? ' keep' : '');
+    box.dataset.id = m.id;
+    if (keeps(m)) { st.kept += 1; }
+    if (m.kind === 'summary') {      // 早期对话压成的摘要：可见、默认收起
+      var det = document.createElement('details'); det.className = 'aic-from';
+      var sum = document.createElement('summary'); sum.textContent = '🗜 早期对话已压缩为摘要（点开看）'; det.appendChild(sum);
+      var pre = document.createElement('div'); pre.className = 'aic-bubble'; pre.textContent = m.body; det.appendChild(pre);
+      box.appendChild(det); return box;
+    }
+    originTag(box, m.origin);
+    var b = document.createElement('div'); b.className = 'aic-bubble'; linkify(b, m.body); box.appendChild(b);
+    if (m.buttons && !m.buttons_used) {
+      var row = document.createElement('div'); row.className = 'aic-btns';
+      m.buttons.forEach(function (line) { line.forEach(function (pair) {
+        var btn = document.createElement('button'); btn.type = 'button'; btn.className = 'btn btn-sm btn-outline-primary';
+        btn.textContent = pair[0];
+        btn.onclick = function () {
+          row.remove();
+          api('/ai/button', { room: st.id, message_id: m.id, data: pair[1] })
+            .then(function () { return poll(st); }).catch(alertErr);
+        };
+        row.appendChild(btn);
+      }); });
+      box.appendChild(row);
+    }
+    return box;
+  }
+
+  /* ── 即时回显：发出去的话马上显示，服务端那一行到了就换掉它 ── */
+  function addEcho(st, body) {
+    var box = document.createElement('div'); box.className = 'aic-msg in pending';
+    originTag(box, 'web');
+    var b = document.createElement('div'); b.className = 'aic-bubble'; linkify(b, body); box.appendChild(b);
+    st.log.appendChild(box);
+    // floor：发送时已知的最大消息 id。服务端给这句话的 id 一定比它大，旧的同文消息不会被认错
+    var floor = 0;
+    Object.keys(latest).forEach(function (id) { floor = Math.max(floor, latest[id].id); });
+    Object.keys(states).forEach(function (id) { floor = Math.max(floor, states[id].after); });
+    var echo = { box: box, body: body, floor: floor, id: 0, done: false };
+    st.echoes.push(echo);
+    return echo;
+  }
+  function dropEcho(st, echo) {
+    var i = st.echoes.indexOf(echo);
+    if (i >= 0) { st.echoes.splice(i, 1); echo.box.remove(); echo.done = true; }
+  }
+  /* 先按发送接口返回的 id 认；轮询比发送接口先回来时还没有 id，按内容认。 */
+  function matchEcho(st, m) {
+    var byId = st.echoes.filter(function (e) { return e.id === m.id; })[0];
+    if (byId) { return byId; }
+    if (m.direction !== 'in' || m.kind !== 'text' || m.origin !== 'web') { return null; }
+    return st.echoes.filter(function (e) { return !e.id && m.id > e.floor && e.body === m.body; })[0];
+  }
+
+  /* 注意不要把 draw 直接交给 forEach：forEach 会把下标当参数传进来。 */
+  function draw(st, m) {
+    var box = build(st, m);
+    if (box) {
+      var echo = matchEcho(st, m);
+      if (echo) { dropEcho(st, echo); }
+      // 还没落库的回显始终排在最后
+      st.log.insertBefore(box, st.echoes.length ? st.echoes[0].box : null);
+    }
+    st.after = Math.max(st.after, m.id);
+    if (m.kind !== 'summary') { st.lastDir = m.direction; }
+    if (m.direction === 'out') { st.ending = false; }
+    if (m.buttons && !m.buttons_used) { st.open = true; }     // 有按钮等着点：展开
+  }
+
+  /* 账号开着 Telegram（有任何一个会话被镜像）时，才给用户的话标「来自哪里」。 */
+  function telegramOn() { return mirrored; }
+
+  // 失败提示放在会话顶栏下面（共用样式见 shell 的 _feedback.html），不再弹浏览器自带的 alert()：
+  // 弹窗会打断打字、关不掉就没法继续，也看不到是哪个操作出的错。错误不自动消失。
+  function alertErr(e) {
+    var slot = document.getElementById('aic-feedback');
+    if (!slot || !e || !e.message) { return; }
+    slot.innerHTML = '';
+    var box = document.createElement('div');
+    box.className = 'alert alert-danger mt-2 mb-2 d-flex align-items-start gap-2 ld-feedback';
+    var body = document.createElement('div');
+    body.className = 'flex-grow-1';
+    body.textContent = e.message;
+    var close = document.createElement('button');
+    close.type = 'button'; close.className = 'btn-close'; close.setAttribute('aria-label', '关闭');
+    close.addEventListener('click', function () { box.remove(); });
+    box.append(body, close);
+    slot.appendChild(box);
+    box.scrollIntoView({block: 'nearest', behavior: 'smooth'});
+  }
+
+  function findRoom(id) { return rooms.filter(function (r) { return r.id === id; })[0]; }
+  /* 在等回复：有还没落库的话，或最后一条是用户的。页面里画过的和轮询报的，取更新的那个。 */
+  function waiting(id) {
+    var st = states[id], l = latest[id], cur = findRoom(id);
+    if (cur && cur.status === 'closed') { return false; }
+    if (st && st.echoes.length) { return true; }
+    if (st && st.after >= (l ? l.id : 0)) { return st.lastDir === 'in'; }
+    return !!l && l.direction === 'in';
+  }
+  function unread(id) {
+    var l = latest[id];
+    return id !== room && !!l && l.direction === 'out' && l.id > (read[id] || 0);
+  }
+  function markRead(id, upTo) { read[id] = Math.max(read[id] || 0, upTo); }
+
+  function drawTabs() {
+    var list = [{ id: 0, title: '⌘ 命令', status: 'open', telegram: mirrored }].concat(rooms);
+    var shown = searchQ ? searchHits : list;
+    var sig = JSON.stringify([room, searchQ, searching, shown, shown.map(function (r) { return [unread(r.id), waiting(r.id)]; })]);
+    if (sig === drawnTabs) { return; }     // 没变化就不重画，免得点到一半的按钮被换掉
+    drawnTabs = sig;
+    tabs.innerHTML = '';
+    function tab(id, title, closed, tg, archived) {
+      var a = document.createElement('a');
+      a.className = 'aic-tab' + (id === room ? ' active' : '') + (closed ? ' closed' : '');
+      a.href = roomUrl(id);
+      openInPage(a, id);
+      var t = document.createElement('span'); t.className = 'name'; t.textContent = (tg ? '📱 ' : '') + title;
+      t.title = title;
+      a.appendChild(t);
+      if (archived) {
+        var g = document.createElement('span'); g.className = 'tag'; g.textContent = '已关闭'; a.appendChild(g);
+      }
+      if (waiting(id)) {
+        var w = document.createElement('span'); w.className = 'aic-think'; w.textContent = '思考中'; a.appendChild(w);
+      }
+      if (unread(id)) {
+        var u = document.createElement('span'); u.className = 'aic-dot'; u.title = '有新回复'; a.appendChild(u);
+      }
+      if (id && !archived) {      // 标签上的 × 只是关闭（收起），不删任何东西
+        var d = document.createElement('button'); d.className = 'del'; d.type = 'button'; d.title = '关闭（只从列表收起，记录保留）';
+        d.textContent = '×';
+        d.onclick = function (ev) { ev.preventDefault(); ev.stopPropagation(); archive(id); };
+        a.appendChild(d);
+      }
+      tabs.appendChild(a);
+    }
+    if (searchQ && !searchHits.length) {
+      var none = document.createElement('div'); none.className = 'aic-empty';
+      none.textContent = searching ? '搜索中…' : '没有找到相关会话'; tabs.appendChild(none);
+    }
+    shown.forEach(function (r) { tab(r.id, r.title, r.status === 'closed', r.telegram, r.status === 'archived'); });
+  }
+
+  /* ── 关闭 / 重新打开 / 删除 ── */
+  function archive(id) {
+    api('/ai/rooms/' + id + '/archive', {}).then(function () {
+      var r = findRoom(id);
+      if (id === room) {      // 正看着它：留在原地，只是标成已关闭，随时能点「重新打开」
+        if (r) { r.status = 'archived'; }
+      } else {
+        rooms = rooms.filter(function (x) { return x.id !== id; });
+      }
+      searchHits.forEach(function (x) { if (x.id === id) { x.status = 'archived'; } });
+      refresh();
+    }).catch(alertErr);
+  }
+  function reopen(id) {
+    api('/ai/rooms/' + id + '/reopen', {}).then(function () {
+      var r = findRoom(id); if (r) { r.status = 'open'; }
+      searchHits.forEach(function (x) { if (x.id === id) { x.status = 'open'; } });
+      refresh();
+    }).catch(alertErr);
+  }
+  function removeRoom(id) {
+    if (!confirm('删除这个会话和它的全部消息？\n\n不可撤销；如果是聊文献的会话，文献库里的这段聊天记录和 Telegram 话题也会一起删。\n只想从列表收起的话，用「关闭」。')) { return; }
+    api('/ai/rooms/' + id + '/delete', {}).then(function () {
+      searchHits = searchHits.filter(function (x) { return x.id !== id; });
+      forget(id); if (states[room]) { poll(states[room]); }
+    }).catch(alertErr);
+  }
+  var roombar = document.getElementById('aic-roombar'), roomNote = document.getElementById('aic-roomnote');
+  var reopenBtn = document.getElementById('aic-reopen');
+  document.getElementById('aic-archive').onclick = function () { if (room) { archive(room); } };
+  document.getElementById('aic-delete').onclick = function () { document.getElementById('aic-more').open = false; if (room) { removeRoom(room); } };
+  reopenBtn.onclick = function () { if (room) { reopen(room); } };
+
+  /* ── 侧栏搜索：标题 + 聊天内容，含已关闭的 ── */
+  var searchQ = '', searchHits = [], searching = false, searchTimer = null;
+  var searchBox = document.getElementById('aic-rs');
+  searchBox.oninput = function () {
+    clearTimeout(searchTimer);
+    searchQ = searchBox.value.trim();
+    if (!searchQ) { searchHits = []; searching = false; refresh(); return; }
+    searching = true; refresh();
+    searchTimer = setTimeout(function () {
+      var asked = searchQ;
+      api('/ai/rooms/search?q=' + encodeURIComponent(asked)).then(function (j) {
+        if (asked !== searchQ) { return; }
+        searching = false; searchHits = j.rooms; refresh();
+      }).catch(function () { searching = false; });
+    }, 250);
+  };
+
+  /* 标签、「正在处理」、输入框可不可用：都从当前状态算出来。 */
+  function refresh() {
+    drawTabs();
+    drawView();
+    var cur = findRoom(room);
+    var archived = !!(cur && cur.status === 'archived');
+    text.disabled = !!(cur && (cur.status === 'closed' || archived));
+    text.placeholder = archived ? '这个会话已关闭；点上方「重新打开」继续' :
+      text.disabled ? '这个会话已结束；回「命令」栏重新开聊' : placeholder;
+    roombar.hidden = !room || !cur;
+    reopenBtn.hidden = !archived;
+    document.getElementById('aic-roomtitle').textContent = cur ? cur.title : '';
+    document.getElementById('aic-more').open = false;
+    document.getElementById('aic-archive').hidden = archived;
+    roomNote.textContent = archived ? '已关闭：不在列表里，记录都还在' : '';
+  }
+
+  /* ── 当前会话怎么显示：普通会话是消息列表 + 输入框；聊文献的会话嵌文献库的聊天面板 ── */
+  function drawView() {
+    var st = states[room], cur = findRoom(room);
+    var paper = !!(st && cur && cur.paper && st.embed !== null);   // null：论文/聊天已经没了，按普通会话显示
+    if (paper && st.embed === undefined) { loadPaper(st); }
+    if (paper && st.embed && !st.frame) {
+      st.frame = document.createElement('iframe'); st.frame.title = '聊文献';
+      st.frame.src = st.embed;     // 先给地址再插入页面：不往浏览器历史里多记一条
+      frames.appendChild(st.frame);
+    }
+    // iframe 只藏不挪不删：挪动或重建都会让它重新加载
+    Object.keys(states).forEach(function (k) {
+      var other = states[k];
+      other.log.hidden = other !== st;
+      if (other.frame) { other.frame.hidden = other !== st || !paper; }
+    });
+    if (st) {
+      var home = paper ? actionsBody : logs;
+      if (st.log.parentNode !== home) { home.appendChild(st.log); }
+      st.log.className = paper ? 'aic-log paper' : 'aic-log';
+      actions.hidden = !st.kept;
+      actions.open = st.open;
+      actionsTitle.textContent = '待办按钮与聊天总结（' + st.kept + '）';
+      endBtn.disabled = st.ending;
+      endBtn.textContent = st.ending ? '正在结束…' : '结束聊天（摘要写进备注）';
+    }
+    paperView.hidden = !paper;
+    logs.hidden = form.hidden = foot.hidden = paper;
+    endBtn.hidden = !paper || !!(cur && (cur.status === 'closed' || cur.status === 'archived'));
+    typing.hidden = paper || !waiting(room);     // 嵌入的面板有自己的「思考中」
+  }
+  function loadPaper(st) {
+    if (st.embedLoading) { return; }
+    st.embedLoading = true;
+    api('/ai/rooms/' + st.id + '/paper').then(function (j) {
+      st.embedLoading = false;
+      st.embed = j.embed_url;
+      if (states[st.id] === st && st.id === room) {
+        refresh();
+        if (!st.embed) { st.log.scrollTop = st.log.scrollHeight; }
+      }
+    }).catch(function () { st.embedLoading = false; });     // 下次轮询再试
+  }
+  actionsTitle.onclick = function () { states[room].open = !actions.open; };
+
+  function setMore(st, has) {
+    if (has && !st.moreBtn) {
+      st.moreBtn = document.createElement('button'); st.moreBtn.type = 'button';
+      st.moreBtn.className = 'btn btn-sm btn-outline-secondary d-block mx-auto my-1 keep'; st.moreBtn.textContent = '加载更早的';
+      st.moreBtn.onclick = function () { loadOlder(st); }; st.log.insertBefore(st.moreBtn, st.log.firstChild);
+    } else if (!has && st.moreBtn) { st.moreBtn.remove(); st.moreBtn = null; }
+  }
+  function loadOlder(st) {
+    api('/ai/history?room=' + st.id + '&before=' + st.oldest).then(function (j) {
+      var log = st.log, h = log.scrollHeight;
+      var anchor = st.moreBtn ? st.moreBtn.nextSibling : log.firstChild;
+      j.messages.forEach(function (m) { var box = build(st, m); if (box) { log.insertBefore(box, anchor); } });
+      if (j.messages.length) { st.oldest = j.messages[0].id; }
+      setMore(st, j.has_more);
+      log.scrollTop += log.scrollHeight - h;     // 保持原来看的位置不跳
+    }).catch(alertErr);
+  }
+
+  function atBottom(log) { return log.scrollTop + log.clientHeight >= log.scrollHeight - 40; }
+
+  /* 每个会话同一时间只有一个轮询在飞（发送/点按钮/定时器会同时触发）；不同会话互不等待。 */
+  function poll(st) {
+    if (st.inflight) { return st.inflight; }
+    st.inflight = api('/ai/poll?room=' + st.id + '&after=' + st.after).then(function (j) {
+      if (states[st.id] !== st) { return; }     // 这期间会话被删了
+      var visible = st.id === room, stick = visible && atBottom(st.log);
+      if (st.hint) { st.hint.remove(); st.hint = null; }
+      if (!st.oldest && j.messages.length) { st.oldest = j.messages[0].id; setMore(st, j.has_more); }
+      st.loaded = true;
+      j.messages.forEach(function (m) { draw(st, m); });
+      rooms = j.rooms; latest = j.latest;
+      if (visible) {
+        markRead(room, st.after);
+        if (stick || j.messages.length) { st.log.scrollTop = st.log.scrollHeight; }
+        pollStale();
+      }
+      refresh();
+    }).catch(function (e) {
+      if (e && e.status === 404 && st.id && states[st.id] === st) { forget(st.id); }
+    }).then(function () { st.inflight = null; });
+    return st.inflight;
+  }
+  /* 看不见的会话里有新消息（或有等着对账的回显）：后台取回来，切过去时已经画好了。 */
+  function pollStale() {
+    Object.keys(states).forEach(function (id) {
+      var st = states[id], l = latest[id];
+      if (st.id !== room && (st.loaded || st.echoes.length) && l && l.id > st.after) { poll(st); }
+    });
+  }
+
+  function createState(id) {
+    var log = document.createElement('div'); log.className = 'aic-log'; log.dataset.room = id; log.hidden = true;
+    logs.appendChild(log);
+    states[id] = { id: id, log: log, after: 0, oldest: 0, moreBtn: null, seen: {}, lastDir: '', echoes: [],
+                   draft: '', scrollTop: 0, stick: true, loaded: false, inflight: null, hint: null,
+                   embed: undefined, embedLoading: false, frame: null, kept: 0, open: false, ending: false };
+    return states[id];
+  }
+
+  /* 页面内切换会话。history：'push' / 'replace' / 不给（浏览器前进后退，网址已经变了）。 */
+  function show(id, mode) {
+    if (id === room && states[id]) { return; }
+    var old = states[room];
+    if (old) {
+      old.draft = text.value; old.scrollTop = old.log.scrollTop; old.stick = atBottom(old.log);
+      markRead(room, old.after);
+    }
+    var st = states[id];
+    if (!st) {
+      st = createState(id);
+      st.hint = document.createElement('div'); st.hint.className = 'aic-hint'; st.hint.textContent = '读取中…';
+      st.log.appendChild(st.hint);
+    }
+    room = id;
+    if (mode === 'push') { history.pushState(null, '', roomUrl(id)); }
+    else if (mode === 'replace') { history.replaceState(null, '', roomUrl(id)); }
+    text.value = st.draft;
+    dirWrap.hidden = id !== 0;
+    markRead(id, Math.max(st.after, latest[id] ? latest[id].id : 0));
+    refresh();
+    // 要在显示出来、上下的目录按钮和「正在处理」都摆好之后设，对话框高度才是准的
+    st.log.scrollTop = st.stick ? st.log.scrollHeight : st.scrollTop;
+    poll(st);
+  }
+
+  /* 会话没了（自己删的，或别处删的）。 */
+  function forget(id) {
+    if (states[id]) {
+      if (states[id].frame) { states[id].frame.remove(); }
+      states[id].log.remove(); delete states[id];
+    }
+    rooms = rooms.filter(function (r) { return r.id !== id; });
+    delete latest[id];
+    if (id === room) { show(0, 'replace'); } else { refresh(); }
+  }
+
+  window.addEventListener('popstate', function () {
+    var m = /[?&]room=(\d+)/.exec(location.search);
+    show(m ? parseInt(m[1], 10) : 0);
+  });
+
+  /* 往会话里发一句话，马上回显；没发出去就撤掉回显，调 `failed`。 */
+  function send(st, v, failed) {
+    var echo = addEcho(st, v);
+    refresh();
+    st.log.scrollTop = st.log.scrollHeight;
+    api('/ai/send', { room: st.id, text: v }).then(function (j) {
+      echo.id = j.id;
+      if (st.seen[j.id]) { dropEcho(st, echo); }     // 轮询已经把服务端那一行画出来了
+      refresh();
+      poll(st);
+    }, function (e) {
+      if (echo.done) { return; }     // 服务端那一行已经出现过：话其实发到了，别再塞回输入框
+      dropEcho(st, echo);
+      failed();
+      refresh();
+      alertErr(e);
+    });
+  }
+
+  form.addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    var st = states[room], v = text.value.trim(); if (!v || text.disabled) { return; }
+    text.value = ''; st.draft = '';
+    send(st, v, function () {
+      // 把话放回它所在会话的草稿；这期间新打的字接在后面，不覆盖
+      var typed = st.id === room ? text.value : st.draft;
+      st.draft = typed ? v + '\n' + typed : v;
+      if (st.id === room) { text.value = st.draft; }
+    });
+  });
+  endBtn.onclick = function () {
+    var st = states[room]; if (st.ending) { return; }
+    st.ending = true;
+    send(st, '聊完了', function () { st.ending = false; });
+  };
+  text.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey) && !ev.isComposing) { ev.preventDefault(); form.requestSubmit(); }
+  });
+
+  function schedule() {
+    clearTimeout(timer);
+    timer = setTimeout(function () { poll(states[room]).then(schedule); }, document.hidden ? 5000 : 1500);
+  }
+
+  var first = createState(room), initial = {{ initial | tojson }};
+  first.loaded = true;
+  initial.forEach(function (m) { draw(first, m); });
+  if (initial.length) {
+    first.oldest = initial[0].id; setMore(first, {{ 'true' if has_more else 'false' }});
+    first.log.scrollTop = first.log.scrollHeight;
+  }
+  refresh();
+  poll(first).then(schedule);
+})();
+</script>
+<script>
+/* 命令对话的目录面板：盖在对话框上面、只读，和上面收发消息的脚本互不相干。数据一律用 textContent。 */
+(function () {
+  function $(id) { return document.getElementById(id); }
+  var panel = $('aic-dir'), listView = $('aic-dir-list-view'), detailView = $('aic-dir-detail-view');
+  var list = $('aic-dir-list'), status = $('aic-dir-status'), more = $('aic-dir-more');
+  var input = $('aic-dir-q'), scroller = $('aic-dir-scroll'), title = $('aic-dir-title'), body = $('aic-dir-messages');
+  var query = '', offset = 0, shown = {}, listSeq = 0, detailSeq = 0, savedTop = 0;
+
+  function get(path) {
+    return fetch(path, { credentials: 'same-origin' }).then(function (r) {
+      if (r.status === 401) { location.href = '/login'; }
+      return r.json().then(function (j) { if (!r.ok) { throw new Error(j.detail || r.status); } return j; });
+    });
+  }
+  function el(tag, cls, content) {
+    var node = document.createElement(tag); node.className = cls; node.textContent = content; return node;
+  }
+
+  function addSegment(s) {
+    if (shown[s.id]) { return; }     // 翻页之间又切出了新段时，偏移会挪位，别重复列
+    shown[s.id] = true;
+    var item = el('button', 'aic-seg', ''); item.type = 'button';
+    item.appendChild(el('div', 'aic-from', s.date));
+    item.appendChild(el('div', 'fw-bold', s.title));
+    if (s.summary) { item.appendChild(el('div', '', s.summary)); }
+    if (s.tags.length) {
+      item.appendChild(el('div', 'aic-from', s.tags.map(function (t) { return '#' + t; }).join(' ')));
+    }
+    item.onclick = function () { openSegment(s); };
+    list.appendChild(item);
+  }
+
+  function loadPage() {
+    var seq = ++listSeq;     // 换了关键词后，晚到的旧结果丢掉
+    more.disabled = true; status.textContent = '读取中…';
+    get('/ai/segments?q=' + encodeURIComponent(query) + '&offset=' + offset).then(function (j) {
+      if (seq !== listSeq) { return; }
+      offset += j.segments.length;
+      j.segments.forEach(function (s) { addSegment(s); });
+      more.hidden = !j.has_more; more.disabled = false;
+      status.textContent = list.firstChild ? '' : (query ? '没有找到匹配的段落' : '目录里还没有内容');
+    }).catch(function (e) {
+      if (seq !== listSeq) { return; }
+      more.disabled = false; status.textContent = '读取失败：' + e.message;
+    });
+  }
+
+  function reload() {
+    query = input.value.trim(); offset = 0; shown = {};
+    list.textContent = ''; more.hidden = true;
+    loadPage();
+  }
+
+  function showList() {
+    detailSeq++;
+    detailView.hidden = true; listView.hidden = false; scroller.scrollTop = savedTop;
+  }
+
+  function openSegment(s) {
+    var seq = ++detailSeq;
+    savedTop = scroller.scrollTop;
+    listView.hidden = true; detailView.hidden = false;
+    title.textContent = s.date + ' · ' + s.title;
+    body.textContent = '读取中…';
+    get('/ai/segments/' + s.id).then(function (j) {
+      if (seq !== detailSeq) { return; }
+      body.textContent = '';
+      j.messages.forEach(function (m) {
+        var box = el('div', 'aic-msg ' + m.direction, '');
+        box.appendChild(el('div', 'aic-bubble', m.body));
+        body.appendChild(box);
+      });
+      body.scrollTop = 0;
+    }).catch(function (e) {
+      if (seq === detailSeq) { body.textContent = '读取失败：' + e.message; }
+    });
+  }
+
+  $('aic-dir-open').onclick = function () { panel.hidden = false; savedTop = 0; showList(); reload(); };
+  $('aic-dir-close').onclick = function () { panel.hidden = true; };
+  $('aic-dir-back').onclick = showList;
+  more.onclick = loadPage;
+  $('aic-dir-search').addEventListener('submit', function (ev) { ev.preventDefault(); reload(); });
+})();
+</script>
+{% endblock %}

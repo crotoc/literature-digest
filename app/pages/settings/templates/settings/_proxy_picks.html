@@ -1,0 +1,29 @@
+{#- 机构清单的搜索结果（`caps/proxylist`，从 Paperpile 的扩展里抽出来的 1002 所
+    学校，见 `caps/proxylist/README.md`）。
+
+    **这是一个按需拉的片段，不是整页渲染的一部分**：1002 条铺进每一次
+    `/settings` 要多发近 90 KB，而绝大多数时候没人点开那个框——和日志卡片
+    那条教训是同一个（§33.6）。
+
+    点一行**不提交任何东西**，只把名字和地址填进那一块面板的两个输入框里
+    （`__pickInstitution`），用户还得自己点「保存」。学校的代理地址会改，
+    清单也可能过期，所以这里只是个省打字的入口，填进去之后仍然是他的那条
+    地址说话。 -#}
+{% if picks %}
+  <ul class="list-unstyled proxy-picks mb-0">
+    {%- for pick in picks %}
+    <li>
+      <button type="button" class="proxy-pick" onclick="__pickInstitution(this)"
+              data-name="{{ pick.name }}" data-template="{{ pick.template }}"
+              title="{{ pick.template }}">{{ pick.name }}{% if pick.alt %} <span class="muted">· {{ pick.alt }}</span>{% endif %}</button>
+    </li>
+    {%- endfor %}
+  </ul>
+{% elif query %}
+  <span class="muted" style="font-size:.85rem">
+    清单里没有「{{ query }}」——自己把图书馆给的那条地址填进下面两个框就行
+    （清单只是省打字的，不是白名单）。
+  </span>
+{% else %}
+  <span class="muted" style="font-size:.85rem">打几个字找你的学校。</span>
+{% endif %}

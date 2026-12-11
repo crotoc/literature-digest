@@ -1,0 +1,24 @@
+{% from "library/_state_fields.html" import hidden_state with context %}
+{# 标签快速分配▾ 的 AJAX 局部片段——`states` 是 `aggregate_states()` 给
+   当前勾选 work_ids 算出的 all/some/none 三态。每一行是独立的一个
+   mini-form，点一下直接整页提交（和这个 app 其余地方一样，没有做乐观
+   UI/局部刷新）：state=all 点了是去标签（撤销），其余点了是打标签。
+   work_ids 由这个片段的路由接到的查询参数原样转存成隐藏字段，不依赖
+   任何外部 #batch-form，避免和工具栏其他按钮共享隐藏字段时互相踩。 #}
+{% if not states %}
+  <span class="muted">这个库还没有标签</span>
+{% endif %}
+{% for item in states %}
+  <form method="post" action="/l/{{ slug_and_id }}/batch" class="tag-state-row">
+    {% for wid in work_ids %}<input type="hidden" name="work_ids" value="{{ wid }}">{% endfor %}
+    <input type="hidden" name="selection_mode" value="explicit">
+    {{ hidden_state() }}
+    <input type="hidden" name="target_tag_id" value="{{ item.tag.id }}">
+    <input type="hidden" name="action" value="{{ 'remove_tag' if item.state == 'all' else 'add_tag' }}">
+    <button type="submit" class="tag-state-btn tag-state-{{ item.state }}"
+            title="{{ '点击移除这个标签' if item.state == 'all' else '点击给选中的文献打上这个标签' }}">
+      <span class="tag-state-check" aria-hidden="true"></span>
+      {{ item.tag.name }}
+    </button>
+  </form>
+{% endfor %}

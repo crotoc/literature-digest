@@ -1,0 +1,275 @@
+{% extends "settings_layout.html" %}
+{#- 设置页的「网盘」tab。路由和数据在 `app/pages/drives`，外框和左菜单在 shell。 -#}
+{% block title %}网盘 · 设置 · ScholarMind{% endblock %}
+{% from "_feedback.html" import slot as fb %}
+{% block pane %}
+<div class="row g-3" id="drv-root" data-busy="{{ 1 if busy else 0 }}">
+  <div class="col-12">
+    <h3 class="mb-1">网盘</h3>
+    <p class="text-muted mb-0">
+      连接你自己的网盘：OneDrive（个人或工作/学校账号），或 WebDAV（坚果云、Nextcloud、群晖、SFTPGo、alist/openlist 等；115、百度网盘经 openlist 或 clouddrive2 接入）。
+      每个网盘有两个互相独立的文件夹：<strong>备份文件夹</strong>放加密的备份包，<strong>附件文件夹</strong>放文献的 PDF 等附件，
+      附件在里面按「附件命名」的规则排好，你在网盘里也看得懂、找得到。
+      可以连多个网盘；<strong>附件同一时刻只存在一个网盘</strong>，备份则每个网盘各自备份。
+    </p>
+  </div>
+
+  {% if message %}<div class="col-12"><div class="alert alert-info mb-0">{{ message }}</div></div>{% endif %}
+  {% if error %}<div class="col-12"><div class="alert alert-danger mb-0">{{ error }}</div></div>{% endif %}
+
+  {% if new_target and new_target.passphrase %}
+    <div class="col-12"><div class="alert alert-warning mb-0">
+      <strong>⚠️「{{ new_target.name }}」的备份口令（只显示这一次）：</strong>
+      <code class="user-select-all">{{ new_target.passphrase }}</code>
+      <div class="small">请现在存到密码管理器。服务器坏了以后，只有靠它才能打开网盘里的备份。</div>
+    </div></div>
+  {% endif %}
+
+  <div class="col-12"><div class="card border-primary"><div class="card-body">
+    {% set cur = attach_target %}
+    <div class="d-flex flex-wrap gap-2 align-items-center">
+      <h4 class="card-title mb-0">附件默认存储</h4>
+      {% if cur %}
+        <span class="badge bg-azure-lt">{{ cur.name }}（{{ 'OneDrive' if cur.backend == 'onedrive' else 'WebDAV' }}）</span>
+        {% if attachment_status %}<span class="small">网盘上 {{ attachment_status.done }} / {{ attachment_status.total }} 个附件{% if attachment_status.running %}，正在传…{% endif %}</span>
+        {% if attachment_status.missing %}<span class="small text-warning">两边都找不到文件 {{ attachment_status.missing }} 个</span>{% endif %}
+        {% if attachment_status.changed %}<span class="small text-warning">网盘上被改过 {{ attachment_status.changed }} 个（没有覆盖）</span>{% endif %}
+        {% if attachment_status.error %}<span class="small text-danger">{{ attachment_status.error }}</span>{% endif %}{% endif %}
+      {% else %}
+        <span class="text-muted">只存在服务器上</span>
+      {% endif %}
+    </div>
+    <div class="small text-muted mt-1">附件同一时刻只存在一个网盘。换默认存储时，现有附件会先迁过去（旧网盘上的文件不会删），全部成功后才切换。<code>{% if cur %}{{ cur.attachment_folder }}/{% endif %}</code></div>
+
+    {% if attachment_status and attachment_status.migrating %}
+    {% set pct = (attachment_status.migrate_done * 100 // attachment_status.total) if attachment_status.total else 0 %}
+    <div class="alert alert-info mt-2 mb-0" id="migrate-banner">
+      <div><strong>正在把附件迁到新网盘</strong>：已复制 {{ attachment_status.migrate_done }} / {{ attachment_status.total }} 个（{{ pct }}%）</div>
+      <div class="progress mt-1" style="height:.5rem"><div class="progress-bar" role="progressbar" style="width: {{ pct }}%"></div></div>
+      <div class="d-flex flex-wrap gap-2 align-items-center mt-1">
+        <span class="small text-muted">要下载再上传，需要一些时间；页面会自动刷新进度，可以先去做别的。全部成功后才会切换，旧网盘上的文件不会删。</span>
+        <form method="post" action="/drives/migrate/cancel" onsubmit="return confirm('取消迁移？已复制的文件留在新网盘上，附件仍存在原网盘，没有切换。以后可以接着迁。');"><button class="btn btn-sm btn-outline-danger" type="submit">取消迁移</button></form>
+      </div>
+    </div>
+    {% endif %}
+    {{ fb(feedback, "attachments") }}
+
+    {% if attachment_status and attachment_status.migrating %}
+      <div class="small mt-2">正在迁移，期间不能再换默认存储。</div>
+    {% elif attach_choices %}
+      <form method="post" action="/drives/attachments/default" class="d-flex flex-wrap gap-2 align-items-center mt-2"
+            onsubmit="return confirm({% if cur and attachment_status and attachment_status.done %}'要把现有 {{ attachment_status.done }} 个附件从「{{ cur.name }}」迁到所选网盘吗？要先下载再上传，可能比较久；全部成功才会切换为默认，旧网盘上的文件不会删。'{% else %}'把附件默认存储设为所选网盘？之后新增的附件会自动传到那里。'{% endif %});">
+        <label class="small mb-0">{{ '换成' if cur else '存到' }}</label>
+        <select class="form-select form-select-sm" style="width:auto" name="target_id" required>
+          <option value="">选一个网盘…</option>
+          {% for c in attach_choices %}<option value="{{ c.id }}">{{ c.name }}（{{ 'OneDrive' if c.backend == 'onedrive' else 'WebDAV' }}）</option>{% endfor %}
+        </select>
+        <button class="btn btn-sm btn-primary" type="submit">{{ '设为默认并迁移' if cur and attachment_status and attachment_status.done else '设为默认' }}</button>
+      </form>
+    {% elif not targets %}
+      <div class="small mt-2">先在下面添加一个网盘。</div>
+    {% endif %}
+
+    {% if cur and attachment_status %}
+    <div class="d-flex flex-wrap gap-2 align-items-center mt-2">
+      <form method="post" action="/drives/{{ cur.id }}/attachments"><input type="hidden" name="on" value="1"><button class="btn btn-sm btn-outline-primary" type="submit">立即核对并补传</button></form>
+      {% if attachment_status.tidying %}<span class="small">正在整理文件名…</span>{% else %}
+      <form method="post" action="/drives/{{ cur.id }}/tidy" onsubmit="return confirm('按现在的文献信息和命名规则，把网盘上已传的文件改成该有的名字（只在网盘内部改名，不重传）？');"><button class="btn btn-sm btn-outline-primary" type="submit">按命名规则整理文件名</button></form>{% endif %}
+      {% if attachment_status.tidy_error %}<span class="small text-danger">{{ attachment_status.tidy_error }}</span>{% endif %}
+      {% if attachment_status.checking %}<span class="small">正在核对…</span>{% else %}
+      <form method="post" action="/drives/{{ cur.id }}/check"><button class="btn btn-sm btn-outline-primary" type="submit">检查索引</button></form>{% endif %}
+      {% if attachment_status.check_refound %}<span class="small text-success">上次按内容找回了 {{ attachment_status.check_refound }} 个被挪动的文件</span>{% endif %}
+      {% if attachment_status.check_lost %}<span class="small text-danger">网盘和服务器上都没有 {{ attachment_status.check_lost }} 个</span>{% endif %}
+      {% if attachment_status.check_changed %}
+        <span class="small text-warning">网盘上有 {{ attachment_status.check_changed }} 个文件的内容被改过</span>
+        <form method="post" action="/drives/{{ cur.id }}/check" onsubmit="return confirm('接受网盘上的新版本：更新这些附件记录里的内容信息，并把新文件取回服务器。只读网盘，不会改网盘上的文件。继续？');"><input type="hidden" name="accept" value="1"><button class="btn btn-sm btn-outline-warning" type="submit">接受新版本</button></form>
+      {% endif %}
+      <form method="post" action="/drives/{{ cur.id }}/attachments" onsubmit="return confirm('不再往网盘存附件？已经传上去的文件不动，之后新增的附件只留在服务器上。');"><button class="btn btn-sm btn-outline-secondary" type="submit">不再往网盘存附件</button></form>
+    </div>
+
+    <div class="mt-2 d-flex flex-wrap gap-2 align-items-center">
+      <span class="small">服务器上只留缓存：<strong>{{ "已开启" if cur.attachment_evict else "已关闭" }}</strong>
+        <span class="text-muted">（传好并核对过的附件，超出上限就删最久没用的，用到时再从网盘取回）</span></span>
+      <form method="post" action="/drives/{{ cur.id }}/evict" class="d-flex gap-2 align-items-center"
+            {% if not cur.attachment_evict %}onsubmit="return confirm('开启后，传好并核对过的附件超出缓存上限就会删掉服务器上的副本，打开时再从网盘取回（会慢一点）。所有引用同一个文件的文库都满足条件才会删。确定开启？');"{% endif %}>
+        <input type="hidden" name="on" value="1">
+        <label class="small mb-0">缓存上限</label>
+        <input class="form-control form-control-sm" style="width:6rem" type="number" min="0" name="cache_mb" value="{{ cur.attachment_cache_mb }}">
+        <span class="small">MB</span>
+        <button class="btn btn-sm btn-outline-primary" type="submit">{{ "保存" if cur.attachment_evict else "开启" }}</button>
+      </form>
+      {% if cur.attachment_evict %}
+      <form method="post" action="/drives/{{ cur.id }}/evict"><button class="btn btn-sm btn-outline-secondary" type="submit">关闭</button></form>
+      {% endif %}
+    </div>
+
+    {% if cur.attachment_from %}
+      <div class="alert alert-warning mt-2 mb-0">
+        附件文件夹改了：旧位置 <code>{{ cur.attachment_from }}/</code> 里的文件还没搬到新位置。
+        {% if attachment_status.moving %}
+          <strong>正在搬…</strong>
+        {% else %}
+          搬的时候在网盘内部移动，不用重新上传，已经有的文件不会被覆盖。
+          <form method="post" action="/drives/{{ cur.id }}/move" class="d-inline"><button class="btn btn-sm btn-warning ms-2" type="submit">搬到新位置</button></form>
+        {% endif %}
+        {% if attachment_status.move_error %}<div class="small text-danger mt-1">{{ attachment_status.move_error }}</div>{% endif %}
+      </div>
+    {% endif %}
+    {% endif %}
+    {% if attachment_status and attachment_status.migrate_error and not attachment_status.migrating %}<div class="small text-danger mt-2">{{ attachment_status.migrate_error }}</div>{% endif %}
+  </div></div></div>
+
+  {% for t in targets %}
+    <div class="col-12"><div class="card"><div class="card-body">
+      <div class="d-flex flex-wrap gap-2 align-items-center">
+        <h4 class="card-title mb-0">{{ t.name }}</h4>
+        <span class="badge bg-secondary-lt">{{ 'OneDrive' if t.backend == 'onedrive' else 'WebDAV' }}</span>
+        {% if t.backend == 'onedrive' and not t.connected %}<span class="badge bg-warning-lt">未连接</span>{% endif %}
+        {% if t.attachments %}<span class="badge bg-azure-lt">附件存在这里</span>{% endif %}
+        {% if t.backend != 'onedrive' %}<span class="small text-muted text-break">{{ t.url }}</span>{% endif %}
+        <span class="ms-auto d-flex gap-1">
+          {% if t.backend == 'onedrive' %}<form method="post" action="/drives/{{ t.id }}/onedrive/start"><button class="btn btn-sm {{ 'btn-outline-secondary' if t.connected else 'btn-warning' }}" type="submit">{{ '重新连接' if t.connected else '连接 OneDrive' }}</button></form>{% endif %}
+          {% if t.connected %}<form method="post" action="/drives/{{ t.id }}/test"><button class="btn btn-sm btn-outline-secondary" type="submit">测试连接</button></form>{% endif %}
+          <form method="post" action="/drives/{{ t.id }}/delete" onsubmit="return confirm('删除这个网盘的连接？网盘上的文件不会动，但附件的位置记录会失效，要先把附件改存到别处。');"><button class="btn btn-sm btn-outline-danger" type="submit">删除</button></form>
+        </span>
+      </div>
+      {{ fb(feedback, "drive-" ~ t.id) }}
+      {% if t.backend == 'onedrive' and pending.get(t.id) %}
+        {% set pend = pending[t.id] %}
+        <div class="alert alert-warning mt-2 mb-0" id="od-pending-{{ t.id }}" data-poll="/drives/{{ t.id }}/onedrive/poll" data-interval="{{ pend.interval }}" data-expires="{{ pend.expires_at }}">
+          <div>1. 打开 <a href="{{ pend.verification_uri }}" target="_blank" rel="noopener"><strong>{{ pend.verification_uri }}</strong></a>，用要连接的微软账号登录。</div>
+          <div>2. 输入这个码：<code class="fs-3 user-select-all">{{ pend.user_code }}</code></div>
+          <div>3. 点「继续」并同意权限。完成后这里会自动刷新。<span class="text-muted">（码约 15 分钟内有效，过期了重新点「连接 OneDrive」）</span></div>
+          <div class="small mt-1" data-status>等待你在微软页面上完成…</div>
+        </div>
+      {% elif t.backend == 'onedrive' and not t.connected %}
+        <div class="alert alert-secondary mt-2 mb-0 small">还没有连接。点右上角的「连接 OneDrive」，按提示在微软页面上登录一次；之后会自动续期，不用再登录。</div>
+      {% endif %}
+      {% if t.last_message %}<div class="small {{ 'text-muted' if t.last_ok else 'text-danger' }} mt-1">{{ t.last_message }}{% if t.last_at %}（{{ t.last_at.strftime('%Y-%m-%d %H:%M') }} UTC）{% endif %}</div>{% endif %}
+
+      <div class="row g-2 mt-1">
+        <div class="col-md-6"><div class="border rounded p-2 h-100">
+          <div class="small text-muted">备份文件夹</div><code>{{ t.folder }}/</code>
+        </div></div>
+        <div class="col-md-6"><div class="border rounded p-2 h-100">
+          <div class="small text-muted">附件文件夹</div><code>{{ t.attachment_folder }}/</code>
+          <div class="small text-muted">里面是 <code>文库名/作者首字母/作者 年份 - 标题.pdf</code> 这样的结构</div>
+        </div></div>
+      </div>
+
+      <details class="mt-2"><summary class="small">修改连接和文件夹</summary>
+        <form method="post" action="/drives/{{ t.id }}/update" class="row g-2 mt-1">
+          <div class="col-sm-4"><label class="form-label">名字</label><input class="form-control" name="name" required value="{{ t.name }}"></div>
+          {% if t.backend == 'onedrive' %}
+          <div class="col-sm-8"><label class="form-label">微软应用（客户端）ID{% if onedrive_default %}（留空 = 用本站的应用）{% endif %}</label><input class="form-control" name="client_id" value="{{ t.client_id }}"></div>
+          {% else %}
+          <div class="col-sm-8"><label class="form-label">WebDAV 地址</label><input class="form-control" name="url" type="url" required value="{{ t.url }}"></div>
+          <div class="col-sm-6"><label class="form-label">用户名</label><input class="form-control" name="username" autocomplete="off" value="{{ t.username }}"></div>
+          <div class="col-sm-6"><label class="form-label">新的网盘密码（不改就留空）</label><input class="form-control" type="password" name="password" autocomplete="new-password"></div>
+          {% endif %}
+          <div class="col-sm-6"><label class="form-label">备份文件夹</label><input class="form-control" name="folder" value="{{ t.folder }}"></div>
+          <div class="col-sm-6"><label class="form-label">附件文件夹</label><input class="form-control" name="attachment_folder" value="{{ t.attachment_folder }}"></div>
+          <div class="col-12 form-text">{% if t.backend == 'onedrive' %}换了应用 ID 要重新点「连接 OneDrive」授权。OneDrive 的文件夹名不能含 " * : &lt; &gt; ? | \ 。{% else %}换服务器要重新填密码，旧服务器上的文件不会自动搬过去。{% endif %}改附件文件夹后，页面会提示把旧位置的附件搬过来。备份文件夹改了，以前的备份仍在原处、仍能下载。</div>
+          <div class="col-12"><button class="btn btn-sm btn-primary" type="submit">保存</button></div>
+        </form>
+      </details>
+    </div></div></div>
+  {% endfor %}
+
+  <div class="col-12"><div class="card"><div class="card-body">
+    <details {% if not targets %}open{% endif %}><summary><strong>添加网盘</strong></summary>
+      <form method="post" action="/drives" class="row g-2 mt-1" id="add-drive-form">
+        <div class="col-sm-4"><label class="form-label">类型</label>
+          <select class="form-select" name="backend" id="add-backend"><option value="webdav">WebDAV</option><option value="onedrive">OneDrive</option></select></div>
+        <div class="col-sm-8"><label class="form-label">名字</label><input class="form-control" name="name" required placeholder="我的网盘"></div>
+        <div class="col-sm-8 f-webdav"><label class="form-label">WebDAV 地址</label><input class="form-control" name="url" type="url" required placeholder="https://dav.jianguoyun.com/dav/"></div>
+        <div class="col-sm-6 f-webdav"><label class="form-label">用户名</label><input class="form-control" name="username" autocomplete="off"></div>
+        <div class="col-sm-6 f-webdav"><label class="form-label">密码（很多网盘要用「应用密码」）</label><input class="form-control" name="password" type="password" autocomplete="new-password"></div>
+        <div class="col-12 f-onedrive" hidden>
+          {% if onedrive_default %}
+            <div class="form-text">本站已配置微软应用，不用填 ID。保存后点「连接 OneDrive」，在微软页面上登录一次。</div>
+            <details class="mt-1"><summary class="small">用我自己的微软应用（一般不用）</summary>
+              <input class="form-control mt-1" name="client_id" disabled placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"></details>
+          {% else %}
+            <label class="form-label">微软应用（客户端）ID</label><input class="form-control" name="client_id" disabled required placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx">
+            <div class="form-text">在 Microsoft Entra 管理中心登记一个应用得到（管理员配置 ONEDRIVE_CLIENT_ID 后大家就不用填了）。保存后点「连接 OneDrive」，在微软页面上登录一次。</div>
+          {% endif %}</div>
+        <div class="col-sm-6"><label class="form-label">备份文件夹</label><input class="form-control" name="folder" value="{{ default_backup_folder }}"></div>
+        <div class="col-sm-6"><label class="form-label">附件文件夹</label><input class="form-control" name="attachment_folder" value="{{ default_files_folder }}"></div>
+        <div class="col-12"><label class="form-label">备份口令（至少 12 个字符；留空由系统生成）</label>
+          <input class="form-control" name="passphrase" type="password" autocomplete="new-password">
+          <div class="form-text">这个网盘上的每份备份都用它加密。系统会加密保存一份，但请自己也另存：服务器坏了就只能靠你手里这份。</div></div>
+        <div class="col-12"><button class="btn btn-primary" type="submit" id="add-submit">测试并保存</button>{{ fb(feedback, "add") }}</div>
+      </form>
+    </details>
+  </div></div></div>
+</div>
+<script>
+(function () {
+  var root = document.getElementById('drv-root');
+
+  function initAddForm() {
+    var sel = document.getElementById('add-backend');
+    if (!sel) return;
+    var apply = function () {
+      var od = sel.value === 'onedrive';
+      document.querySelectorAll('#add-drive-form .f-webdav').forEach(function (el) {
+        el.hidden = od; el.querySelectorAll('input').forEach(function (i) { i.disabled = od; });
+      });
+      document.querySelectorAll('#add-drive-form .f-onedrive').forEach(function (el) {
+        el.hidden = !od; el.querySelectorAll('input').forEach(function (i) { i.disabled = !od; });
+      });
+      document.getElementById('add-submit').textContent = od ? '保存，下一步连接 OneDrive' : '测试并保存';
+    };
+    sel.addEventListener('change', apply); apply();
+  }
+
+  function initPending() {
+    document.querySelectorAll('[id^="od-pending-"]').forEach(function (box) {
+      var status = box.querySelector('[data-status]');
+      var every = Math.max(3, parseInt(box.dataset.interval, 10) || 5) * 1000;
+      var timer = setInterval(function () {
+        if (Date.now() / 1000 > parseFloat(box.dataset.expires)) {
+          clearInterval(timer); status.textContent = '登录码已过期，请重新点「连接 OneDrive」。'; return;
+        }
+        fetch(box.dataset.poll, {method: 'POST', credentials: 'same-origin'})
+          .then(function (r) { return r.json(); })
+          .then(function (d) {
+            if (d.status === 'connected') { clearInterval(timer); location.href = '/drives'; }
+            else if (d.status === 'error') { clearInterval(timer); status.textContent = d.message; status.classList.add('text-danger'); }
+          })
+          .catch(function () { status.textContent = '暂时连不上服务器，稍后会重试…'; });
+      }, every);
+    });
+  }
+
+  // 后台任务（传附件、迁移、整理…）在跑时，每 6 秒取一次最新页面换掉内容，看得到进度。
+  // 你正在填表单（有输入框获得焦点、或展开了「修改/添加」）时不换，免得打断你。
+  function watchBusy() {
+    if (!root || root.dataset.busy !== '1') return;
+    var timer = setInterval(function () {
+      var a = document.activeElement;
+      if (a && /^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName)) return;
+      if (root.querySelector('details[open]')) return;
+      fetch('/drives', {credentials: 'same-origin'})
+        .then(function (r) { return r.ok ? r.text() : null; })
+        .then(function (html) {
+          if (!html) return;
+          var fresh = new DOMParser().parseFromString(html, 'text/html').getElementById('drv-root');
+          if (!fresh) return;
+          var kept = {};                              // 刚出现的操作结果：刷新页面内容时带过去
+          root.querySelectorAll('.ld-fb-slot').forEach(function (el) { if (el.firstElementChild) { kept[el.id] = el.innerHTML; } });
+          root.innerHTML = fresh.innerHTML;
+          Object.keys(kept).forEach(function (id) { var el = document.getElementById(id); if (el && !el.firstElementChild) { el.innerHTML = kept[id]; } });
+          root.dataset.busy = fresh.dataset.busy;
+          initAddForm();
+          if (root.dataset.busy !== '1') clearInterval(timer);
+        })
+        .catch(function () {});
+    }, 6000);
+  }
+
+  initAddForm(); initPending(); watchBusy();
+})();
+</script>
+{% endblock %}
