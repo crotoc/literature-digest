@@ -54,6 +54,19 @@ def _post(url: str, data: dict[str, str], transport: httpx.BaseTransport | None)
         raise RemoteUnavailable(f"连不上微软登录服务：{type(exc).__name__}") from exc
 
 
+_SINGLE_TENANT_HINT = (
+    "这个应用只允许你自己组织里的账号登录。到 Entra 管理中心 → 应用注册 → 这个应用 → 身份验证（Authentication）"
+    "→ 受支持的账户类型（Supported account types），改成「任何组织目录中的账户和个人 Microsoft 账户」后保存")
+
+
+def _explain_start_failure(code: str, description: str) -> str:
+    if "AADSTS50059" in description or "AADSTS50194" in description or "AADSTS70011" in description:
+        return f"{_SINGLE_TENANT_HINT}（{code}）"
+    if code in ("invalid_client", "unauthorized_client", "invalid_request"):
+        return f"应用 ID 不对，或应用没开「允许公共客户端流」（{code}）{description}"
+    return f"微软没有给出登录码（{code}）{description}"
+
+
 def _error(response: httpx.Response) -> tuple[str, str]:
     try:
         body = response.json()
@@ -73,9 +86,7 @@ def start_device_flow(client_id: str, *, transport: httpx.BaseTransport | None =
     response = _post(f"{AUTHORITY}/devicecode", {"client_id": client_id, "scope": SCOPE}, transport)
     if response.status_code != 200:
         code, description = _error(response)
-        if code in ("invalid_client", "unauthorized_client", "invalid_request"):
-            raise RemoteStoreError(f"应用 ID 不对，或应用没开「允许公共客户端流」（{code}）{description}")
-        raise RemoteStoreError(f"微软没有给出登录码（{code}）{description}")
+        raise RemoteStoreError(_explain_start_failure(code, description))
     body = response.json()
     return DeviceFlow(
         body["device_code"], body["user_code"], body.get("verification_uri", "https://microsoft.com/devicelogin"),

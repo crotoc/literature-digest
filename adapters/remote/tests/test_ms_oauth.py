@@ -74,3 +74,9 @@ def test_outage_is_unavailable():
     transport, _ = server((503, {}))
     with pytest.raises(RemoteUnavailable):
         ms_oauth.refresh_tokens("id", "r", transport=transport)
+
+
+def test_single_tenant_app_gets_a_specific_fix_not_a_vague_error():
+    transport, _ = server((400, {"error": "invalid_request", "error_description": "AADSTS50059: No tenant-identifying information"}))
+    with pytest.raises(RemoteStoreError, match="受支持的账户类型"):
+        ms_oauth.start_device_flow("id", transport=transport)
