@@ -34,6 +34,40 @@
         </div>
       </details>
     </div>
+    <div class="card-body border-bottom">
+      <details class="settings-help">
+        <summary>怎么设置？（第一次用先看这里）</summary>
+        <p class="mt-2 mb-1"><strong>这是什么：</strong>AI 打标签、AI 点评、AI 分组提案、把研究意图编译成检索式，全部要调用一个大模型。这里就是填「用哪家的模型、用你自己的哪把钥匙（API key）」的地方。本程序不自带模型，也不会替你付费——费用记在你自己的模型厂商账号上。</p>
+        <p class="mb-1"><strong>最短路径：</strong></p>
+        <ol>
+          <li>去下面「怎么新建一个连接」里挑一家（OpenAI / DeepSeek / Anthropic 等），照着拿到 API key。</li>
+          <li>点页面下方的 <strong>＋ 加一个连接</strong>，填好后点「保存」。</li>
+          <li>回到列表，点那一行的 <strong>测一下</strong>，看 ✓ 图标：带绿点 = 通了，带红色 <strong>!</strong> = 没通，点开 ✓ 能看原因。</li>
+          <li>第一条连接不一定自动是默认；若这一行没有 <strong>★</strong>，点「设为默认」。没有设成默认时，程序会用第一个启用着的连接。</li>
+        </ol>
+        <p class="mb-1"><strong>这一行上各个图标和按钮：</strong></p>
+        <ul class="mb-1">
+          <li><strong>⚙</strong>：点开看这条连接的 provider、模型、base_url。</li>
+          <li><strong>✓</strong>：上次「测一下」的结果和时间；没有圆点 = 还没测过。</li>
+          <li><strong>★</strong>：默认连接，AI 的几件事不指定时都用它。</li>
+          <li><strong>绿点 / 红点</strong>：启用 / 已停用。停用的连接不会被使用。</li>
+          <li><strong>编辑</strong>：改连接名、模型、base_url、换 API key（provider 不能改，要换就删了重建）。</li>
+          <li><strong>设为默认 / 启用·停用 / 删除</strong>：字面意思。删除只删这条连接，已经生成的标签、点评、检索式保留。</li>
+          <li><strong>测一下</strong>：会真的向模型厂商发一次最小的请求（要几秒，极少量的 token 费用）。请求超过 10 秒没返回就算失败。</li>
+        </ul>
+        <p class="mb-1"><strong>「测一下」常见报错和原因：</strong></p>
+        <ul class="mb-0">
+          <li>返回 <code>401</code> / <code>403</code>：key 填错、多了空格或已被删除/过期；或者这把 key 不属于你选的那家厂商。点「编辑」重新粘贴 key。</li>
+          <li>返回 <code>404</code>：base_url 填得不对（OpenAI 兼容类要不要带 <code>/v1</code>，以对应厂商的官方文档为准），或模型名不存在。</li>
+          <li>返回 <code>400</code>：常见是模型名拼错，或这个模型/端点不支持程序用的「JSON 输出」模式，换一个模型试试。</li>
+          <li>返回 <code>429</code>：请求太频繁或账户没有余额/额度了，去厂商后台充值或稍后再试。</li>
+          <li>「请求……失败」+ 超时：网络到不了该厂商（国内访问 OpenAI / Anthropic 常见），或 10 秒内没响应。</li>
+          <li>「无法解析主机名」：base_url 拼写错了。</li>
+          <li>「落在私网/内部网段，拒绝访问」：出于安全，程序不允许连 <code>localhost</code>、<code>192.168.x.x</code> 这类内网地址，所以本机跑的 Ollama 之类这里连不上，要用公网可访问的地址。</li>
+          <li>「缺少 api_key」：这条连接没有存 key，点「编辑」填一个。</li>
+        </ul>
+      </details>
+    </div>
     <div class="list-group list-group-flush">
       {% for profile in ai_profiles %}
       <div class="list-group-item">
@@ -110,6 +144,16 @@ base_url：{{ profile.config.base_url or "（用官方默认端点）" }}</div>
         <form method="post" action="/settings/ai-profiles/{{ profile.id }}/update"
               class="settings-edit" id="ai-edit-{{ profile.id }}"
               {% if not open_edit %}hidden{% endif %}>
+          <details class="settings-help">
+            <summary>怎么设置？</summary>
+            <ol class="mt-2 mb-0">
+              <li><strong>连接名</strong>：随便起，只用来区分，比如 <code>DeepSeek</code>。</li>
+              <li><strong>模型</strong>：必填，填厂商的模型名，要和厂商官方模型列表里的写法完全一致（比如 OpenAI 的 <code>gpt-4o-mini</code>）。模型名会更新换代，以厂商官方页面为准；写错会在「测一下」里报 400 / 404。</li>
+              <li><strong>base_url</strong>：留空 = 用官方默认地址（OpenAI 兼容类是 <code>https://api.openai.com/v1</code>，Anthropic 是 <code>https://api.anthropic.com</code>）。用 DeepSeek 等第三方时才填，见下方「新建」里的说明。清空这个框再保存 = 改回官方默认。</li>
+              <li><strong>新 API key</strong>：<strong>留空 = 保持原来的 key 不变</strong>。只有钥匙换了才需要粘贴新的；页面永远不会显示旧 key。</li>
+              <li>改完点「保存」，然后回列表点「测一下」确认通了（建议改完都重新测一次）。</li>
+            </ol>
+          </details>
           <label class="settings-field-label muted" for="ai-name-{{ profile.id }}">连接名</label>
           <input type="text" class="form-control form-control-sm" name="name"
                  id="ai-name-{{ profile.id }}" value="{{ profile.name }}"
@@ -154,6 +198,39 @@ base_url：{{ profile.config.base_url or "（用官方默认端点）" }}</div>
       <form method="post" action="/settings/ai-profiles/create"
             class="settings-edit" id="ai-new"
             {% if not open_new %}hidden{% endif %}>
+        <details class="settings-help">
+          <summary>怎么设置？（每个字段填什么、去哪拿 key）</summary>
+          <p class="mt-2 mb-1"><strong>先选 provider（只有两种）：</strong></p>
+          <ul>
+            <li><code>openai_compat</code>：OpenAI 官方，以及所有「兼容 OpenAI 接口」的服务（DeepSeek 等大多数国内外厂商和中转站）。程序会向 <code>base_url + /chat/completions</code> 发请求。</li>
+            <li><code>anthropic</code>：Anthropic 官方的 Claude。程序会向 <code>base_url + /v1/messages</code> 发请求。</li>
+          </ul>
+          <p class="mb-1"><strong>方案 A：OpenAI</strong>（provider 选 <code>openai_compat</code>）</p>
+          <ol>
+            <li>打开 <a href="https://platform.openai.com/api-keys" target="_blank" rel="noopener">https://platform.openai.com/api-keys</a>，登录（官方文档提示创建 key 需要可用的手机号验证；以官方页面为准）。</li>
+            <li>在该页面创建一个新的 API key，创建后立刻复制保存——一般只显示一次。账号需要有可用的付费额度才能调用，具体以官方 Billing 页面为准。</li>
+            <li>回到这里：模型填 <code>gpt-4o-mini</code> 这类官方模型名（可用模型以官方模型列表为准），base_url <strong>留空</strong>，API key 粘贴刚才的 key。</li>
+          </ol>
+          <p class="mb-1"><strong>方案 B：DeepSeek</strong>（provider 选 <code>openai_compat</code>）</p>
+          <ol>
+            <li>打开 <a href="https://platform.deepseek.com/api_keys" target="_blank" rel="noopener">https://platform.deepseek.com/api_keys</a>，登录后创建 API key，复制保存。账户可能需要先充值，以官方页面为准。</li>
+            <li>回到这里：base_url 填 <code>https://api.deepseek.com</code>（DeepSeek 官方文档的示例不带 <code>/v1</code>）；模型名以 <a href="https://api-docs.deepseek.com/" target="_blank" rel="noopener">官方文档</a>当前列出的为准（模型名会变，这里不写死）；API key 粘贴刚才的 key。</li>
+          </ol>
+          <p class="mb-1"><strong>方案 C：Anthropic（Claude）</strong>（provider 选 <code>anthropic</code>）</p>
+          <ol>
+            <li>打开 Claude Console <a href="https://platform.claude.com/" target="_blank" rel="noopener">https://platform.claude.com/</a> 登录；创建 key 的步骤见官方说明 <a href="https://platform.claude.com/docs/en/get-api-key" target="_blank" rel="noopener">Get your Claude API key</a>（按钮位置以官方页面为准）。</li>
+            <li>回到这里：模型填 Anthropic 官方模型列表里的名字（以官方为准，我们不写死）；base_url <strong>留空</strong>；API key 粘贴刚才的 key。</li>
+            <li>注意：claude.ai 聊天订阅和 API 是分开计费的，有聊天订阅不代表 API 能用，需要在 Console 里有 API 额度。</li>
+          </ol>
+          <p class="mb-1"><strong>其他兼容服务 / 中转站：</strong>provider 选 <code>openai_compat</code>，base_url 填该服务文档里给的「OpenAI 兼容」地址，通常以 <code>/v1</code> 结尾（程序会自己在后面接 <code>/chat/completions</code>，所以<strong>不要</strong>把 <code>/chat/completions</code> 写进去）；模型名和 key 都按该服务的说明填。</p>
+          <p class="mb-1"><strong>填写要点：</strong></p>
+          <ul>
+            <li>连接名：随便起，比如 <code>DeepSeek</code>。</li>
+            <li>API key：必填，保存时会被加密，之后页面上看不到。复制时别带前后空格（程序会去掉首尾空白）。key 相当于密码，别发给别人。</li>
+            <li>保存后 provider 不能改；填错了就删掉重建。</li>
+          </ul>
+          <p class="mb-0"><strong>保存之后：</strong>回到列表，点那一行的「测一下」。报错怎么看见页面上方「怎么设置？（第一次用先看这里）」里的错误对照表。</p>
+        </details>
         <label class="settings-field-label muted" for="ai-provider-new">provider</label>
         <select name="provider" id="ai-provider-new" class="form-select form-select-sm" aria-label="provider">
           {% for provider in ai_providers %}

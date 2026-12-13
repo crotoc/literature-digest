@@ -58,6 +58,37 @@
         </div>
       </details>
     </div>
+    <div class="card-body border-bottom py-2">
+      <details class="settings-help">
+        <summary>怎么设置？</summary>
+        <div class="mt-2 small">
+          <p class="mb-1"><strong>这是什么：</strong>补文献信息（作者、年份、期刊）和发现新文献/资助项目时，本服务会去访问 Crossref、PubMed、NIH RePORTER 这三个公开数据库。<strong>一个都不配也能用</strong>，只是排在匿名队伍里，用得多了容易被限流（请求被拒或变慢）。配凭据只是换一个更宽松的额度，不是开通权限。</p>
+          <p class="mb-1"><strong>三个来源各要填什么：</strong></p>
+          <ol class="mb-2">
+            <li><strong>Crossref</strong>：不需要注册，也没有 key。只需要在 <strong>mailto</strong> 里填一个你自己的邮箱，例如 <code>you@your-university.edu</code>（示例，换成你自己的）。本服务会把它附在请求里，Crossref 据此把你放进更宽额度的 polite pool，出问题时也能联系到你。邮箱以明文保存、页面上看得见，清空就是去掉。详细说明见 Crossref 官方文档「Tips for using the Crossref REST API」：<a href="https://www.crossref.org/documentation/retrieve-metadata/rest-api/tips-for-using-the-crossref-rest-api/" target="_blank" rel="noopener">crossref.org 文档</a>（具体政策以官方页面为准）。</li>
+            <li><strong>PubMed</strong>：凭据是 NCBI 的 <strong>API key</strong>。获取步骤：
+              <ol>
+                <li>打开 <a href="https://account.ncbi.nlm.nih.gov/" target="_blank" rel="noopener">https://account.ncbi.nlm.nih.gov/</a>，注册或登录 NCBI 账号（可用学校/Google 等方式登录）。</li>
+                <li>进入账号设置页（Account settings），找到「API Key Management」一栏，点「Create an API Key」。</li>
+                <li>复制生成的一长串字符，粘贴到本页「凭据」框里。加密保存后页面上不会再显示，之后「编辑」时留空表示不改。</li>
+              </ol>
+              官方说明：<a href="https://support.nlm.nih.gov/kbArticle/?pn=KA-05317" target="_blank" rel="noopener">NCBI API key 说明</a>（有 key 可提高请求频率上限，具体数字以官方页面为准；菜单文字以 NCBI 当前页面为准）。
+            </li>
+            <li><strong>NIH RePORTER</strong>（美国 NIH 资助项目库）：什么都不用填，没有 key、没有邮箱，登记一条只是为了能在这里启停和测试。官方 API 文档：<a href="https://api.reporter.nih.gov/" target="_blank" rel="noopener">api.reporter.nih.gov</a>。</li>
+          </ol>
+          <p class="mb-1"><strong>怎么加：</strong>点下面「＋ 加一个凭据」，选来源、起个名字（例如 <code>Crossref（我的邮箱）</code>），Crossref 填「明文配置项」，PubMed 填「凭据」，另一格留空即可，然后保存。每个来源可以存多条，但每个来源各自只用一条：带 ★ 的，没有 ★ 就用第一条启用着的。</p>
+          <p class="mb-1"><strong>怎么测试：</strong>点那一行的「测一下」，会真的向对应数据库发一次查询（几秒）。结果在 ✓ 图标里：Crossref 会提示「Crossref 连接正常（mailto=…）」，PubMed 会提示「PubMed 连接正常（api_key=已设置/未设置）」。注意：<strong>没填邮箱或 key 时测试也会通过</strong>，它只证明网络通、不证明你的邮箱/key 有效，所以「已设置」才是你该核对的那一项。</p>
+          <p class="mb-0"><strong>常见问题：</strong></p>
+          <ul class="mb-0">
+            <li>提示「查询 … 失败」：多半是服务器连不上外网、被防火墙拦了，或对方服务临时不可用/限流，稍后重试；错误原文会显示在 ✓ 里。</li>
+            <li>保存时被拒、提示「没有明文配置项」或「没有凭据字段」：填错了框。Crossref 只填「明文配置项」，PubMed 只填「凭据」，NIH RePORTER 两格都不要填。</li>
+            <li>PubMed 的 key 填错了不会在测试里报错，但之后请求可能被 NCBI 拒绝；如果怀疑，重新复制一遍 key，在「编辑」里填新的覆盖。</li>
+            <li>想去掉 PubMed 的 key：本页「编辑」留空是「不改」，不是清空；要去掉请删除这条凭据重新建一条不带 key 的。</li>
+            <li>停用或删除后，这个来源会退回到别的启用着的那条，一条都没有就走匿名额度。</li>
+          </ul>
+        </div>
+      </details>
+    </div>
     <div class="list-group list-group-flush">
       {% for connection in connections %}
       {% set source = connection.config.source %}
@@ -185,6 +216,17 @@ API 地址：{{ spec.base_url }}
       <form method="post" action="/settings/connections/create"
             class="settings-edit" id="src-new"
             {% if not open_new %}hidden{% endif %}>
+        <details class="settings-help">
+          <summary>怎么设置？</summary>
+          <ol class="small mt-2 mb-2">
+            <li>「来源」选 Crossref / PubMed / NIH RePORTER 之一；换来源要重新建一条。</li>
+            <li>「连接名」只是给你自己看的标签，例如 <code>PubMed（我的 key）</code>。</li>
+            <li>「明文配置项」只有 Crossref 用：填你的邮箱，例如 <code>you@your-university.edu</code>（换成自己的）。</li>
+            <li>「凭据」只有 PubMed 用：粘贴 NCBI 账号里生成的 API key（获取方法见卡片顶部的「怎么设置？」）。</li>
+            <li>NIH RePORTER 两格都留空。填错那一格保存时会被拒绝并提示。</li>
+            <li>保存后点那一行的「测一下」验证。</li>
+          </ol>
+        </details>
         <label class="settings-field-label muted" for="src-source-new">来源</label>
         <select name="source" id="src-source-new" class="form-select form-select-sm" aria-label="来源">
           {% for spec in source_specs %}

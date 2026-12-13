@@ -39,6 +39,32 @@
         </div>
       </details>
     </div>
+    <div class="card-body border-bottom py-2">
+      <details class="settings-help">
+        <summary>怎么设置？</summary>
+        <div class="small mt-2">
+          <p><strong>这是什么：</strong>应用自己的运行记录（已脱敏）。这里没有需要"设置"的开关，只有查看、筛选、导出、清空。
+            某个功能失败了（导入、定时发现、推送、AI 调用等），先来这里看当时发生了什么。</p>
+          <p><strong>什么时候用：</strong>操作后提示失败、定时任务没反应、需要把问题发给别人排查时。</p>
+          <ul>
+            <li><strong>展开查看</strong>：点下面"展开查看最近的日志"才会加载，只显示最近 50 条，到上限会提示。</li>
+            <li><strong>级别</strong>下拉：选 <code>WARNING</code> 就只看 WARNING 及更严重的（<code>ERROR</code>、<code>CRITICAL</code>）；
+              先选 <code>ERROR</code> 最快找到失败原因。可选 DEBUG / INFO / WARNING / ERROR / CRITICAL，默认"全部级别"。</li>
+            <li><strong>按消息内容搜索</strong>：输入关键词（不分大小写，只搜消息正文），回车或点「筛选」。例：<code>intent</code>、<code>timeout</code>、某个文献标题。</li>
+            <li><strong>导出</strong>：下载整份日志（JSONL 文本文件，一行一条），不受 50 条限制，并带上你当前填的级别和关键词筛选。要把问题发给别人时先筛 <code>ERROR</code> 再导出。</li>
+            <li><strong>清空日志</strong>：<strong>不可撤销</strong>，清掉整个日志文件，不只是当前筛出来的几条。清之前想留底就先导出。</li>
+          </ul>
+          <p><strong>怎么试一下：</strong>展开 → 级别选 <code>ERROR</code> → 点「筛选」；没有条目说明最近没有错误，这是好事。
+            想看某次操作的记录，把级别改回"全部级别"，再按关键词搜。</p>
+          <p><strong>常见问题：</strong></p>
+          <ul>
+            <li>显示"没有匹配的日志条目"：筛选条件太严，或日志刚被清空过，放宽条件再试。</li>
+            <li>日志里看不到令牌、密码、API key：这是设计如此，已自动脱敏；但别把日志随意贴到公开场合。</li>
+            <li>看不到更早的记录：列表只给最近 50 条，请用「导出」。</li>
+          </ul>
+        </div>
+      </details>
+    </div>
     <details class="logs-details" ontoggle="__onLogsToggle(this)">
       <summary class="logs-summary">展开查看最近的日志（展开才加载）</summary>
       <div class="card-body">

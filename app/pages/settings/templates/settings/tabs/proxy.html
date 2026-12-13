@@ -90,6 +90,37 @@
         </div>
       </details>
     </div>
+    <div class="card-body border-bottom py-2">
+      <details class="settings-help">
+        <summary>怎么设置？</summary>
+        <div class="mt-2 small">
+          <p class="mb-1"><strong>这是什么：</strong>很多期刊文章在付费墙后面，但你所在的学校/医院/研究所订阅了。图书馆通常提供一个「代理入口」（常见的叫 EZproxy，也有 OpenAthens 等），登录后经它访问出版商就等于在校内。这里存的就是那条入口地址，取全文遇到付费墙时本服务会用它再试一次。<strong>不属于任何机构、或不需要付费文章，就不用配。</strong></p>
+          <p class="mb-1"><strong>去哪里拿地址（需要你自己去图书馆网站找，各校不同）：</strong></p>
+          <ol class="mb-2">
+            <li>打开你们学校图书馆官网，搜索「off-campus access」「remote access」「proxy」「EZproxy」「校外访问」之类的页面，或直接问图书馆馆员。</li>
+            <li>找到一条形如 <code>https://proxy.library.example.edu/login?url=</code> 的前缀地址（有的页面叫「proxy prefix」或「bookmarklet」）。</li>
+            <li>把文章地址的位置换成 <code>$@</code>。例如图书馆给的是 <code>https://proxy.library.example.edu/login?url=</code>，就填 <code>https://proxy.library.example.edu/login?url=$@</code>。（<code>example.edu</code> 是示例，换成你们学校自己的域名。）</li>
+            <li>也可以在「＋ 加一个代理」里先用搜索框找你的学校：输入学校英文名的几个字母，点结果会把名字和地址填进下面两个框（清单来自 Paperpile 扩展，可能过期，请核对是否和图书馆给的一致），然后还要自己点「保存」。清单里没有就手填。</li>
+            <li>OpenAthens 等不是「前缀 + 网址」形式的入口，本页只支持带 <code>$@</code> 的地址形式；是否适用以你们图书馆的说明为准。</li>
+          </ol>
+          <p class="mb-1"><strong>填什么：</strong>「名字」随意（留空则用地址里的主机名）；「代理地址」必须含 <code>$@</code>，保存时只检查这一点（没有 <code>$@</code> 会提示「代理地址里必须有 $@ 占位符」，空的会提示「代理地址不能为空」），不会验证能否连通。你的第一条代理会自动成为生效的那一条（★）；之后再加的需要点「设为生效」才会改用。同一时刻只有一条生效。</p>
+          <p class="mb-1"><strong>怎么登录和测试：</strong>这两步都要靠「浏览器扩展」（见「浏览器扩展」标签，需先装好并填入令牌），因为登录状态只在你自己的浏览器里。</p>
+          <ol class="mb-2">
+            <li>点下面的「去登录」：扩展会弹出一个真实标签页，在里面走完学校的登录（用户名密码、SSO、手机确认等），登完这个标签页会自己关。</li>
+            <li>点「测一下」：扩展会在后台访问一个出版商站点（Wiley Online Library）看最终落在哪儿，几秒到半分钟后结果出现在按钮旁边，不用刷新。落在该站点算「通了」；被踢到学校登录页算「没登录」。这两个按钮作用在 ★ 那一条上，只有已有生效代理时才会显示。</li>
+          </ol>
+          <p class="mb-0"><strong>常见问题：</strong></p>
+          <ul class="mb-0">
+            <li>点「测一下」后一直没有结果：多半是浏览器扩展没装、没填令牌或浏览器没开着；约半分钟后仍无回报就是这个原因，先去「浏览器扩展」标签检查。</li>
+            <li>显示「没登录」并落在学校域名：代理会话没建立或已过期，点「去登录」重新登一次再测。</li>
+            <li>提示「已经在测了」/「已经开着一个标签页在等你登录了」：上一次任务还没结束，稍等或去那个标签页看。</li>
+            <li>结果是「上一次」的结论，代理会话会过期，隔段时间再测一次。</li>
+            <li>地址保存了但取不到文章：地址可能抄错、学校不订阅这家出版社，或学校用的不是这种前缀式代理；请和图书馆确认。</li>
+            <li>想暂时不走代理：停用 ★ 那条，或删除它（已取回的 PDF 会保留）。</li>
+          </ul>
+        </div>
+      </details>
+    </div>
     <div class="list-group list-group-flush">
       {% for proxy in proxies %}
       {% set template = proxy_templates[proxy.id] %}

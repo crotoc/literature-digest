@@ -158,6 +158,25 @@
         <form method="post" action="/settings/ai-review-templates/{{ template.id }}"
               class="settings-edit" id="tpl-edit-{{ template.id }}"
               {% if not open_edit %}hidden{% endif %}>
+          <details class="settings-help">
+          <summary>怎么设置？</summary>
+          <p class="mt-2 mb-1"><strong>这是什么：</strong>一个模板 = 一种你想要的点评角度；勾上（启用）的模板会在一次请求里一起写出来，每个模板在文献卡片的 🤖 里对应一段。</p>
+          <ol>
+            <li><strong>先配好模型：</strong>这里的「✨ 用 AI 生成要求」以及实际点评都要用「AI 模型」页里的<strong>默认连接</strong>。还没配的话，先去 AI 模型那一页加一个并点「测一下」通过；否则会提示「还没有配置可用的 AI 模型连接」。</li>
+            <li><strong>名字：</strong>必填，只给你自己看，比如 <code>方法学审稿</code>。</li>
+            <li><strong>描述：</strong>用一句人话写你想要什么，比如 <code>我想知道它的做法站不站得住：样本量、有没有对照、统计怎么做的，看不出来的别替它圆</code>。</li>
+            <li><strong>给模型的要求：</strong>可以留空——留空时点评直接拿「描述」当要求。想更稳定就点 <strong>✨ 用 AI 生成要求</strong>，AI 会把描述改写成更具体的要求填进下面的框（要等几秒）；<strong>它不会自动保存</strong>，看一眼、想改就改，再点「保存」。之后你又改了描述，这一行的 ✨ 上会出现红色 <strong>!</strong>，表示要求是按旧描述生成的，可以点「✨ 重新生成要求」。你手动改过要求以后，它就不再算「AI 生成」了。</li>
+            <li><strong>保存</strong>后，这一行会出现。图标含义：📝 = 描述（有圆点表示写了）；✨ / ✍ = 要求是 AI 生成的 / 手写的（有圆点表示有内容）；最右边的绿点 / 红点 = 能用 / 被停用。点图标可以展开只读查看。</li>
+            <li><strong>启用 / 停用：</strong>只有启用的模板才会参与AI 点评。<strong>↑ ↓</strong> 调整顺序。<strong>删除</strong>只删模板本身。</li>
+          </ol>
+          <p class="mb-1"><strong>常见问题：</strong></p>
+          <ul class="mb-0">
+            <li>点「✨ 用 AI 生成要求」后提示「还没有配置可用的 AI 模型连接」：去 AI 模型页配置并启用一个连接。</li>
+            <li>生成时报错（401 / 404 / 429 / 超时等）：这是模型连接的问题，不是模板的问题，去 AI 模型页点「测一下」排查，对照表在那一页的「怎么设置？」里。</li>
+            <li>描述是空的就点生成：会提示先写一句描述再编译。</li>
+            <li>添加新模板时数量有上限（见卡片标题栏的「最多 N 个」）；到了上限就先删掉不用的再加。</li>
+          </ul>
+        </details>
           <label class="settings-field-label muted" for="tpl-name-{{ template.id }}">名字</label>
           <input type="text" class="form-control form-control-sm" name="name"
                  id="tpl-name-{{ template.id }}" value="{{ template.name }}"
@@ -222,6 +241,25 @@
       <form method="post" action="/settings/ai-review-templates"
             class="settings-edit" id="tpl-edit-0"
             {% if not open_new %}hidden{% endif %}>
+        <details class="settings-help">
+          <summary>怎么设置？</summary>
+          <p class="mt-2 mb-1"><strong>这是什么：</strong>一个模板 = 一种你想要的点评角度；勾上（启用）的模板会在一次请求里一起写出来，每个模板在文献卡片的 🤖 里对应一段。</p>
+          <ol>
+            <li><strong>先配好模型：</strong>这里的「✨ 用 AI 生成要求」以及实际点评都要用「AI 模型」页里的<strong>默认连接</strong>。还没配的话，先去 AI 模型那一页加一个并点「测一下」通过；否则会提示「还没有配置可用的 AI 模型连接」。</li>
+            <li><strong>名字：</strong>必填，只给你自己看，比如 <code>方法学审稿</code>。</li>
+            <li><strong>描述：</strong>用一句人话写你想要什么，比如 <code>我想知道它的做法站不站得住：样本量、有没有对照、统计怎么做的，看不出来的别替它圆</code>。</li>
+            <li><strong>给模型的要求：</strong>可以留空——留空时点评直接拿「描述」当要求。想更稳定就点 <strong>✨ 用 AI 生成要求</strong>，AI 会把描述改写成更具体的要求填进下面的框（要等几秒）；<strong>它不会自动保存</strong>，看一眼、想改就改，再点「保存」。之后你又改了描述，这一行的 ✨ 上会出现红色 <strong>!</strong>，表示要求是按旧描述生成的，可以点「✨ 重新生成要求」。你手动改过要求以后，它就不再算「AI 生成」了。</li>
+            <li><strong>保存</strong>后，这一行会出现。图标含义：📝 = 描述（有圆点表示写了）；✨ / ✍ = 要求是 AI 生成的 / 手写的（有圆点表示有内容）；最右边的绿点 / 红点 = 能用 / 被停用。点图标可以展开只读查看。</li>
+            <li><strong>启用 / 停用：</strong>只有启用的模板才会参与AI 点评。<strong>↑ ↓</strong> 调整顺序。<strong>删除</strong>只删模板本身。</li>
+          </ol>
+          <p class="mb-1"><strong>常见问题：</strong></p>
+          <ul class="mb-0">
+            <li>点「✨ 用 AI 生成要求」后提示「还没有配置可用的 AI 模型连接」：去 AI 模型页配置并启用一个连接。</li>
+            <li>生成时报错（401 / 404 / 429 / 超时等）：这是模型连接的问题，不是模板的问题，去 AI 模型页点「测一下」排查，对照表在那一页的「怎么设置？」里。</li>
+            <li>描述是空的就点生成：会提示先写一句描述再编译。</li>
+            <li>添加新模板时数量有上限（见卡片标题栏的「最多 N 个」）；到了上限就先删掉不用的再加。</li>
+          </ul>
+        </details>
         <label class="settings-field-label muted" for="tpl-name-0">名字</label>
         <input type="text" class="form-control form-control-sm" name="name"
                id="tpl-name-0"
@@ -363,6 +401,25 @@
         <form method="post" action="/settings/ai-tag-templates/{{ template.id }}"
               class="settings-edit" id="ttpl-edit-{{ template.id }}"
               {% if not open_edit %}hidden{% endif %}>
+          <details class="settings-help">
+          <summary>怎么设置？</summary>
+          <p class="mt-2 mb-1"><strong>这是什么：</strong>一个模板 = 一个你想按它打标签的角度；勾上（启用）的模板会合并进一次请求，给一篇文献打出一份合并后的标签列表（不是每个模板各出一份）。</p>
+          <ol>
+            <li><strong>先配好模型：</strong>这里的「✨ 用 AI 生成要求」以及实际打标签都要用「AI 模型」页里的<strong>默认连接</strong>。还没配的话，先去 AI 模型那一页加一个并点「测一下」通过；否则会提示「还没有配置可用的 AI 模型连接」。</li>
+            <li><strong>名字：</strong>必填，只给你自己看，比如 <code>研究对象</code>。</li>
+            <li><strong>描述：</strong>用一句人话写你想要什么，比如 <code>按研究对象打标签：物种、细胞类型、疾病或组织这类线索</code>。</li>
+            <li><strong>给模型的要求：</strong>可以留空——留空时打标签直接拿「描述」当要求。想更稳定就点 <strong>✨ 用 AI 生成要求</strong>，AI 会把描述改写成更具体的要求填进下面的框（要等几秒）；<strong>它不会自动保存</strong>，看一眼、想改就改，再点「保存」。之后你又改了描述，这一行的 ✨ 上会出现红色 <strong>!</strong>，表示要求是按旧描述生成的，可以点「✨ 重新生成要求」。你手动改过要求以后，它就不再算「AI 生成」了。</li>
+            <li><strong>保存</strong>后，这一行会出现。图标含义：📝 = 描述（有圆点表示写了）；✨ / ✍ = 要求是 AI 生成的 / 手写的（有圆点表示有内容）；最右边的绿点 / 红点 = 能用 / 被停用。点图标可以展开只读查看。</li>
+            <li><strong>启用 / 停用：</strong>只有启用的模板才会参与AI 打标签。<strong>↑ ↓</strong> 调整顺序。<strong>删除</strong>只删模板本身。</li>
+          </ol>
+          <p class="mb-1"><strong>常见问题：</strong></p>
+          <ul class="mb-0">
+            <li>点「✨ 用 AI 生成要求」后提示「还没有配置可用的 AI 模型连接」：去 AI 模型页配置并启用一个连接。</li>
+            <li>生成时报错（401 / 404 / 429 / 超时等）：这是模型连接的问题，不是模板的问题，去 AI 模型页点「测一下」排查，对照表在那一页的「怎么设置？」里。</li>
+            <li>描述是空的就点生成：会提示先写一句描述再编译。</li>
+            <li>添加新模板时数量有上限（见卡片标题栏的「最多 N 个」）；到了上限就先删掉不用的再加。</li>
+          </ul>
+        </details>
           <label class="settings-field-label muted" for="ttpl-name-{{ template.id }}">名字</label>
           <input type="text" class="form-control form-control-sm" name="name"
                  id="ttpl-name-{{ template.id }}" value="{{ template.name }}"
@@ -414,6 +471,25 @@
       <form method="post" action="/settings/ai-tag-templates"
             class="settings-edit" id="ttpl-edit-0"
             {% if not open_new %}hidden{% endif %}>
+        <details class="settings-help">
+          <summary>怎么设置？</summary>
+          <p class="mt-2 mb-1"><strong>这是什么：</strong>一个模板 = 一个你想按它打标签的角度；勾上（启用）的模板会合并进一次请求，给一篇文献打出一份合并后的标签列表（不是每个模板各出一份）。</p>
+          <ol>
+            <li><strong>先配好模型：</strong>这里的「✨ 用 AI 生成要求」以及实际打标签都要用「AI 模型」页里的<strong>默认连接</strong>。还没配的话，先去 AI 模型那一页加一个并点「测一下」通过；否则会提示「还没有配置可用的 AI 模型连接」。</li>
+            <li><strong>名字：</strong>必填，只给你自己看，比如 <code>研究对象</code>。</li>
+            <li><strong>描述：</strong>用一句人话写你想要什么，比如 <code>按研究对象打标签：物种、细胞类型、疾病或组织这类线索</code>。</li>
+            <li><strong>给模型的要求：</strong>可以留空——留空时打标签直接拿「描述」当要求。想更稳定就点 <strong>✨ 用 AI 生成要求</strong>，AI 会把描述改写成更具体的要求填进下面的框（要等几秒）；<strong>它不会自动保存</strong>，看一眼、想改就改，再点「保存」。之后你又改了描述，这一行的 ✨ 上会出现红色 <strong>!</strong>，表示要求是按旧描述生成的，可以点「✨ 重新生成要求」。你手动改过要求以后，它就不再算「AI 生成」了。</li>
+            <li><strong>保存</strong>后，这一行会出现。图标含义：📝 = 描述（有圆点表示写了）；✨ / ✍ = 要求是 AI 生成的 / 手写的（有圆点表示有内容）；最右边的绿点 / 红点 = 能用 / 被停用。点图标可以展开只读查看。</li>
+            <li><strong>启用 / 停用：</strong>只有启用的模板才会参与AI 打标签。<strong>↑ ↓</strong> 调整顺序。<strong>删除</strong>只删模板本身。</li>
+          </ol>
+          <p class="mb-1"><strong>常见问题：</strong></p>
+          <ul class="mb-0">
+            <li>点「✨ 用 AI 生成要求」后提示「还没有配置可用的 AI 模型连接」：去 AI 模型页配置并启用一个连接。</li>
+            <li>生成时报错（401 / 404 / 429 / 超时等）：这是模型连接的问题，不是模板的问题，去 AI 模型页点「测一下」排查，对照表在那一页的「怎么设置？」里。</li>
+            <li>描述是空的就点生成：会提示先写一句描述再编译。</li>
+            <li>添加新模板时数量有上限（见卡片标题栏的「最多 N 个」）；到了上限就先删掉不用的再加。</li>
+          </ul>
+        </details>
         <label class="settings-field-label muted" for="ttpl-name-0">名字</label>
         <input type="text" class="form-control form-control-sm" name="name"
                id="ttpl-name-0"

@@ -170,6 +170,55 @@
       </details>
     </div>
 
+    <div class="card-body border-bottom py-2">
+      <details class="settings-help">
+        <summary>怎么设置？</summary>
+        <div class="small mt-2">
+          <p><strong>这是什么：</strong>这里管的是"标签池"——一个文库里所有标签的清单，每行是一个标签，后面的数字是用在多少篇文献上。
+            给文献打标签在文献库页做（卡片上的「标签▾」）；这里管标签本身：停用、改颜色、归到分组、合并写法不同的、删掉不要的。
+            <strong>标签属于某个文库，不能跨库合并</strong>，所以要先在标题栏的下拉里选对文库。</p>
+          <p><strong>什么时候该来：</strong>标签越积越多、同一个概念有好几种写法（<code>单细胞</code> / <code>single-cell</code> / <code>Single Cell</code>）、
+            侧栏筛选时眼花时。标签不多时可以不管。</p>
+          <p><strong>每行的操作：</strong></p>
+          <ul>
+            <li><strong>停用 / 启用</strong>：停用后文献上打不上这个标签（下拉和侧栏里看不见），已经打过的关联保留，随时可启用回来。安全，不用确认。</li>
+            <li><strong>改色</strong>：选一个颜色，选完即保存；"默认"= 按名字自动算一个固定颜色。</li>
+            <li><strong>分组</strong>：把这个标签放进某个分组（先到下面"标签分组"卡片建好组），只影响侧栏怎么分堆。</li>
+            <li><strong>合并到…</strong>：把当前标签并进另一个已有标签，可在"合并后叫什么"里填新名字（留空 = 沿用目标标签的名字）。
+              两边的文献都挂上合并后的标签，被并掉的那个消失。<strong>不可撤销。</strong>例：把 <code>single cell</code> 并进 <code>single-cell</code>。</li>
+            <li><strong>删除</strong>：连同它在文献上的关联一起删掉（文献本身不动），要勾确认，<strong>不可撤销</strong>。只是想换名字就用"合并"。</li>
+            <li><strong>搜索标签</strong>：按名字里包含的文字过滤；标签多时每次只显示一部分，点「再显示 50 个」看更多。</li>
+            <li><strong>批量</strong>（标题栏）：勾选若干行后批量停用（可逆）或批量删除（要勾确认，不可撤销）。</li>
+          </ul>
+          <p><strong>"AI 打标签"是怎么回事：</strong>文献导入或点评时，AI 会按你在「AI」分区配置的<strong>标签模板</strong>
+            （"按研究方法打标签"之类的角度）给文献挑几个标签，新标签自动进入标签池。
+            这里的「<strong>AI 产出的标签用什么语言</strong>」下拉（账号级设置，点旁边「保存」才生效）：
+            选<strong>英文（推荐）</strong>时 AI 只产出英文标签，并统一写成全小写、词间用连字符（如 <code>single-cell</code>、<code>rna-seq</code>），
+            这样同一个概念不会因为大小写或中英混用变成两个标签；选<strong>中文</strong>则用中文标签。
+            它只影响以后新产出的标签，<strong>已有标签不会被自动改名</strong>——旧的混乱写法用下面三个 AI 按钮整理。</p>
+          <p><strong>三个 AI 整理按钮（标题栏，标签池里有标签时才出现）：</strong>点开后按「开始」，AI 在后台分析整个标签池并给出<strong>提案</strong>
+            （需要先配好默认 AI 连接，否则会提示失败）。<strong>提案不会改动任何东西</strong>，只有你点某一条的确认才会真改；
+            每条提案可修改"合并后的名字"，也可以「取消」这一条（只是从列表里去掉），或勾选后批量确认 / 批量取消，右上角 × 关闭整份提案。</p>
+          <ul>
+            <li><strong>AI 建议分组</strong>：按意思把相近的标签聚成堆——同义词、中英对照、缩写和全称
+              （如 <code>pd-1</code> + <code>programmed death 1</code>）。按代码，它的确认按钮是「确认分组」：
+              <strong>新建一个分组并把这几个标签放进去，标签本身不动，可随时改</strong>（不是合并）。</li>
+            <li><strong>AI 找重复标签</strong>：只找写法不同、概念相同的——大小写、单复数、全半角、错别字。确认后<strong>合并，不可撤销</strong>。</li>
+            <li><strong>AI 精简建议</strong>：一次给两类建议。"太细，建议合并"（只服务一两篇文献的标签并进更概括的标签，不可逆）；
+              "太泛，建议停用"（什么文献都能贴、没区分度的标签，可逆，随时能再启用）。</li>
+          </ul>
+          <p><strong>怎么试一下：</strong>先在一个小文库上点「AI 找重复标签」→「开始」，等几十秒，看提案是否合理；挑一条把名字改成你想要的，点确认，
+            标签池里会立刻看到合并结果。不放心就先对重要标签别点确认，或者先「停用」代替删除。</p>
+          <p><strong>常见错误：</strong></p>
+          <ul>
+            <li>点了「开始」报错或没结果：没有默认 AI 连接，或 AI 调用失败；去「AI 模型连接」检查。</li>
+            <li>合并 / 删除后想找回：做不到，建议先导出或只做停用。</li>
+            <li>想把两个库的同名标签合并：不支持，标签只在库内唯一。</li>
+            <li>停用的标签找不到了：它们在这张卡片里仍然列着，可在这里点「启用」。</li>
+          </ul>
+        </div>
+      </details>
+    </div>
     {% if not libraries %}
     <div class="list-group list-group-flush">
       <div class="list-group-item text-secondary">还没有任何文库——先去导入一点文献。</div>
@@ -292,6 +341,35 @@
       </details>
     </div>
 
+    <div class="card-body border-bottom py-2">
+      <details class="settings-help">
+        <summary>怎么设置？</summary>
+        <div class="small mt-2">
+          <p><strong>这是什么：</strong>标签多了以后，在文献库侧栏里很难扫。"标签分组"就是给标签分堆：
+            侧栏会按组加小标题，没分组的排最后；点某个小标题，就筛出带这一组里<strong>任意一个</strong>标签的文献。</p>
+          <p><strong>什么时候该改：</strong>标签超过二三十个、侧栏滚不动时。标签不多就不用分。</p>
+          <p><strong>怎么做：</strong></p>
+          <ol>
+            <li>点「＋ 加一个分组」，填<strong>分组名</strong>（例：<code>物种</code>、<code>方法</code>、<code>课题</code>），点「加上」。</li>
+            <li>给组放标签，有两种方式：在该组「编辑」里打勾选成员（列出全库标签，取消打勾 = 退出这个组）；
+              或回到上面"标签库"每一行点「分组」勾选所属的组（勾中哪些就是哪些，一个都不勾 = 不属于任何组）。
+              按代码，一个标签可以同时属于多个组（侧栏里会在每个组下各出现一次）。</li>
+            <li>「↑ / ↓」调整组在侧栏里的先后顺序。</li>
+          </ol>
+          <p><strong>每个按钮：</strong></p>
+          <ul>
+            <li><strong>停用 / 启用</strong>：对<strong>整组成员</strong>的批量开关——组里每个标签跟着停用或启用（连带改了几个会提示）；
+              反过来标签自己的状态不影响组。注意：启用整组时，原来被你单独停用的成员也会跟着启用。</li>
+            <li><strong>编辑</strong>：改名字、改成员。</li>
+            <li><strong>删除</strong>：要勾确认。<strong>只删分组，标签和文献都不动</strong>，里面的标签回到"未分组"；
+              但归属关系没法一键恢复，要重新一个个放回去。</li>
+          </ul>
+          <p><strong>怎么试一下：</strong>建一个组 → 在标签库某一行点「分组」勾上它 → 去文献库页看侧栏是否出现该组小标题 → 点小标题看筛选结果。</p>
+          <p><strong>常见错误：</strong>分组是库内的，换库要用上面"标签库"卡片的下拉；先建组再指派，没有分组时「分组」面板只会提示先去建；
+            侧栏里看不到某标签，先查它或它所在的组是不是被停用了。</p>
+        </div>
+      </details>
+    </div>
     {% if not libraries %}
     <div class="list-group list-group-flush">
       <div class="list-group-item text-secondary">还没有任何文库——先去导入一点文献。</div>

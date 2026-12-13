@@ -131,6 +131,56 @@
         </div>
       </details>
     </div>
+    <div class="card-body border-bottom py-2">
+      <details class="settings-help">
+        <summary>怎么设置？（每个框填什么、怎么测、常见报错）</summary>
+        <div class="small mt-2">
+          <p>
+            <strong>这是什么：</strong>文献库里「Share」面板要把分享链接用邮件发给别人，服务器就得有一个能发信的邮箱账号。
+            这里填的就是那个邮箱的 SMTP（发信）连接信息。不配也行，分享链接可以自己复制出去发。
+          </p>
+          <p>
+            <strong>先看限制（照代码如实写）：</strong>本软件只支持 <strong>用户名 + 密码（或应用专用密码）</strong> 登录 SMTP，
+            <strong>不支持 OAuth（网页授权登录 / XOAUTH2）</strong>。所以：
+          </p>
+          <ul>
+            <li><strong>Gmail</strong>：不能填普通登录密码，必须用「应用专用密码」（前提是账号开了两步验证）。</li>
+            <li><strong>Outlook / Hotmail / Microsoft 365</strong>：微软在逐步关闭 SMTP 的基本认证，很多账号即使用应用密码也会被拒，而本软件又不能走 OAuth。
+              遇到这种情况的替代做法：改用 Gmail 应用密码、学校/单位提供的 SMTP 中继，或国内邮箱（QQ、163 等，在邮箱设置里开启 SMTP 并生成「授权码」当密码填）。具体以微软官方页面为准。</li>
+          </ul>
+          <p><strong>步骤（以 Gmail 为例）：</strong></p>
+          <ol>
+            <li>打开 <a href="https://myaccount.google.com/security" target="_blank" rel="noopener">Google 账号 → 安全性</a>，先开启「两步验证」。</li>
+            <li>打开 <a href="https://myaccount.google.com/apppasswords" target="_blank" rel="noopener">myaccount.google.com/apppasswords</a>，输入一个名字（如 <code>ScholarMind</code>），点创建。入口的位置以 Google 官方页面为准，没开两步验证或被单位管理员禁用时这个页面不可用。</li>
+            <li>复制生成的 16 位密码（显示成四段只是为了好读，<strong>填的时候去掉空格</strong>）。它只显示一次。</li>
+            <li>点下面的「＋ 加一个发信配置」，按下表填写，点「保存」。</li>
+            <li>回到列表，点这一行的「测一下」，再点 📧 / ✓ 图标看结果。</li>
+          </ol>
+          <p><strong>每个框填什么：</strong></p>
+          <ul>
+            <li><strong>名字</strong>：只是给你自己看的标签，例如 <code>我的 Gmail</code>。留空就用服务器地址。</li>
+            <li><strong>发信服务器</strong>（必填）：邮箱服务商的 SMTP 主机名，例如 <code>smtp.gmail.com</code>。QQ 邮箱 <code>smtp.qq.com</code>、163 邮箱 <code>smtp.163.com</code> 等以各家帮助页为准。不要带 <code>smtp://</code> 或空格。</li>
+            <li><strong>端口</strong>：留空时按加密方式取默认值——STARTTLS 用 <code>587</code>，SSL/TLS 用 <code>465</code>，不加密用 <code>25</code>。通常留空即可。</li>
+            <li><strong>加密方式</strong>：端口和加密方式要配套。<code>587</code> ↔ STARTTLS（最常见，默认）；<code>465</code> ↔ SSL/TLS；<code>25</code> ↔ 不加密（只适合内网中继，密码会明文传输，不要用在公网）。</li>
+            <li><strong>用户名</strong>：登录账号，一般是完整邮箱，例如 <code>name@example.com</code>。留空表示不认证（仅内网中继可用）。</li>
+            <li><strong>发件人</strong>：留空 = 和用户名一样（推荐，Gmail 等不一致会拒信）。也可以写 <code>名字 &lt;name@example.com&gt;</code>。必须像一个邮件地址，不能有换行。</li>
+            <li><strong>应用密码</strong>：填上面生成的应用专用密码，<strong>不是</strong>邮箱登录密码。加密后存库，页面上永远不回填；编辑时留空 = 不改，要清掉请点「清掉密码」。</li>
+          </ul>
+          <p><strong>其他按钮：</strong>「测一下」只做「连接 → 登录 → 校验发件人格式」，<strong>不会真发信</strong>，所以它测不出对方收没收到；结果是上一次的，不是实时的。
+            「设为生效」决定多条配置里用哪条（★）；「停用」让这条暂时不能用；「删除」不用确认，会连应用密码一起删掉。</p>
+          <p><strong>常见错误和原因：</strong></p>
+          <ul>
+            <li><strong>「SMTP 认证被拒绝……：535」</strong>（或 534 / 530）：用户名或密码不对；Gmail 填了普通密码而不是应用密码；应用密码带着空格；应用密码已被吊销；服务商已关闭基本认证（Outlook 常见）。</li>
+            <li><strong>「连不上 SMTP 服务器：TimeoutError / ConnectionRefusedError」</strong>：主机名写错；端口被防火墙或云服务器厂商封了（25 端口尤其常见）；端口与加密方式不配套（如 465 选了 STARTTLS）。</li>
+            <li><strong>「连不上……SSLError / WRONG_VERSION_NUMBER」</strong>：加密方式选错了——587 应选 STARTTLS，465 应选 SSL/TLS。</li>
+            <li><strong>「SMTP 出错：SMTPNotSupportedError」</strong>：选了 STARTTLS 但服务器不支持，试试 SSL/TLS 或核对端口。</li>
+            <li><strong>「这不像一个邮件地址」/「邮件地址不能为空」</strong>：发件人（或用户名留空时的发件人）不是合法邮箱。</li>
+            <li>保存时提示「发信服务器地址不能为空」：主机是唯一必填项。</li>
+            <li>测试通了但对方收不到：多半进了垃圾箱，或发件人与登录账号不一致被服务商改写/拒绝。</li>
+          </ul>
+        </div>
+      </details>
+    </div>
     <div class="list-group list-group-flush">
       {% for profile in mail_profiles %}
       {% set cfg = mail_configs[profile.id] %}

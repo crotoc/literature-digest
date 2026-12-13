@@ -35,6 +35,32 @@
         </div>
       </details>
     </div>
+    <div class="card-body border-bottom py-2">
+      <details class="settings-help">
+        <summary>怎么设置？</summary>
+        <div class="small mt-2">
+          <p><strong>这是什么：</strong>决定文献库页工具栏「引用▾ → 复制格式化引用」复制出来的参考文献"长什么样"。
+            选中几篇文献点一下，每篇一行写进剪贴板，可以直接粘贴进论文稿。目前只有这一处用到它。</p>
+          <p><strong>什么时候该改：</strong>投稿的期刊或学校要求哪种引用格式，就选哪种。不确定就保持现状，随时能改，改了不会动文献本身。</p>
+          <p><strong>选什么：</strong>下拉里只有两个。</p>
+          <ul>
+            <li><code>apa</code>：作者-年份格式，期刊写<strong>全称</strong>。例：
+              <code>Chen, A., &amp; Wang, B. (2026). Trained immunity in lung macrophages. Nature Methods, 23(4), 511-520. https://doi.org/10.1000/xyz</code></li>
+            <li><code>vancouver</code>：医学常用的编号式，期刊写<strong>缩写</strong>。例：
+              <code>Chen A, Wang B. Trained immunity in lung macrophages. Nat Methods. 2026;23(4):511-520.</code></li>
+          </ul>
+          <p><strong>怎么试一下：</strong>1) 在这里选一种、点「保存」；2) 去文献库页勾选一两篇，点「引用▾ → 复制格式化引用」；
+            3) 粘贴到任意文本框看效果；不满意回来换另一种再试。</p>
+          <p><strong>常见问题：</strong></p>
+          <ul>
+            <li>换了样式但导出的 RIS / BibTeX 文件没变：正常，导出文件不受它影响。</li>
+            <li>期刊名显示成全称或缩写不符合预期：APA 优先用期刊全称、Vancouver 优先用缩写，缺哪个就退回用另一个。
+              想要缩写或全称，在文献的编辑表单里把对应的那个框补上。</li>
+            <li>想要 Nature / Cell 等别的格式：现在不支持，只有上面两种。</li>
+          </ul>
+        </div>
+      </details>
+    </div>
     <div class="card-body">
       <form method="post" action="/settings/citation-style" class="settings-form d-flex gap-2 align-items-center flex-wrap">
         <select name="style" class="form-select w-auto">

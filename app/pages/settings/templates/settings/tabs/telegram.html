@@ -39,6 +39,53 @@
         </div>
       </details>
     </div>
+    <div class="card-body border-bottom py-2">
+      <details class="settings-help">
+        <summary>怎么设置？（建机器人、拿 token、拿 chat id、测试、常见错误）</summary>
+        <div class="small mt-2">
+          <p><strong>这是什么：</strong>「推送目的地」= 一个机器人（bot token）+ 一个接收消息的群/频道（chat id）+ 可选的话题。研究意图有新文献时，软件用这个机器人往那个群里发消息。下面「加一个 Telegram 目的地」那个表单就是在填这三样。</p>
+          <p><strong>第一步：用 @BotFather 建机器人，拿 token</strong></p>
+          <ol>
+            <li>在 Telegram 里搜索并打开官方的 <a href="https://t.me/BotFather" target="_blank" rel="noopener">@BotFather</a>（认准名字旁边的蓝色认证标志）。</li>
+            <li>发送 <code>/newbot</code>，按提示先输入机器人的显示名（随意，如 <code>我的文献助手</code>），再输入用户名（必须以 <code>bot</code> 结尾且全网唯一，如 <code>my_lit_digest_bot</code>）。</li>
+            <li>成功后 BotFather 会回复一串 token，形如 <code>123456789:AAxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx</code>（冒号前是数字、后面是一长串字符）。复制它，填进「bot token」。<strong>token 等于机器人的密码，不要发给别人、不要贴到截图里。</strong>泄露了就在 BotFather 里用 <code>/revoke</code> 重新生成，再用本页的「换令牌」替换。详细说明以 <a href="https://core.telegram.org/bots/tutorial" target="_blank" rel="noopener">Telegram 官方教程</a>为准。</li>
+          </ol>
+          <p><strong>第二步：建群并把机器人拉进去</strong></p>
+          <ol>
+            <li>在 Telegram 里新建一个群（只放你自己和机器人即可），把刚建的机器人加为成员。</li>
+            <li>想用话题功能（把不同研究意图分到不同话题里，强烈推荐）：进入群设置，找到「话题 / Topics」并打开。打开后群会自动升级为超级群，群 id 会变成 <code>-100</code> 开头。菜单名称和位置因客户端版本而异，以 Telegram 官方说明为准。</li>
+            <li>把机器人设为管理员，并勾选「管理话题（Manage Topics）」权限（用到「自动新建话题」「换群」「每个研究意图专属话题」时必须；只往已有话题里发消息则只需要发消息权限）。</li>
+          </ol>
+          <p><strong>第三步：拿 chat id 和话题 id</strong></p>
+          <ol>
+            <li>群 / 超级群 / 频道的 id 是<strong>负数</strong>。超级群和频道一般是 <code>-100</code> 加一串数字，例如 <code>-1001234567890</code>，<strong>负号和 -100 前缀都要原样填</strong>。个人私聊的 id 是正数，本软件的推送面向群/频道。</li>
+            <li>最简单的方式：用浏览器打开该群里任意一条消息的链接（右键消息 → 复制消息链接），形如 <code>https://t.me/c/1234567890/5/12</code>。其中 <code>1234567890</code> 前面加上 <code>-100</code> 就是 chat id（<code>-1001234567890</code>），后面的 <code>5</code> 是该话题的话题 id（链接里第二段，在话题内复制的链接才有）。该方式只对私有群适用；公开群/频道的链接里是用户名。</li>
+            <li>公开频道或公开群可以直接填 <code>@频道名</code>（本软件按这个名字发送）。</li>
+            <li>另一种方式：在群里给机器人发一条消息，然后在浏览器打开 <code>https://api.telegram.org/bot&lt;你的token&gt;/getUpdates</code>，在返回里找 <code>"chat":{"id":-100…}</code>。<strong>注意：</strong>这个地址里有你的 token，不要分享；如果这个机器人已经被「命令机器人」占用着，getUpdates 会拿不到内容或报 409，这时改用上面的消息链接法。</li>
+            <li>General（主话题）不用填话题 id，留空即可。话题 id 只能填数字，填了非数字会被当作没填。</li>
+          </ol>
+          <p><strong>每个框填什么：</strong></p>
+          <ul>
+            <li><strong>chat id</strong>（必填）：<code>-1001234567890</code> 或 <code>@my_channel</code>。</li>
+            <li><strong>话题 id</strong>：开了话题的群才填，例如 <code>5</code>；不填 = 发到群本身（General）。</li>
+            <li><strong>名字</strong>：给自己看的标签，留空用 chat id。</li>
+            <li><strong>复用哪条已有目的地的 bot</strong>：想在同一个机器人下再加一个话题/群时选它，这样不用再填 token；选了复用，token 框留空。不复用则必须填 token（两者都不填会提示选一个）。</li>
+            <li><strong>bot token</strong>：BotFather 给的那串。加密保存，页面上看不到、取不回来。</li>
+          </ul>
+          <p><strong>怎么测试：</strong>点这一行的「测一下」。它<strong>只调用 getMe 验证 token 对不对，不会发任何消息</strong>，所以<strong>测不出</strong> chat id 对不对、机器人在不在群里、有没有发言权限。结果是上一次的，不是实时的。要确认真能收到，可以保存后到「研究意图」里触发一次推送（以界面上的实际入口为准）。通用（Apprise）目的地的「测一下」只校验 URL 格式。</p>
+          <p><strong>常见错误和原因</strong>（错误原文来自 Telegram，会显示在页面提示里）：</p>
+          <ul>
+            <li><code>Unauthorized</code> / token 不能用：token 抄错、多了空格、已被 /revoke。</li>
+            <li><code>Bad Request: chat not found</code>：chat id 写错（漏了负号或 -100）；机器人还没被拉进该群；频道没把机器人加为管理员。</li>
+            <li><code>Forbidden: bot is not a member of the … chat</code> / <code>bot was kicked</code>：机器人不在群里或被移除了。</li>
+            <li><code>message thread not found</code> / <code>TOPIC_CLOSED</code>：话题 id 写错，或话题已删除/已关闭；群没开话题功能时也不要填话题 id。</li>
+            <li><code>not enough rights</code>：机器人缺少发消息或「管理话题」权限。</li>
+            <li>chat id 以前能用，群开启话题后突然失效：群升级成超级群后 id 变了，重新取一次。</li>
+            <li>删除一条目的地会把它存的 token 一起删掉；复用 bot 加的目的地存的是复制的一份，不受影响。</li>
+          </ul>
+        </div>
+      </details>
+    </div>
     <div class="list-group list-group-flush">
       {% for row, is_command, purposes, is_apprise in dest_rows %}
       <div class="list-group-item">
@@ -111,6 +158,19 @@
           <code>bark://…</code>、<code>ntfy://主题</code>（<a href="https://github.com/caronc/apprise/wiki" target="_blank" rel="noopener">全部支持的平台</a>）。
           可以往任意地址发请求的 <code>json://</code> <code>http://</code> 等不收。
         </div>
+        <details class="settings-help mb-2">
+          <summary>怎么设置？</summary>
+          <div class="small mt-2">
+            <p><strong>是什么：</strong>不用 Telegram 时，也可以用 Apprise 的一条 URL 把消息推到 Discord、企业微信、Slack、Bark、ntfy 等。只能推送，不能当命令频道。</p>
+            <ol>
+              <li>去目标平台创建一个「机器人 / Webhook / 主题」，拿到它的 ID 和 token（例如 Discord：频道设置 → 集成 → Webhook；企业微信：群聊 → 添加群机器人，拿到 key。具体步骤以各平台官方页面为准）。</li>
+              <li>按 <a href="https://github.com/caronc/apprise/wiki" target="_blank" rel="noopener">Apprise 文档</a>里对应平台的格式拼 URL，例如 <code>discord://webhook_id/webhook_token</code>、<code>wecombot://key</code>、<code>ntfy://主题名</code>（示例为占位，请换成你自己的值）。</li>
+              <li>粘贴到「Apprise URL」，名字可空（留空用协议名），点「添加」。URL 加密保存，之后看不到。</li>
+              <li>点列表里这一行的「测一下」：只检查 URL 格式，<strong>不发消息</strong>。</li>
+            </ol>
+            <p><strong>常见错误：</strong>提示「不认识 xxx:// 这种 URL，或格式不对」= 协议名或参数写错；提示「出于安全考虑不支持 json:// http:// …」= 这些能往任意地址发请求的协议被禁了，请用具体平台的协议；格式对但收不到 = token/权限/网络问题，测一下发现不了。</p>
+          </div>
+        </details>
         <button type="submit" class="btn btn-sm btn-primary">添加</button>
       </form>
       {% if mirror_sources and mirror_targets %}
@@ -120,6 +180,17 @@
           旧群里的推送话题、命令话题和每个研究意图的专属话题，在新群里各建一个，并建好对应的目的地（用新群那条目的地的机器人）。
           先给新群加一条<strong>不带话题 id</strong>的目的地（群 General），机器人要有「管理话题」权限，群要开话题功能。下一步先预览，不会马上去建。
         </div>
+        <details class="settings-help mb-2">
+          <summary>怎么设置？</summary>
+          <div class="small mt-2">
+            <ol>
+              <li>在新群里：打开话题功能，把机器人拉进去并设为管理员，勾选「管理话题」权限（步骤见上面「推送目的地」的帮助）。</li>
+              <li>在下面「加一个 Telegram 目的地」里给新群加一条<strong>不填话题 id</strong>的目的地（可以选「复用 bot」或填新 bot 的 token），chat id 填新群的 <code>-100…</code>。</li>
+              <li>回到这里，「旧群」选原来的群，「新群」选刚加的那条，点「预览」。预览页会列出要建的话题，确认后才真正去建。</li>
+            </ol>
+            <p><strong>注意：</strong>只有 chat id 以 <code>-</code> 开头且没填话题 id 的目的地才会出现在「新群」下拉里；没有这个表单说明还没有旧群的话题目的地或没有符合条件的新群。建话题失败时 Telegram 的原话会显示出来，常见原因是群没开话题功能或机器人缺「管理话题」权限。</p>
+          </div>
+        </details>
         <label class="settings-field-label muted" for="mirror-source">旧群</label>
         <select class="form-select form-select-sm mb-2" name="source" id="mirror-source" required>
           {% for chat, count in mirror_sources %}<option value="{{ chat }}">{{ chat }}（{{ count }} 个话题目的地）</option>{% endfor %}
@@ -187,6 +258,39 @@
             <strong>安全前提：</strong>频道消息不带发送者身份，所以机器人只认<strong>频道本身</strong>。
             这个频道必须是<strong>私有的、只有你自己是管理员</strong>，bot 要是它的管理员（否则收不到消息），别往里加任何别人。
           </p>
+        </div>
+      </details>
+    </div>
+    <div class="card-body border-bottom py-2">
+      <details class="settings-help">
+        <summary>怎么设置？（命令频道、开关、一键建话题、常见问题）</summary>
+        <div class="small mt-2">
+          <p><strong>这是什么：</strong>命令机器人是一个后台服务，它在你指定的「命令频道」里读你发的话，让 AI 翻成软件命令（加文献、取全文、打标签、聊文献……）执行并回复。它和上面的「推送目的地」是两回事：推送是软件<strong>往外发</strong>消息，命令机器人是软件<strong>从频道里收</strong>你的消息。命令频道本身也只是上面目的地列表里的一条（用途标为「命令」）。</p>
+          <p><strong>安全前提（务必做到）：</strong>机器人只认「哪个频道」，不认「谁发的」（频道消息不带发送者）。所以命令频道必须是<strong>私有的、只有你本人是管理员/成员</strong>的群或频道，机器人是它的管理员（否则收不到消息）。不要拉任何别人进去，也不要把推送用的公共群当命令频道，否则那里的人都能指挥你的软件。</p>
+          <p><strong>推荐做法（一键）：</strong></p>
+          <ol>
+            <li>先按上面「推送目的地」的帮助建好机器人、一个<strong>仅你自己</strong>的私有群、开启话题功能、把机器人设为管理员并给「管理话题」权限，并在「推送目的地」里加好这个群的一条目的地。</li>
+            <li>在下方「一键：在推送群里自动新建命令话题」里，「用哪个目的地所在的群」选那条目的地，话题名字用默认的 <code>📚 文献命令</code> 即可，点「自动新建命令话题并选用」。成功后它会自动被选为命令频道。</li>
+            <li>回到上面的表单，勾选「开启命令机器人」，点「保存」。最迟 30 秒内开始收消息。</li>
+            <li>到命令话题里发一句话试试，例如发一个文献标题。机器人有回复就成功了。</li>
+          </ol>
+          <p><strong>手动做法：</strong>先在「推送目的地」里加一条指向私有群（或私有频道）的目的地（话题 id 填命令话题的数字，不用话题就留空），再在上面「命令频道」下拉里选它，勾选开启，保存。没选频道就开启会被拒绝。</p>
+          <p><strong>每个设置：</strong></p>
+          <ul>
+            <li><strong>开启命令机器人</strong>：总开关。还需要后台的 <code>literature-digest-bot</code> 服务在运行，没运行时勾了也没效果。</li>
+            <li><strong>命令频道</strong>：从已有 Telegram 目的地里选，显示格式「名字（chat id）」。</li>
+            <li><strong>聊天空闲多少分钟后自动结束</strong>：填页面标签里给出的范围内的整数，例如 <code>30</code>。「聊文献」模式下超过这个时间没说话就自动结束。</li>
+            <li><strong>一键建话题的「话题名字」</strong>：新话题的标题，随意。</li>
+          </ul>
+          <p><strong>同一个 token 只能一个实例收消息：</strong>Telegram 规定同一个机器人同一时刻只允许一个地方在拉取消息。如果你同时跑开发版和生产版，两边要用<strong>不同的机器人</strong>（各自在 BotFather 建一个）。共用时两边会互抢，日志一直出现 <code>409 Conflict</code>，表现为命令时灵时不灵。别处也不要对同一个 token 调用 getUpdates 或设置 webhook。</p>
+          <p><strong>常见问题和原因：</strong></p>
+          <ul>
+            <li>发了话没反应：没勾开启；没选命令频道；<code>literature-digest-bot</code> 服务没在跑；消息发在了别的群/话题（只认命令频道，选了话题 id 时以代码实现为准，建议在那个话题里发）；机器人没有读取权限（群里需要把它设为管理员，否则默认只收到 / 开头命令和提及）。</li>
+            <li>时灵时不灵、日志 409：两个实例共用了同一个机器人，见上。</li>
+            <li>一键建话题报错「这个群开了话题功能吗？」/ <code>not enough rights</code> / <code>the chat is not a forum</code>：群没开话题功能，或机器人没有「管理话题」权限。</li>
+            <li>提示「要先选一个命令频道才能开启」：先选频道再开启。</li>
+            <li>取全文遇到 SSO / 人机验证时只会通知你并停下；不可撤销的操作会先发确认按钮。</li>
+          </ul>
         </div>
       </details>
     </div>

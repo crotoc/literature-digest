@@ -100,6 +100,68 @@
         </div>
       </details>
     </div>
+    <div class="card-body border-bottom py-2">
+      <details class="settings-help">
+        <summary>怎么设置？</summary>
+        <div class="small mt-2">
+          <p><strong>这是什么：</strong>上传 PDF / 补充材料时，按"命名模板"给附件自动改名，比如把
+            <code>s41592-026-0123-x.pdf</code> 改成 <code>Chen 2026 - Trained immunity in lung macrophages.pdf</code>。
+            不配模板就保留你上传时的原名。可以存多条，但同一时刻只有带 ★ 的那一条生效。</p>
+          <p><strong>什么时候该改：</strong>下载下来的 PDF 文件名全是乱码编号、想一眼看出"谁、哪年、什么题目"时；
+            或想把附件按第一作者首字母分文件夹存网盘时。</p>
+          <p><strong>每个框填什么：</strong></p>
+          <ul>
+            <li><strong>名字</strong>：给自己看的备注，例如 <code>按作者年份</code>，不参与命名。</li>
+            <li><strong>正文 PDF</strong>（必填）：正文 PDF 的命名模板，例如
+              <code>[FIRSTAUTHOR:1]/[Authors:1] [year] - [Title]</code>。没标过正文的文献，最早上传的那个 PDF 算正文。</li>
+            <li><strong>其他附件</strong>（可留空）：补充材料等的模板，例如
+              <code>[FIRSTAUTHOR:1]/[Authors:1] [year] - [Filename]</code>。留空 = 这些附件保留原名。</li>
+            <li>后缀（<code>.pdf</code> 等）<strong>不用写</strong>，始终沿用原文件的后缀。</li>
+          </ul>
+          <p><strong>占位符逐个解释</strong>（方括号里的词，保存时会被换成文献的真实信息；示例文献是：
+            作者 Chen、Wang、Zhao，2026 年，标题 <em>Trained immunity in lung macrophages</em>，
+            期刊 Nat Methods / Nature Methods，23 卷 4 期，页码 511-520，出版方 Springer Nature；原文件名 <code>paper.pdf</code>）：</p>
+          <ul>
+            <li><code>[FIRSTAUTHOR:1]</code>：第一作者的姓，<code>:1</code> 表示只取前 1 个字符，全大写写法让它变大写。→ <code>C</code>。
+              常用来当文件夹名（按首字母分堆）。不写 <code>:1</code> 的 <code>[FIRSTAUTHOR]</code> → <code>CHEN</code>。</li>
+            <li><code>[Authors:1]</code>：作者的姓；对作者列表 <code>:1</code> 表示取<strong>前 1 位作者</strong>。→ <code>Chen</code>。
+              <code>[Authors:2]</code> → <code>Chen_Wang</code>，<code>[Authors:3]</code> → <code>Chen_Wang_Zhao</code>，
+              不写数字 <code>[Authors]</code> 则全部作者（用下划线连接）。</li>
+            <li><code>[year]</code>：年份。→ <code>2026</code>。</li>
+            <li><code>[Title]</code>：标题。→ <code>Trained immunity in lung macrophages</code>。
+              标题很长会超出文件系统长度，可用 <code>[Title:30]</code> 只取前 30 个字符（字符串类的 <code>:N</code> 是截断字符数）。</li>
+            <li><code>[Filename]</code>：这个附件<strong>上传时的原名（不含后缀）</strong>，原样保留、不改大小写。
+              主要给"其他附件"用，这样补充材料不会彼此撞名。→ <code>paper</code>（补充材料 <code>mmc1.xlsx</code> 则为 <code>mmc1</code>）。</li>
+          </ul>
+          <p>组合起来：<code>[FIRSTAUTHOR:1]/[Authors:1] [year] - [Title]</code> 渲染成
+            <code>C/Chen 2026 - Trained immunity in lung macrophages.pdf</code>；
+            其中 <code>/</code> 前面是文件夹（现在下载和显示只用最后一段文件名，文件夹留给网盘存附件时用）。
+            同样的模板写在"其他附件"里并用 <code>[Filename]</code>，补充材料 <code>mmc1.xlsx</code> 得到 <code>C/Chen 2026 - mmc1.xlsx</code>。</p>
+          <p><strong>其余可用占位</strong>（都以代码里的清单为准，写别的会在保存时被拒绝）：
+            <code>[lastauthor]</code> 末位作者的姓（→ zhao）、<code>[journal]</code> 期刊短名（→ Nat Methods，没有就用全称）、
+            <code>[journalfull]</code> 期刊全称、<code>[volume]</code> 卷（→ 23）、<code>[issue]</code> 期（→ 4）、
+            <code>[pages]</code> 页码（→ 511-520）、<code>[publisher]</code> 出版方、<code>[itemtype]</code> 条目类型（→ journal_article）。
+            占位名本身不分大小写。</p>
+          <p><strong>大小写规则：</strong>占位的<strong>写法</strong>决定输出。全小写 <code>[firstauthor]</code> → <code>chen</code>；
+            全大写 <code>[FIRSTAUTHOR]</code> → <code>CHEN</code>；首字母大写 <code>[Firstauthor]</code> / <code>[Title]</code>
+            → 只把第一个字母大写，其余保留原文。所以想保留标题原有大小写，要写 <code>[Title]</code> 而不是 <code>[title]</code>
+            （<code>[title]</code> 会把整个标题变成小写）。</p>
+          <p><strong>字面方括号：</strong>想在文件名里真的写 <code>[</code> 或 <code>]</code>，写成 <code>[[</code> 、<code>]]</code>。</p>
+          <p><strong>怎么试一下：</strong>1) 点「＋ 加一个命名模板」，填好名字和正文 PDF 模板，保存（占位名写错会当场报错）；
+            2) 点这一行的 <code>📝</code>，看它在上面那篇示例文献上渲染出来的样子；3) 满意就点「设为生效」（第一条模板加上就直接生效）；
+            4) 去文献库页上传一个 PDF 看实际文件名；5) 对已有附件想一起改，勾上卡片底部的确认框，点「按现在这条模板重整已有附件」
+            （只改名字不动文件，可以反复做；「取消生效」后再重整一次 = 全部还原成上传时的名字）。</p>
+          <p><strong>常见错误：</strong></p>
+          <ul>
+            <li>写了不认识的占位（如 <code>[doi]</code>、<code>[Author]</code>）：保存会被拒绝，现在没有 doi / pmid 占位。注意是 <code>[Authors]</code>（复数），不是 <code>[Author]</code>。</li>
+            <li>文献还没补元数据、占位取不到值：该占位渲染成空，多余的分隔符会被收掉；整条都是空时退回用原始文件名。</li>
+            <li><code>/</code> 不能放在模板开头或结尾，也不能连着写两个 <code>//</code>；字段内容里自带的 <code>/</code>、<code>:</code> 等会被换成空格。</li>
+            <li>改了模板，已经上传的附件没变：正常，只影响以后上传的，要改旧的用「重整」。</li>
+            <li>文件名重名：同一文献里重名的附件会自动在后面加 <code>(1)</code>、<code>(2)</code> 区分。</li>
+          </ul>
+        </div>
+      </details>
+    </div>
     <div class="list-group list-group-flush">
       {% for row in naming_templates %}
       <div class="list-group-item">
