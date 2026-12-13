@@ -107,6 +107,8 @@
       {% if active_thread %}
         <a class="chat-export-btn" data-chat-room-link{{ away }} href="{{ room_url or '/ai' }}"{% if not room_url %} hidden{% endif %}
            title="同一段聊天在「AI 控制」里的会话">在 AI 控制打开</a>
+        <button type="button" class="chat-export-btn" data-chat-search-toggle
+                title="在这场对话里搜索" aria-label="在这场对话里搜索">🔍 搜索</button>
         <button type="button" class="chat-export-btn" data-chat-export
                 title="导出这个会话为 .md" aria-label="导出这个会话为 .md">⬇ 导出会话</button>
         <form method="post" class="d-inline"{{ away }}
@@ -135,6 +137,13 @@
         </form>
       </div>
     {% else %}
+      <div class="chat-search" data-chat-search hidden>
+        <input type="search" data-chat-search-input placeholder="搜这场对话（Enter 下一个，Shift+Enter 上一个，Esc 关闭）" autocomplete="off">
+        <span class="chat-search-count muted" data-chat-search-count></span>
+        <button type="button" class="chat-export-btn" data-chat-search-prev title="上一个" aria-label="上一个">↑</button>
+        <button type="button" class="chat-export-btn" data-chat-search-next title="下一个" aria-label="下一个">↓</button>
+        <button type="button" class="chat-export-btn" data-chat-search-close title="关闭搜索" aria-label="关闭搜索">✕</button>
+      </div>
       <div class="chat-messages" data-chat-messages
            data-chat-updates="/l/{{ slug_and_id }}/works/{{ work.id }}/chat/threads/{{ active_thread.id }}/reply">
         {% include "library/_chat_turn.html" %}

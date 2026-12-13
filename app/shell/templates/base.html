@@ -449,6 +449,91 @@
         });
     }
   });
+
+  /* 聊天面板的对话内搜索：高亮所有命中，Enter / Shift+Enter 在命中间跳，Esc 关闭。
+   * 只读当前已渲染在页面上的消息文本；库页抽屉和 AI 控制里嵌的聊天页共用这一份。 */
+  (function () {
+    function parts(target) {
+      var panel = target.closest('[data-chat-shell]') || document;
+      return { panel: panel, bar: panel.querySelector('[data-chat-search]'),
+               input: panel.querySelector('[data-chat-search-input]'),
+               count: panel.querySelector('[data-chat-search-count]'),
+               box: panel.querySelector('[data-chat-messages]') };
+    }
+    function clear(box) {
+      box.querySelectorAll('mark.chat-hit').forEach(function (m) {
+        var p = m.parentNode; p.replaceChild(document.createTextNode(m.textContent), m); p.normalize();
+      });
+    }
+    function highlight(box, q) {
+      var low = q.toLowerCase(), nodes = [], w = document.createTreeWalker(box, NodeFilter.SHOW_TEXT), n;
+      while ((n = w.nextNode())) {
+        if (n.parentNode.closest('script,style,textarea,button')) { continue; }
+        if (n.nodeValue.toLowerCase().indexOf(low) >= 0) { nodes.push(n); }
+      }
+      nodes.forEach(function (node) {
+        var text = node.nodeValue, lower = text.toLowerCase(), frag = document.createDocumentFragment(), at = 0, i;
+        while ((i = lower.indexOf(low, at)) >= 0) {
+          frag.appendChild(document.createTextNode(text.slice(at, i)));
+          var m = document.createElement('mark'); m.className = 'chat-hit'; m.textContent = text.slice(i, i + q.length);
+          frag.appendChild(m); at = i + q.length;
+        }
+        frag.appendChild(document.createTextNode(text.slice(at)));
+        node.parentNode.replaceChild(frag, node);
+      });
+      return box.querySelectorAll('mark.chat-hit');
+    }
+    function run(target, keep) {
+      var p = parts(target); if (!p.box) { return; }
+      var cur = p.box.querySelector('mark.chat-hit.current'), idx = -1;
+      clear(p.box);
+      var q = p.input.value.trim();
+      if (!q) { p.count.textContent = ''; return; }
+      var hits = highlight(p.box, q);
+      if (!hits.length) { p.count.textContent = '没有找到'; return; }
+      idx = 0; p.hits = hits;
+      p.input.__idx = keep && p.input.__idx < hits.length ? p.input.__idx : 0;
+      go(p, hits, p.input.__idx);
+    }
+    function go(p, hits, i) {
+      hits = hits || p.box.querySelectorAll('mark.chat-hit');
+      if (!hits.length) { return; }
+      i = (i + hits.length) % hits.length; p.input.__idx = i;
+      hits.forEach(function (m) { m.classList.remove('current'); });
+      hits[i].classList.add('current'); hits[i].scrollIntoView({ block: 'center' });
+      p.count.textContent = (i + 1) + ' / ' + hits.length;
+    }
+    function step(target, d) {
+      var p = parts(target); if (!p.box) { return; }
+      var hits = p.box.querySelectorAll('mark.chat-hit');
+      if (!hits.length) { run(target); return; }
+      go(p, hits, (p.input.__idx || 0) + d);
+    }
+    function close(target) {
+      var p = parts(target); if (!p.bar) { return; }
+      clear(p.box); p.input.value = ''; p.count.textContent = ''; p.bar.hidden = true;
+    }
+    document.addEventListener('click', function (e) {
+      var t = e.target.closest('[data-chat-search-toggle],[data-chat-search-next],[data-chat-search-prev],[data-chat-search-close]');
+      if (!t) { return; }
+      var p = parts(t);
+      if (t.hasAttribute('data-chat-search-toggle')) {
+        if (!p.bar) { return; }
+        p.bar.hidden = !p.bar.hidden;
+        if (p.bar.hidden) { close(t); } else { p.input.focus(); p.input.select(); }
+      } else if (t.hasAttribute('data-chat-search-next')) { step(t, 1); }
+      else if (t.hasAttribute('data-chat-search-prev')) { step(t, -1); }
+      else { close(t); }
+    });
+    document.addEventListener('input', function (e) {
+      if (e.target.matches('[data-chat-search-input]')) { run(e.target); }
+    });
+    document.addEventListener('keydown', function (e) {
+      if (!e.target.matches || !e.target.matches('[data-chat-search-input]')) { return; }
+      if (e.key === 'Enter') { e.preventDefault(); step(e.target, e.shiftKey ? -1 : 1); }
+      else if (e.key === 'Escape') { e.preventDefault(); close(e.target); }
+    });
+  })();
   </script>
   {# ★ body_end 必须排在上面那段 `window.__poll` 定义之后：页面在 body_end 里
      通过 `window.__poll.register(...)` 挂自己的探针（文献库页的取件探针就在这里），

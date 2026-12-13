@@ -1521,3 +1521,12 @@ body:has(> .chat-embed) { overflow: hidden; }
    右栏最上面那块，只在抽屉里给它多留点顶部空间就够了，不用再分别处理
    messages/empty-state 两种情况。 */
 .chat-drawer .chat-grounding-badge { padding-top: 2.75rem; }
+
+/* 聊天面板的对话内搜索 */
+.chat-search { display: flex; align-items: center; gap: .35rem; padding: .35rem .5rem;
+               border-bottom: 1px solid rgba(128, 128, 128, .25); }
+.chat-search[hidden] { display: none; }
+.chat-search input { flex: 1; min-width: 0; }
+.chat-search-count { font-size: .8rem; white-space: nowrap; }
+mark.chat-hit { background: #ffe58a; color: inherit; border-radius: 2px; }
+mark.chat-hit.current { background: #ff9f43; }
