@@ -99,10 +99,11 @@
               学校/单位的 Workspace 账号可能被管理员禁了这一项。
             </li>
             <li>
-              <strong>Outlook / Hotmail</strong> — <code>smtp-mail.outlook.com</code> :
-              <code>587</code> : STARTTLS。应用密码在 account.microsoft.com → 安全 →
-              高级安全选项。微软正在逐步关掉 SMTP 基本认证，所以这里拿到 <code>535</code>
-              很可能是这条路已经关了，换 Gmail 或者学校的邮件中继。
+              <strong>Outlook / Hotmail / Microsoft 365</strong> — <strong>不要用这里的密码方式</strong>，
+              微软已经在逐步关掉 SMTP 密码认证。点下面的<strong>「＋ 添加 Outlook（登录授权）」</strong>，
+              在微软页面上登录一次、同意权限即可，不需要任何密码，令牌会自动续期。
+              （要求：管理员已在服务器上配好微软应用，且这个应用在 Entra 里加了 Microsoft Graph 的
+              委托权限 <code>Mail.Send</code>。）
             </li>
           </ul>
           <p>
@@ -140,13 +141,18 @@
             这里填的就是那个邮箱的 SMTP（发信）连接信息。不配也行，分享链接可以自己复制出去发。
           </p>
           <p>
-            <strong>先看限制（照代码如实写）：</strong>本软件只支持 <strong>用户名 + 密码（或应用专用密码）</strong> 登录 SMTP，
-            <strong>不支持 OAuth（网页授权登录 / XOAUTH2）</strong>。所以：
+            <strong>先看限制（照代码如实写）：</strong>SMTP 这一类配置只支持 <strong>用户名 + 密码（或应用专用密码）</strong>；
+            <strong>Outlook / Microsoft 365 走另一条路：微软账号授权（OAuth）</strong>，见下面。所以：
           </p>
           <ul>
             <li><strong>Gmail</strong>：不能填普通登录密码，必须用「应用专用密码」（前提是账号开了两步验证）。</li>
-            <li><strong>Outlook / Hotmail / Microsoft 365</strong>：微软在逐步关闭 SMTP 的基本认证，很多账号即使用应用密码也会被拒，而本软件又不能走 OAuth。
-              遇到这种情况的替代做法：改用 Gmail 应用密码、学校/单位提供的 SMTP 中继，或国内邮箱（QQ、163 等，在邮箱设置里开启 SMTP 并生成「授权码」当密码填）。具体以微软官方页面为准。</li>
+            <li><strong>Outlook / Hotmail / Microsoft 365</strong>：<strong>不要用这里的密码方式</strong>（微软在逐步关闭 SMTP 密码认证）。
+              点「＋ 添加 Outlook（登录授权）」，在微软页面上输入屏幕上的登录码、登录并同意一次，之后自动续期。
+              这个按钮只有在服务器配了微软应用（<code>ONEDRIVE_CLIENT_ID</code>，和 OneDrive 共用）时才出现；
+              该应用在 Entra 的「API 权限」里要加 Microsoft Graph 的<strong>委托权限 <code>Mail.Send</code></strong>
+              （<code>User.Read</code> 默认就有）。信是以你登录的那个邮箱的名义发出的，发件人不能改。
+              如果学校的 Entra 不允许用户自己同意应用权限，授权时会被拦下，需要管理员批准。
+              其他替代做法：Gmail 应用密码、学校/单位的 SMTP 中继，或国内邮箱（QQ、163 等，开启 SMTP 并生成「授权码」当密码填）。</li>
           </ul>
           <p><strong>步骤（以 Gmail 为例）：</strong></p>
           <ol>
@@ -189,12 +195,19 @@
           <div class="settings-row-main">
             <div class="settings-row-title">
               <span class="fw-bold">{{ profile.name }}</span>
+              {% if cfg.provider == "outlook" %}<span class="badge bg-azure-lt ms-1">Outlook</span>{% if not cfg.connected %}<span class="badge bg-warning-lt ms-1">未连接</span>{% endif %}{% endif %}
             </div>
             <div class="settings-panels">
+              {% if cfg.provider == "outlook" %}
+              <div class="settings-panel" data-panel="spec" hidden>Outlook / Microsoft 365（用微软账号授权，不用密码）
+{% if cfg.connected %}已连接的邮箱：{{ cfg.from_addr or "（还没读到）" }}{% else %}还没有连接——点右边的「连接」{% endif %}
+信是以这个邮箱的名义发出的，发件人不能改。授权令牌加密存在库里，会自动续期。</div>
+              {% else %}
               <div class="settings-panel" data-panel="spec" hidden>{{ cfg.host }}{% if cfg.port %}:{{ cfg.port }}{% endif %}（加密：{{ cfg.security }}）
 用户名：{{ cfg.username or "（没填——不认证）" }}
 发件人：{{ cfg.from_addr or "（没填）" }}
 应用密码：{% if profile.has_secret %}已存（页面上看不到，也取不回来）{% else %}没存{% endif %}</div>
+              {% endif %}
               <div class="settings-panel" data-panel="check" hidden>{% if profile.last_checked_at %}上次测试：{{ profile.last_checked_at }}
 结果：{% if profile.last_check_ok %}通了——{{ profile.last_check_message or "（没记）" }}{% else %}没通——{{ profile.last_check_message or "（没记）" }}{% endif %}
 
@@ -227,11 +240,18 @@
                     aria-label="{{ '启用中' if profile.enabled else '已停用' }}"></span>
             </span>
 
+            {% if cfg.provider == "outlook" %}
+            <form method="post" action="/settings/mail-profiles/{{ profile.id }}/outlook/start">
+              <button type="submit" class="btn btn-sm {{ 'btn-outline-secondary' if cfg.connected else 'btn-warning' }}"
+                      title="向微软要一个登录码，在微软页面上登录并同意一次；之后自动续期">{{ '重新连接' if cfg.connected else '连接' }}</button>
+            </form>
+            {% else %}
             <a class="btn btn-sm btn-outline-secondary"
                href="/settings?tab=mail&edit=mail-edit-{{ profile.id }}#mail"
                data-edit-panel="mail-edit-{{ profile.id }}"
                onclick="return __toggleSettingsEdit(this)"
                title="改名字 / 服务器 / 用户名 / 发件人 / 换密码">编辑</a>
+            {% endif %}
             {#- 已经生效的那一行没有这个按钮，但**位置要留着**（§39.C3）：不留的话
                 这一行的按钮组变窄，前面那组标记跟着右移，几行并排看是歪的。
                 占位用 span 而不是 disabled 的按钮——那仍然是个按钮，读屏会念出来。 -#}
@@ -268,7 +288,23 @@
           </div>
         </div>
 
+        {% if cfg.provider == "outlook" %}
+          {% set pend = outlook_pending.get(profile.id) %}
+          {% if pend %}
+          <div class="alert alert-warning mt-2 mb-0" id="ol-pending-{{ profile.id }}"
+               data-poll="/settings/mail-profiles/{{ profile.id }}/outlook/poll"
+               data-interval="{{ pend.interval }}" data-expires="{{ pend.expires_at }}">
+            <div>1. 打开 <a href="{{ pend.verification_uri }}" target="_blank" rel="noopener"><strong>{{ pend.verification_uri }}</strong></a>，用要发信的微软账号登录。</div>
+            <div>2. 输入这个码：<code class="fs-3 user-select-all">{{ pend.user_code }}</code></div>
+            <div>3. 点「继续」并同意权限（读取基本资料、代你发送邮件）。完成后这里会自动刷新。<span class="text-muted">（码约 15 分钟内有效，过期了重新点「连接」）</span></div>
+            <div class="small mt-1" data-status>等待你在微软页面上完成…</div>
+          </div>
+          {% elif not cfg.connected %}
+          <div class="alert alert-secondary mt-2 mb-0 small">还没有连接。点右上角的「连接」，按提示在微软页面上登录一次；之后会自动续期，不用再登录。</div>
+          {% endif %}
+        {% endif %}
         {% set open_edit = edit_panel == "mail-edit-" ~ profile.id %}
+        {% if cfg.provider != "outlook" %}
         <form method="post" action="/settings/mail-profiles/{{ profile.id }}/update"
               class="settings-edit" id="mail-edit-{{ profile.id }}"
               {% if not open_edit %}hidden{% endif %}>
@@ -289,6 +325,7 @@
             <button type="submit" class="btn btn-sm btn-primary">保存</button>
           </div>
         </form>
+        {% endif %}
       </div>
       {% else %}
       <div class="list-group-item text-secondary">
@@ -302,6 +339,12 @@
       <button type="button" class="btn btn-sm"
               data-edit-panel="mail-new" onclick="__toggleSettingsEdit(this)"
               title="加一条发信配置">＋ 加一个发信配置</button>
+      {% if outlook_available %}
+      <form method="post" action="/settings/mail-profiles/outlook" class="d-inline">
+        <button type="submit" class="btn btn-sm"
+                title="用微软账号登录授权（Outlook / Microsoft 365），不需要密码">＋ 添加 Outlook（登录授权）</button>
+      </form>
+      {% endif %}
       <form method="post" action="/settings/mail-profiles" class="settings-edit" id="mail-new"
             {% if edit_panel != "mail-new" %}hidden{% endif %}>
         {{ mail_fields(0, "", {"host": "", "port": "", "username": "", "from_addr": "", "security": "starttls"}, false) }}
@@ -313,3 +356,24 @@
       </form>
     </div>
   </div>
+
+  <script>
+    (function () {
+      document.querySelectorAll('[id^="ol-pending-"]').forEach(function (box) {
+        var status = box.querySelector('[data-status]');
+        var every = Math.max(3, parseInt(box.dataset.interval, 10) || 5) * 1000;
+        var timer = setInterval(function () {
+          if (Date.now() / 1000 > parseFloat(box.dataset.expires)) {
+            clearInterval(timer); status.textContent = '登录码已过期，请重新点「连接」。'; return;
+          }
+          fetch(box.dataset.poll, {method: 'POST', credentials: 'same-origin'})
+            .then(function (r) { return r.json(); })
+            .then(function (d) {
+              if (d.status === 'connected') { clearInterval(timer); location.href = '/settings?tab=mail#mail'; }
+              else if (d.status === 'error') { clearInterval(timer); status.textContent = d.message; status.classList.add('text-danger'); }
+            })
+            .catch(function () { status.textContent = '暂时连不上服务器，稍后会重试…'; });
+        }, every);
+      });
+    })();
+  </script>

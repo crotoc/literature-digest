@@ -82,8 +82,11 @@ def _tokens(body: dict, now: float) -> Tokens:
         raise RemoteStoreError("微软返回的登录信息不完整") from exc
 
 
-def start_device_flow(client_id: str, *, transport: httpx.BaseTransport | None = None) -> DeviceFlow:
-    response = _post(f"{AUTHORITY}/devicecode", {"client_id": client_id, "scope": SCOPE}, transport)
+def start_device_flow(
+    client_id: str, *, scope: str = SCOPE, transport: httpx.BaseTransport | None = None,
+) -> DeviceFlow:
+    """`scope` 默认是 OneDrive 的；发 Outlook 邮件传 `adapters.delivery.graph_mail.SCOPE`。"""
+    response = _post(f"{AUTHORITY}/devicecode", {"client_id": client_id, "scope": scope}, transport)
     if response.status_code != 200:
         code, description = _error(response)
         raise RemoteStoreError(_explain_start_failure(code, description))
@@ -94,11 +97,11 @@ def start_device_flow(client_id: str, *, transport: httpx.BaseTransport | None =
 
 
 def poll_device_flow(
-    client_id: str, flow: DeviceFlow, *, transport: httpx.BaseTransport | None = None,
+    client_id: str, flow: DeviceFlow, *, label: str = "OneDrive", transport: httpx.BaseTransport | None = None,
 ) -> Tokens | Pending:
     """问一次：用户点完了返回令牌，还没点完返回 `Pending`；过期/拒绝/出错抛异常。"""
     if time.time() >= flow.expires_at:
-        raise RemoteAuthError("登录码过期了，请重新点「连接 OneDrive」")
+        raise RemoteAuthError(f"登录码过期了，请重新点「连接 {label}」")
     now = time.time()
     response = _post(f"{AUTHORITY}/token", {
         "client_id": client_id, "grant_type": _DEVICE_GRANT, "device_code": flow.device_code}, transport)
@@ -112,24 +115,25 @@ def poll_device_flow(
     if code in ("authorization_declined", "access_denied"):
         raise RemoteAuthError("你在微软页面上拒绝了授权")
     if code in ("expired_token", "bad_verification_code"):
-        raise RemoteAuthError("登录码过期了，请重新点「连接 OneDrive」")
+        raise RemoteAuthError(f"登录码过期了，请重新点「连接 {label}」")
     if code in ("invalid_client", "unauthorized_client"):
         raise RemoteStoreError(f"应用 ID 不对，或应用没开「允许公共客户端流」（{code}）{description}")
     raise RemoteStoreError(f"登录失败（{code}）{description}")
 
 
 def refresh_tokens(
-    client_id: str, refresh_token: str, *, transport: httpx.BaseTransport | None = None,
+    client_id: str, refresh_token: str, *, scope: str = SCOPE, label: str = "OneDrive",
+    transport: httpx.BaseTransport | None = None,
 ) -> Tokens:
     now = time.time()
     response = _post(f"{AUTHORITY}/token", {
         "client_id": client_id, "grant_type": "refresh_token", "refresh_token": refresh_token,
-        "scope": SCOPE}, transport)
+        "scope": scope}, transport)
     if response.status_code == 200:
         return _tokens(response.json(), now)
     code, description = _error(response)
     if code == "invalid_grant":
-        raise RemoteAuthError("OneDrive 的授权已失效或被撤销，请到设置里重新连接")
+        raise RemoteAuthError(f"{label} 的授权已失效或被撤销，请到设置里重新连接")
     if response.status_code >= 500:
         raise RemoteUnavailable(f"微软登录服务暂时不可用（{response.status_code}）")
     raise RemoteStoreError(f"续期失败（{code}）{description}")

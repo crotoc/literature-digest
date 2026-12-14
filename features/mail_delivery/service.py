@@ -33,12 +33,17 @@ kind 是各 feature 自己的业务知识」。SMTP 的管理动作和数据源�
 
 from __future__ import annotations
 
+import json
+import time
 from collections.abc import Sequence
 
+from adapters.delivery import graph_mail
 from adapters.delivery.smtp import SECURITY_MODES, SmtpError
 from adapters.delivery.smtp import check as _smtp_check
 from adapters.delivery.smtp import send as _smtp_send
-from caps.probe import ProbeResult, run_check
+from adapters.remote import ms_oauth
+from caps.probe import ProbeResult, fail, run_check
+from caps.remotestore import RemoteStoreError
 from caps.secrets import derive_key
 from domain.connections import (
     ConnectionDTO,
@@ -126,6 +131,8 @@ def mail_config_of(profile: ConnectionDTO | None) -> dict:
         "username": username,
         "from_addr": str(cfg.get("from_addr") or "") or username,
         "security": str(cfg.get("security") or "starttls"),
+        "provider": str(cfg.get("provider") or "smtp"),
+        "connected": cfg.get("connected") is not False,
     }
 
 
@@ -140,11 +147,14 @@ def active_mail_profile(db, account_id: int) -> ConnectionDTO | None:
     信发不出去——而「悄悄发不出去」正是这条路上最难查的那种故障（页面上一切
     正常，只是分享的时候提示发信失败，理由还写的是别的）。
 
-    **没填主机的那条不算候选**：它发不出任何信，所以它不能是「生效的那条」。
+    **没填主机的那条不算候选**（Outlook 例外：它没有主机，登录成功了才算）：它发不出任何信，所以它不能是「生效的那条」。
     2026-10-23 之前主机不是必填的，所以老数据里可能有这种半截配置；新存的
     一律过 `_clean_mail_fields`，进不来。
     """
-    candidates = [row for row in list_mail_profiles(db, account_id) if row.enabled and mail_host_of(row)]
+    candidates = [
+        row for row in list_mail_profiles(db, account_id)
+        if row.enabled and (mail_host_of(row) or (is_outlook(row) and row.config.get("connected") is True))
+    ]
     defaults = [row for row in candidates if row.is_default]
     rows = defaults or candidates
     return rows[0] if rows else None
@@ -360,6 +370,11 @@ def check_mail_profile(db, *, account_id: int, profile_id: int, transport=None) 
     测不出「信能不能到达对方收件箱」——那件事只有真发一次才知道（§33.10-3）。
     """
     profile = _own_mail_profile(db, account_id=account_id, profile_id=profile_id)
+    if is_outlook(profile):
+        result = _outlook_check(db, profile, transport=transport)
+        record_check_result(db, profile.id, ok=result.ok, message=result.message)
+        db.commit()
+        return result
     password = (
         get_decrypted_secret(db, profile.id, secret_key=_secret_key()) if profile.has_secret else None
     )
@@ -405,8 +420,13 @@ def _active_for_send(db, account_id: int) -> tuple[ConnectionDTO, str | None]:
     """
     profile = active_mail_profile(db, account_id)
     if profile is None:
-        has_any = bool(list_mail_profiles(db, account_id))
+        rows = list_mail_profiles(db, account_id)
+        if any(is_outlook(row) and row.enabled and row.config.get("connected") is False for row in rows):
+            raise MailNotConfigured(OUTLOOK_NOT_CONNECTED)
+        has_any = bool(rows)
         raise MailNotConfigured(NO_ACTIVE_MAIL_PROFILE_ERROR if has_any else NO_MAIL_PROFILE_ERROR)
+    if is_outlook(profile):
+        return profile, None            # Outlook 的凭据是令牌（JSON），不是密码
     password = (
         get_decrypted_secret(db, profile.id, secret_key=_secret_key()) if profile.has_secret else None
     )
@@ -434,6 +454,9 @@ def send_mail(
     优化：它决定了用户的浏览器最多转多久。
     """
     profile, password = _active_for_send(db, account_id)
+    if is_outlook(profile):
+        _outlook_send(db, profile, to_addrs=to_addrs, subject=subject, body=body, transport=transport)
+        return
     _smtp_send(
         profile.config,
         password=password,
@@ -444,21 +467,172 @@ def send_mail(
     )
 
 
+# ── Outlook / Microsoft 365（OAuth，Graph 发信）──────────────────────────────
+#
+# 微软 365 默认关了 SMTP 密码认证，所以这一类配置不走 SMTP：同样存在 `kind="smtp"` 这张
+# 表里，`config["provider"] == "outlook"`，凭据（加密）是 JSON：`{"refresh_token", "flow"}`。
+# 登录用和 OneDrive **同一个**微软应用（`ONEDRIVE_CLIENT_ID`）、同一套设备码流程，
+# 只是多要一个 `Mail.Send` 权限（应用注册里要先加上）。
+
+OUTLOOK = "outlook"
+OUTLOOK_NOT_CONNECTED = "还没有连接 Outlook：到设置页「邮件发送」里点「连接」"
+
+#: 测试用：不为 None 时，Outlook 的联网（微软登录 + Graph）都走这个传输
+transport_override = None
+
+
+def is_outlook(profile: ConnectionDTO | None) -> bool:
+    return profile is not None and isinstance(profile.config, dict) and profile.config.get("provider") == OUTLOOK
+
+
+def _outlook_client_id(profile: ConnectionDTO) -> str:
+    return str(profile.config.get("client_id") or settings().onedrive_client_id or "")
+
+
+def _outlook_data(db, profile_id: int) -> dict:
+    raw = get_decrypted_secret(db, profile_id, secret_key=_secret_key())
+    return json.loads(raw) if raw else {}
+
+
+def _outlook_save(db, profile_id: int, data: dict) -> None:
+    rotate_secret(db, profile_id, secret_plain=json.dumps(data), secret_key=_secret_key())
+
+
+def add_outlook_profile(db, *, account_id: int, name: str = "") -> ConnectionDTO:
+    """加一条「Outlook」配置（还没登录：`connected=False`）。第一条自动设成生效。"""
+    first = not list_mail_profiles(db, account_id)
+    profile = create_connection(
+        db, account_id=account_id, kind=MAIL_CONNECTION_KIND, name=(name or "").strip() or "Outlook",
+        config={"provider": OUTLOOK, "connected": False, "from_addr": ""},
+        secret_plain="{}", secret_key=_secret_key(), is_default=first,
+    )
+    db.commit()
+    return profile
+
+
+def outlook_start(db, *, account_id: int, profile_id: int, transport=None) -> dict:
+    """开始设备码授权：向微软要一个临时码，存下来（加密），返回给页面显示的内容。"""
+    profile = _own_mail_profile(db, account_id=account_id, profile_id=profile_id)
+    if not is_outlook(profile):
+        raise SmtpError("这条配置不是 Outlook")
+    client_id = _outlook_client_id(profile)
+    if not client_id:
+        raise SmtpError("服务器还没配置微软应用 ID（ONEDRIVE_CLIENT_ID），联系管理员")
+    try:
+        flow = ms_oauth.start_device_flow(
+            client_id, scope=graph_mail.SCOPE, transport=transport or transport_override)
+    except RemoteStoreError as exc:
+        raise SmtpError(str(exc)) from exc
+    data = _outlook_data(db, profile.id)
+    data["flow"] = {"device_code": flow.device_code, "user_code": flow.user_code,
+                    "verification_uri": flow.verification_uri, "expires_at": flow.expires_at,
+                    "interval": flow.interval}
+    _outlook_save(db, profile.id, data)
+    db.commit()
+    return {"user_code": flow.user_code, "verification_uri": flow.verification_uri,
+            "expires_at": flow.expires_at, "interval": flow.interval}
+
+
+def outlook_pending(db, *, account_id: int, profile_id: int) -> dict | None:
+    """正在等用户在微软页面上点同意的那次授权（页面刷新后还能接着显示）；没有或已过期返回 None。"""
+    profile = _own_mail_profile(db, account_id=account_id, profile_id=profile_id)
+    if not is_outlook(profile):
+        return None
+    flow = _outlook_data(db, profile.id).get("flow")
+    if not flow or time.time() >= flow["expires_at"]:
+        return None
+    return {k: flow[k] for k in ("user_code", "verification_uri", "expires_at", "interval")}
+
+
+def outlook_poll(db, *, account_id: int, profile_id: int, transport=None) -> str:
+    """问微软一次。`"pending"`（还没点完）或 `"connected"`（已保存令牌、读出了邮箱）。
+    码过期、被拒绝、权限不对等抛 `SmtpError`。"""
+    profile = _own_mail_profile(db, account_id=account_id, profile_id=profile_id)
+    transport = transport or transport_override
+    data = _outlook_data(db, profile.id)
+    flow_data = data.get("flow")
+    if not flow_data:
+        raise SmtpError("没有正在进行的授权，请重新点「连接」")
+    flow = ms_oauth.DeviceFlow(flow_data["device_code"], flow_data["user_code"], flow_data["verification_uri"],
+                               flow_data["expires_at"], flow_data["interval"])
+    try:
+        result = ms_oauth.poll_device_flow(_outlook_client_id(profile), flow, label="Outlook", transport=transport)
+    except RemoteStoreError as exc:
+        if "过期" in str(exc) or "拒绝" in str(exc):
+            data.pop("flow", None)
+            _outlook_save(db, profile.id, data)
+            db.commit()
+        raise SmtpError(str(exc)) from exc
+    if isinstance(result, ms_oauth.Pending):
+        return "pending"
+    data.pop("flow", None)
+    data["refresh_token"] = result.refresh_token
+    _outlook_save(db, profile.id, data)
+    try:
+        address = graph_mail.whoami(result.access_token, transport=transport)
+    except SmtpError as exc:
+        update_connection(db, profile.id, config={**profile.config, "connected": True})
+        record_check_result(db, profile.id, ok=False, message=str(exc))
+        db.commit()
+        return "connected"
+    update_connection(db, profile.id, config={**profile.config, "connected": True, "from_addr": address})
+    record_check_result(db, profile.id, ok=True, message=f"Outlook 连接正常（{address}）")
+    db.commit()
+    return "connected"
+
+
+def _outlook_token(db, profile: ConnectionDTO, *, transport=None) -> str:
+    """用刷新令牌换一个新的 access token，**并把微软可能换发的新刷新令牌存回去**。"""
+    data = _outlook_data(db, profile.id)
+    if not data.get("refresh_token") or profile.config.get("connected") is False:
+        raise SmtpError(OUTLOOK_NOT_CONNECTED)
+    try:
+        tokens = ms_oauth.refresh_tokens(
+            _outlook_client_id(profile), data["refresh_token"], scope=graph_mail.SCOPE, label="Outlook",
+            transport=transport or transport_override)
+    except RemoteStoreError as exc:
+        raise SmtpError(str(exc)) from exc
+    if tokens.refresh_token != data["refresh_token"]:
+        _outlook_save(db, profile.id, {**data, "refresh_token": tokens.refresh_token})
+        db.commit()
+    return tokens.access_token
+
+
+def _outlook_send(db, profile, *, to_addrs, subject, body, transport=None) -> None:
+    token = _outlook_token(db, profile, transport=transport)
+    graph_mail.send(token, to_addrs=to_addrs, subject=subject, body=body,
+                    transport=transport or transport_override)
+
+
+def _outlook_check(db, profile, *, transport=None) -> ProbeResult:
+    try:
+        token = _outlook_token(db, profile, transport=transport)
+    except SmtpError as exc:
+        return fail(str(exc))
+    return graph_mail.check(token, transport=transport or transport_override)
+
+
 __all__ = [
     "MAIL_CONNECTION_KIND",
     "NO_ACTIVE_MAIL_PROFILE_ERROR",
     "NO_MAIL_PROFILE_ERROR",
+    "OUTLOOK",
     "SECURITY_MODES",
     "MailNotConfigured",
     "SmtpError",
     "active_mail_profile",
     "add_mail_profile",
+    "add_outlook_profile",
     "check_mail_profile",
     "delete_mail_profile",
     "is_configured",
+    "is_outlook",
     "list_mail_profiles",
     "mail_config_of",
     "mail_host_of",
+    "outlook_poll",
+    "outlook_pending",
+    "outlook_start",
     "parse_recipients",
     "send_mail",
     "set_active_mail_profile",

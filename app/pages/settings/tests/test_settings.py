@@ -2321,3 +2321,73 @@ def test_tag_library_shows_50_at_a_time_and_keeps_the_view_after_a_post(client):
     assert "tags_shown=100" in str(response.url)
     assert response.text.count('id="tag-row-') == 5 and "已停用" in response.text
 
+
+
+# ── 邮件：Outlook（微软账号授权）───────────────────────────────────────────────
+
+
+def _fake_microsoft(monkeypatch, *, approved):
+    """微软登录 + Graph 的一个最小假货；`approved` 是个可变 dict，测试里改它模拟用户点了同意。"""
+    import httpx
+
+    from features.mail_delivery import service as mail_service
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("/devicecode"):
+            return httpx.Response(200, json={"device_code": "secret-dev-code", "user_code": "WXYZ-9876",
+                                             "expires_in": 900, "interval": 5,
+                                             "verification_uri": "https://microsoft.com/devicelogin"})
+        if url.endswith("/token"):
+            if not approved["yes"]:
+                return httpx.Response(400, json={"error": "authorization_pending"})
+            return httpx.Response(200, json={"access_token": "at", "refresh_token": "rt", "expires_in": 3600})
+        if "/me" in url:
+            return httpx.Response(200, json={"mail": "me@outlook.example"})
+        return httpx.Response(500)
+
+    monkeypatch.setattr(mail_service, "transport_override", httpx.MockTransport(handle))
+
+
+def test_outlook_button_only_shows_when_the_site_has_a_microsoft_app(client, monkeypatch):
+    from infra.config import settings
+    _register(client, username="ol1", email="ol1@example.org")
+    monkeypatch.setattr(settings(), "onedrive_client_id", "", raising=False)
+    assert 'action="/settings/mail-profiles/outlook"' not in _tab(client, "mail")
+    monkeypatch.setattr(settings(), "onedrive_client_id", "app-id", raising=False)
+    assert 'action="/settings/mail-profiles/outlook"' in _tab(client, "mail")
+
+
+def test_outlook_connect_flow_shows_the_code_then_polling_connects(client, monkeypatch):
+    from infra.config import settings
+    monkeypatch.setattr(settings(), "onedrive_client_id", "app-id", raising=False)
+    approved = {"yes": False}
+    _fake_microsoft(monkeypatch, approved=approved)
+    _register(client, username="ol2", email="ol2@example.org")
+
+    created = client.post("/settings/mail-profiles/outlook", follow_redirects=True)
+    page = _tab(client, "mail") if created.status_code != 200 else created.text
+    card = _mail_card(page)
+    assert "WXYZ-9876" in card and "devicelogin" in card and "未连接" in card
+    assert "secret-dev-code" not in page                     # 设备码只在服务器这边
+    assert "/outlook/poll" in card
+
+    profile_id = int(card.split("/settings/mail-profiles/")[1].split("/")[0])
+    assert client.post(f"/settings/mail-profiles/{profile_id}/outlook/poll").json() == {"status": "pending"}
+    approved["yes"] = True
+    assert client.post(f"/settings/mail-profiles/{profile_id}/outlook/poll").json() == {"status": "connected"}
+
+    card = _mail_card(_tab(client, "mail"))
+    assert "me@outlook.example" in card and "未连接" not in card
+    assert "WXYZ-9876" not in card
+    assert "生效的是" in card                                # 第一条自动生效，连接后就能发信
+
+
+def test_outlook_poll_of_someone_elses_profile_is_not_found(client, monkeypatch):
+    from infra.config import settings
+    monkeypatch.setattr(settings(), "onedrive_client_id", "app-id", raising=False)
+    _fake_microsoft(monkeypatch, approved={"yes": True})
+    _register(client, username="ol3", email="ol3@example.org")
+    client.post("/settings/mail-profiles/outlook")
+    other = client.post("/settings/mail-profiles/9999/outlook/poll")
+    assert other.status_code in (403, 404) or other.json().get("status") == "error"

@@ -297,10 +297,15 @@ from features.mail_delivery import (
     SmtpError,
     active_mail_profile,
     add_mail_profile,
+    add_outlook_profile,
     check_mail_profile,
     delete_mail_profile,
+    is_outlook,
     list_mail_profiles,
     mail_config_of,
+    outlook_pending,
+    outlook_poll,
+    outlook_start,
     set_active_mail_profile,
     set_mail_profile_enabled,
     update_mail_profile,
@@ -1097,6 +1102,10 @@ def _mail_context(session, account_id: int) -> dict:
         # 下拉里的加密方式**从 adapter 的清单来**，不在模板里写死一份——
         # 写死的那份会和 adapter 真支持的那些漂。
         "mail_security_modes": [(mode, _SECURITY_LABELS.get(mode, mode)) for mode in SECURITY_MODES],
+        # Outlook（OAuth）：正在等用户在微软页面上点同意的那次授权；服务器配了微软应用才能连
+        "outlook_pending": {row.id: outlook_pending(session, account_id=account_id, profile_id=row.id)
+                            for row in profiles if is_outlook(row)},
+        "outlook_available": bool(settings().onedrive_client_id),
     }
 
 
@@ -1467,6 +1476,61 @@ def create_mail_profile_route(
         # 带着 edit= 回来，让新建那一块**继续开着**，否则用户填的东西全没了（§39.D6）
         return _back_to_settings(str(exc), edit_panel="mail-new", anchor="mail")
     return _back_to_settings(notice="加好了", anchor="mail")
+
+
+# ---- Outlook / Microsoft 365：用微软账号授权，不用 SMTP 密码 ---------------------
+
+
+@router.post("/settings/mail-profiles/outlook")
+def create_outlook_profile_route(
+    account: AccountDTO | None = Depends(current_account),
+    session=Depends(db),
+):
+    """加一条 Outlook 配置并立刻向微软要登录码——页面回来就显示码和步骤。"""
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+    try:
+        profile = add_outlook_profile(session, account_id=account.id)
+        outlook_start(session, account_id=account.id, profile_id=profile.id)
+    except (AppError, SmtpError) as exc:
+        session.commit()                         # 配置已建好，只是没要到码：留着，用户可点「连接」重试
+        return _back_to_settings(str(exc), anchor="mail")
+    return _back_to_settings(notice="已向微软要到登录码，按下面的步骤完成授权", anchor="mail")
+
+
+@router.post("/settings/mail-profiles/{profile_id}/outlook/start")
+def start_outlook_route(
+    profile_id: int,
+    account: AccountDTO | None = Depends(current_account),
+    session=Depends(db),
+):
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+    _require_own_mail_profile(session, account.id, profile_id)
+    try:
+        outlook_start(session, account_id=account.id, profile_id=profile_id)
+    except (AppError, SmtpError) as exc:
+        return _back_to_settings(str(exc), anchor="mail")
+    return _back_to_settings(notice="已向微软要到登录码，按下面的步骤完成授权", anchor="mail")
+
+
+@router.post("/settings/mail-profiles/{profile_id}/outlook/poll")
+def poll_outlook_route(
+    profile_id: int,
+    account: AccountDTO | None = Depends(current_account),
+    session=Depends(db),
+):
+    """页面每隔几秒问一次：用户在微软页面上点完了没有。"""
+    if account is None:
+        return JSONResponse({"status": "error", "message": "登录已过期，请刷新页面"}, status_code=401)
+    _require_own_mail_profile(session, account.id, profile_id)
+    try:
+        status = outlook_poll(session, account_id=account.id, profile_id=profile_id)
+    except (AppError, SmtpError) as exc:
+        session.commit()                         # 码过期/被拒绝时已清掉待授权状态
+        return JSONResponse({"status": "error", "message": str(exc)})
+    session.commit()
+    return JSONResponse({"status": status})
 
 
 @router.post("/settings/mail-profiles/{profile_id}/update")
