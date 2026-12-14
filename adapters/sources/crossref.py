@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import html
 import json
 import re
 from collections.abc import Mapping
@@ -49,6 +50,8 @@ _TYPE_MAP = {
 }
 
 _JATS_TAG_RE = re.compile(r"<[^>]+>")
+_JATS_TITLE_RE = re.compile(r"<jats:title>(.*?)</jats:title>", re.S)
+_JATS_PARA_END_RE = re.compile(r"</jats:(?:p|sec)>", re.S)
 
 
 class CrossrefError(Exception):
@@ -163,12 +166,12 @@ def _record_from_message(message: dict) -> Record:
 
     return Record(
         item_type=_TYPE_MAP.get(message.get("type", ""), "journal_article"),
-        title=titles[0] if titles else None,
+        title=clean_text(titles[0]) if titles else None,
         authors=tuple(_person_from_author(a) for a in message.get("author") or []),
         year=year,
         month=month,
         day=day,
-        container_title=container_titles[0] if container_titles else None,
+        container_title=clean_text(container_titles[0]) if container_titles else None,
         volume=message.get("volume"),
         issue=message.get("issue"),
         pages=message.get("page"),
@@ -206,13 +209,88 @@ def _extract_date_parts(message: dict) -> tuple[int | None, int | None, int | No
     return None, None, None
 
 
+def _unescape(text: str) -> str:
+    """还原 HTML 转义。有的出版商给的是**双重转义**（`&amp;lt;`），所以反复还原到不再变。"""
+    for _ in range(3):
+        decoded = html.unescape(text)
+        if decoded == text:
+            break
+        text = decoded
+    return text
+
+
+def clean_text(value: str | None) -> str | None:
+    """标题/刊名这类单行文字：去标签、还原 `&amp;` 之类的转义、压掉换行和多余空白。"""
+    if value is None:
+        return None
+    text = _unescape(_JATS_TAG_RE.sub("", value))
+    return " ".join(text.split()) or None
+
+
 def _strip_jats(abstract: str | None) -> str | None:
-    """Crossref 的 abstract 字段常带 JATS 标签（`<jats:p>...</jats:p>`），
-    这里只做最基础的标签剥离，不做完整 XML 解析——够用，不是严谨的 JATS
-    解析器，见本模块 README 的裁剪范围说明。"""
+    """Crossref 的 abstract 字段是 JATS 片段：开头常有一个 `<jats:title>Abstract</jats:title>`，
+    分节标题是 `<jats:title>`，段落是 `<jats:p>`，还带 `&amp;` 之类的转义和缩进换行。
+
+    不是完整的 JATS 解析器（见本模块 README 的裁剪范围），只做读起来像摘要所需的几件事：
+    去掉开头的「Abstract」标题；其余小节标题写成「Background: 正文」（和 PubMed 那边
+    的写法一致）；段落之间留一个空行；去标签、还原转义、压空白。
+    """
     if abstract is None:
         return None
-    return _JATS_TAG_RE.sub("", abstract).strip() or None
+    text = _JATS_TITLE_RE.sub(lambda m: _section_label(m.group(1)), abstract)
+    text = _JATS_PARA_END_RE.sub("\n\n", text)
+    text = _unescape(_JATS_TAG_RE.sub("", text))
+    paragraphs = [" ".join(part.split()) for part in text.split("\n\n")]
+    paragraphs = [part for part in paragraphs if part]
+    if paragraphs and paragraphs[0].rstrip(":").lower() in ("abstract", "summary"):
+        paragraphs = paragraphs[1:]
+    return "\n\n".join(paragraphs) or None
+
+
+_LABEL_RE = re.compile(
+    r"^(?:background|introduction|objectives?|aims?|purpose|context|design|setting|participants|"
+    r"(?:materials and )?methods?|results?|findings|conclusions?|discussion|significance|"
+    r"interpretation|importance|rationale|summary)$",
+    re.I,
+)
+_SENTENCE_END = (".", "!", "?", ":", ")", "]", '"', "'", "”", "’", "。")
+
+
+def tidy_stored_abstract(value: str | None) -> str | None:
+    """修**已经入库**的坏摘要：旧版只剥标签，留下 `Abstract\n   \n   Background\n   正文…`
+    （每个原 JATS 元素一行，行内斜体也会把一句话折成几行）。这里按行还原：丢掉开头的
+    「Abstract」；已知的小节名（Background/Methods…）单独成行就并进下一行写成
+    「Background: 正文」；上一行没有句末标点的，说明是行内标签折断的，接回去；
+    再还原转义、压空白。已经干净的摘要原样返回。"""
+    if value is None:
+        return None
+    text = _unescape(_JATS_TAG_RE.sub("", value))
+    lines = [" ".join(line.split()) for line in text.split("\n")]
+    lines = [line for line in lines if line]
+    if lines and lines[0].rstrip(":").lower() in ("abstract", "summary"):
+        lines = lines[1:]
+    out: list[str] = []
+    pending = ""
+    for line in lines:
+        if len(lines) > 1 and _LABEL_RE.match(line.rstrip(":")):
+            pending = f"{line.rstrip(':')}: "
+            continue
+        if pending:
+            out.append(pending + line)
+            pending = ""
+        elif out and not out[-1].endswith(_SENTENCE_END):
+            out[-1] = f"{out[-1]} {line}"
+        else:
+            out.append(line)
+    if pending:
+        out.append(pending.rstrip(": "))
+    return "\n\n".join(out) or None
+
+
+def _section_label(raw: str) -> str:
+    """`<jats:title>Background</jats:title>` → `Background: `（单独成一段的标题行由上面合并）。"""
+    label = " ".join(html.unescape(_JATS_TAG_RE.sub("", raw)).split()).rstrip(":")
+    return f"\n\n{label}: " if label else ""
 
 
 def check(

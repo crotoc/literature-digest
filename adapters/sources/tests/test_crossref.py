@@ -130,3 +130,36 @@ def test_search_skips_items_without_doi():
     transport = _transport(200, _search_payload([item_without_doi]))
     results = search("query", transport=transport, resolve=_FAKE_RESOLVE)
     assert results == []
+
+
+def test_jats_abstract_becomes_readable_text():
+    """★ 真实事故：Crossref 摘要是 JATS——旧版只剥标签，库里留下「Abstract」开头、
+    小节标题和正文粘在缩进换行里、`&amp;`/`&lt;` 原样显示的"摘要"。"""
+    from adapters.sources.crossref import _strip_jats, clean_text, tidy_stored_abstract
+
+    raw = (
+        "<jats:title>Abstract</jats:title>\n <jats:sec>\n <jats:title>Background</jats:title>\n"
+        "  <jats:p>Fine-mapping &amp; H&amp;E <jats:italic>APOE</jats:italic> AUC &lt; 0.7.</jats:p>"
+        "</jats:sec><jats:sec><jats:title>Methods</jats:title><jats:p>We did.</jats:p></jats:sec>"
+    )
+    assert _strip_jats(raw) == "Background: Fine-mapping & H&E APOE AUC < 0.7.\n\nMethods: We did."
+    assert _strip_jats("<jats:p>We propose.</jats:p>") == "We propose."
+    assert clean_text("Atlas of\n  <i>APOE-ε4</i>\n carriers &amp; more") == "Atlas of APOE-ε4 carriers & more"
+
+    stored = "Abstract\n     \n     Background\n     Fine-mapping is key.\n     Methods\n     We did &lt; 3."
+    assert tidy_stored_abstract(stored) == "Background: Fine-mapping is key.\n\nMethods: We did < 3."
+    clean = "Background: Fine-mapping.\n\nMethods: We did."
+    assert tidy_stored_abstract(clean) == clean
+    assert tidy_stored_abstract("One plain sentence.") == "One plain sentence."
+
+
+def test_stored_abstract_repair_handles_inline_breaks_and_double_escapes():
+    """行内斜体/上标把一句话折成几行（`( \n n \n = 24)`）要接回去，不能当成新段落；
+    出版商双重转义的 `&amp;lt;` 要还原成 `<`。"""
+    from adapters.sources.crossref import tidy_stored_abstract
+
+    stored = (
+        "Methods\n   We had controls (\n   n\n   = 24), and P &amp;lt; .001.\n"
+        "Results\n   It worked."
+    )
+    assert tidy_stored_abstract(stored) == "Methods: We had controls ( n = 24), and P < .001.\n\nResults: It worked."
