@@ -1,11 +1,14 @@
 """features/metadata_lookup。详见 contract.py。"""
 
 from features.metadata_lookup.contract import (
+    AUTO,
     BULK_REFRESH_TRANSITIONS,
     JOB_KIND_BULK_REFRESH_METADATA,
+    REFRESH_SOURCES,
     SOURCES,
     BulkRefreshOutcome,
     BulkRefreshResult,
+    Judge,
     LookupOutcome,
     MetadataLookupFailed,
     TitleMatch,
@@ -15,6 +18,7 @@ from features.metadata_lookup.contract import (
     find_record_by_title,
     lookup_record,
     lookup_records,
+    make_ai_judge,
     refresh_work_metadata,
     run_bulk_refresh_job,
 )
@@ -22,7 +26,11 @@ from features.metadata_lookup.contract import (
 __all__ = [
     "BULK_REFRESH_TRANSITIONS",
     "JOB_KIND_BULK_REFRESH_METADATA",
+    "AUTO",
+    "REFRESH_SOURCES",
     "SOURCES",
+    "Judge",
+    "make_ai_judge",
     "BulkRefreshOutcome",
     "BulkRefreshResult",
     "LookupOutcome",

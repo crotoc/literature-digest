@@ -408,3 +408,144 @@ def test_find_pmid_by_doi_only_accepts_a_single_hit(db, count, idlist, expected)
         transport=_pubmed_search_transport(count=count, idlist=idlist, seen=seen), resolve=_FAKE_RESOLVE,
     )
     assert got == expected and seen[0]["term"] == "10.1000/abc[AID]"
+
+
+# ── 「自动」：PubMed → Crossref → 按标题，分不出让 AI 裁决 ─────────────────────
+
+
+def _auto_transport(*, aid_hits=None, title_hits=None, records=None, crossref=None):
+    """aid_hits: DOI 检索回的 PMID 列表；title_hits: 标题检索回的 PMID 列表；
+    records: `{pmid: esummary 条目}`（efetch 回的）；crossref: 给了就回这条，没给回 404。"""
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "esearch.fcgi" in url:
+            term = request.url.params["term"]
+            hits = (aid_hits if term.endswith("[AID]") else title_hits) or []
+            return httpx.Response(200, json={"esearchresult": {"count": str(len(hits)), "idlist": hits}})
+        if "efetch.fcgi" in url:
+            wanted = request.url.params["id"].split(",")
+            return httpx.Response(200, text=efetch_xml({p: records[p] for p in wanted if p in (records or {})}))
+        if "crossref.org" in url:
+            if crossref is None:
+                return httpx.Response(404, json={})
+            return httpx.Response(200, json={"status": "ok", "message": crossref})
+        return httpx.Response(500)
+
+    return httpx.MockTransport(handler)
+
+
+def _summary(title, year="2020", doi=None, author="Smith JA"):
+    out = {"title": title, "authors": [{"name": author}], "pubdate": year,
+           "fulljournalname": "J Test", "volume": "1", "issue": "1", "pages": "1-2"}
+    if doi:
+        out["articleids"] = [{"idtype": "doi", "value": doi}]
+    return out
+
+
+def _bare_work(db, library_id, *, title, year=2020, doi=None, authors=()):
+    work = create_work(db, library_id=library_id, title=title, year=year, authors=list(authors))
+    if doi:
+        add_identifier(db, library_id=library_id, work_id=work.id, scheme="doi", value=doi)
+    return work
+
+
+def _auto(db, library_id, work, transport, judge=None):
+    return refresh_work_metadata(
+        db, account_id=ACCOUNT, library_id=library_id, work_id=work.id, source="auto",
+        judge=judge, transport=transport, resolve=_FAKE_RESOLVE,
+    )
+
+
+def test_auto_uses_pubmed_through_doi_and_attaches_the_pmid(db, library_id):
+    """有 DOI、PubMed 里恰好一条：摘要从 PubMed 来，PMID 顺手挂上。"""
+    work = _bare_work(db, library_id, title="Gene X in disease", doi="10.1/abc")
+    after = _auto(db, library_id, work, _auto_transport(
+        aid_hits=["111"], records={"111": _summary("Gene X in disease", doi="10.1/abc")}))
+    assert after.abstract == "An abstract for 111."
+    from domain.works import list_identifiers
+    assert ("pmid", "111") in {(i.scheme, i.value) for i in list_identifiers(db, work.id)}
+
+
+def test_auto_falls_back_to_crossref_when_pubmed_has_no_such_doi(db, library_id):
+    work = _bare_work(db, library_id, title="A Great Paper", doi=CROSSREF_MESSAGE["DOI"])
+    after = _auto(db, library_id, work, _auto_transport(aid_hits=[], title_hits=[], crossref=CROSSREF_MESSAGE))
+    assert after.abstract == "We propose a new architecture."
+
+
+def test_auto_finds_a_doi_less_work_by_title(db, library_id):
+    work = _bare_work(db, library_id, title="Microglia states in aging brain", authors=())
+    after = _auto(db, library_id, work, _auto_transport(
+        title_hits=["222"], records={"222": _summary("Microglia states in aging brain")}))
+    assert after.abstract == "An abstract for 222."
+
+
+def test_auto_rejects_title_candidates_that_conflict(db, library_id):
+    """年份差两年、DOI 不同、标题不像——都不能写进去，宁可补不上。"""
+    work = _bare_work(db, library_id, title="Microglia states in aging brain", year=2020,
+                      doi="10.1/mine")
+    records = {
+        "301": _summary("Microglia states in aging brain", year="2016"),           # 年份差太多
+        "302": _summary("Microglia states in aging brain", doi="10.1/other"),      # DOI 不同
+        "303": _summary("Something completely different about kidneys"),            # 标题不像
+    }
+    after = _auto(db, library_id, work, _auto_transport(
+        aid_hits=[], title_hits=["301", "302", "303"], records=records))
+    assert after.abstract is None
+
+
+def test_auto_without_ai_takes_the_most_reliable_candidate(db, library_id):
+    """没有 AI：取最像的——标题完全一致 + 年份相同 + 第一作者相同的那篇，哪怕它排在后面。"""
+    from caps.bibformats import Person
+    work = _bare_work(db, library_id, title="Microglia states in aging brain", year=2020,
+                      authors=[Person(family="Smith", given="J")])
+    records = {
+        "401": _summary("Microglia states in aging brain.", year="2021", author="Lee K"),
+        "402": _summary("Microglia states in aging brain", year="2020", author="Smith JA"),
+    }
+    after = _auto(db, library_id, work, _auto_transport(title_hits=["401", "402"], records=records))
+    assert after.abstract == "An abstract for 402."
+
+
+def test_auto_asks_the_judge_only_when_candidates_tie_and_obeys_it(db, library_id):
+    work = _bare_work(db, library_id, title="Microglia states in aging brain", year=2020)
+    records = {"501": _summary("Microglia states in aging brain"),
+               "502": _summary("Microglia states in aging brain")}
+    calls = []
+
+    def judge(known, candidates):
+        calls.append(len(candidates))
+        return 1
+
+    after = _auto(db, library_id, work, _auto_transport(title_hits=["501", "502"], records=records), judge)
+    assert calls == [2]
+    assert after.abstract == "An abstract for 502."
+
+    # 候选只有一篇、或分得出高下，不打扰 AI
+    clear = _bare_work(db, library_id, title="Another distinct paper title here", year=2020)
+    _auto(db, library_id, clear, _auto_transport(
+        title_hits=["601"], records={"601": _summary("Another distinct paper title here")}), judge)
+    assert calls == [2]
+
+
+def test_auto_ignores_a_judge_that_has_no_opinion(db, library_id):
+    """AI 回 None（不确定/出错）→ 退回取排序最靠前的第一篇，不卡住。"""
+    work = _bare_work(db, library_id, title="Microglia states in aging brain", year=2020)
+    records = {"701": _summary("Microglia states in aging brain"),
+               "702": _summary("Microglia states in aging brain")}
+    after = _auto(db, library_id, work, _auto_transport(title_hits=["701", "702"], records=records),
+                  lambda known, candidates: None)
+    assert after.abstract == "An abstract for 701."
+
+
+def test_bulk_refresh_accepts_the_auto_source(db, library_id):
+    work = _bare_work(db, library_id, title="Microglia states in aging brain", year=2020)
+    job = enqueue_bulk_refresh_metadata(
+        db, account_id=ACCOUNT, library_id=library_id, source="auto", work_ids=[work.id])
+    claimed = _claim(db)
+    assert claimed.id == job.id
+    result = run_bulk_refresh_job(
+        db, claimed, transport=_auto_transport(
+            title_hits=["801"], records={"801": _summary("Microglia states in aging brain")}),
+        resolve=_FAKE_RESOLVE)
+    assert [o.status for o in result.outcomes] == ["done"]
+    assert get_work(db, work.id).abstract == "An abstract for 801."

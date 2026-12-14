@@ -47,7 +47,7 @@ from features.ai_enrichment import (
 )
 from features.fulltext import enqueue_bulk_fulltext
 from features.library_browse import resolve_selection
-from features.metadata_lookup import SOURCES, enqueue_bulk_refresh_metadata
+from features.metadata_lookup import REFRESH_SOURCES, enqueue_bulk_refresh_metadata
 from features.organizing import (
     DUPLICATE_SCOPE_NOTE,
     bulk_add_tag,
@@ -341,8 +341,8 @@ def batch_action_route(
             # ★ 它**不能走下面那段按 `result.outcomes` 数成败的收尾**：这会儿一篇
             #   都还没跑，outcomes 必然是空的，照那段走会报"0 篇成功"。
             #   所以这里自己返回（和 `ai_assess` 同一条理由）。
-            if refresh_source not in SOURCES:
-                raise ValueError("没有选补全元数据的来源（Crossref/PubMed）")
+            if refresh_source not in REFRESH_SOURCES:
+                raise ValueError("没有选补全元数据的来源（自动/Crossref/PubMed）")
             job = enqueue_bulk_refresh_metadata(
                 session, account_id=account.id, library_id=library_id,
                 source=refresh_source, work_ids=work_ids,

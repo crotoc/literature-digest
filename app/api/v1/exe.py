@@ -178,7 +178,7 @@ from features.library_browse import (
     resolve_selection,
 )
 from features.mail_delivery import check_mail_profile, list_mail_profiles
-from features.metadata_lookup import SOURCES, enqueue_bulk_refresh_metadata
+from features.metadata_lookup import AUTO, REFRESH_SOURCES, enqueue_bulk_refresh_metadata
 from features.organizing import (
     bulk_add_to_folder,
     bulk_remove_from_folder,
@@ -886,7 +886,11 @@ def _run_purge(ctx: Ctx, p: PurgeParams) -> Any:
 
 
 class RefreshParams(SelectorParams):
-    source: str = Field(description=f"从哪儿补：{' / '.join(sorted(SOURCES))}")
+    source: str = Field(
+        AUTO,
+        description=f"从哪儿补：{' / '.join(sorted(REFRESH_SOURCES))}。默认 auto：PubMed → Crossref → 按标题找，"
+                    "标题分不出时有 AI 就让 AI 裁决，没有就取最像的第一篇；只填空字段",
+    )
 
 
 def _run_refresh(ctx: Ctx, p: RefreshParams) -> Any:
@@ -904,10 +908,10 @@ def _run_refresh(ctx: Ctx, p: RefreshParams) -> Any:
     这也意味着「这条 cmd 有没有把 transport 传对」这个判据在这一层**没有了**，
     它整条搬到 `features/metadata_lookup` 的测试里。
     """
-    if p.source not in SOURCES:
+    if p.source not in REFRESH_SOURCES:
         raise HTTPException(
             status_code=422,
-            detail=f"source 只能是 {' / '.join(sorted(SOURCES))}，给的是 {p.source!r}",
+            detail=f"source 只能是 {' / '.join(sorted(REFRESH_SOURCES))}，给的是 {p.source!r}",
         )
     resolved = resolve_library(ctx.session, ctx.account_id, p.library)
     work_ids = _select_works(ctx.session, library_id=resolved.id, p=p)

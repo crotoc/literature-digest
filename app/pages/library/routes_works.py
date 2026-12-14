@@ -46,7 +46,7 @@ from features.ai_enrichment import (
     tag_work,
 )
 from features.annotating import set_work_note, update_metadata
-from features.metadata_lookup import SOURCES, MetadataLookupFailed, refresh_work_metadata
+from features.metadata_lookup import REFRESH_SOURCES, MetadataLookupFailed, refresh_work_metadata
 from features.organizing import (
     DUPLICATE_SCOPE_NOTE,
     bulk_restore,
@@ -317,7 +317,7 @@ def refresh_metadata_route(
     library_id = _require_library(session, account.id, slug_and_id)
     before = _require_work_in_library(session, library_id, work_id)
 
-    if source not in SOURCES:
+    if source not in REFRESH_SOURCES:
         return _back_to_list_with_error(
             slug_and_id,
             state,

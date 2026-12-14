@@ -13,6 +13,7 @@ DOI/PMID 查回标准化元数据，并把查到的字段填进文库里一条�
 
 from __future__ import annotations
 
+import difflib
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -25,14 +26,27 @@ from adapters.sources.pubmed import title_term as _pubmed_title_term
 from caps.bibformats import Record
 from caps.httpfetch import RateLimiter, default_resolve
 from caps.secrets import derive_key
+from caps.slug import slugify
 from domain.connections import get_decrypted_secret, list_connections
 from domain.jobs import JobDTO, create_job, transition, update_counts
-from domain.works import WorkDTO, get_work, list_identifiers, record_provenance, update_work
+from domain.works import (
+    WorkDTO,
+    add_identifier,
+    get_work,
+    list_identifiers,
+    record_provenance,
+    update_work,
+)
+from features.metadata_lookup.judge import Judge
 from infra.config import settings
 from infra.errors import AppError
 from infra.worker_wake import wake_worker
 
 SOURCES = frozenset({"crossref", "pubmed"})
+#: 「自动」：不指定来源，按固定顺序试（见 `_refresh_auto`）。**不属于 `SOURCES`**——
+#: `SOURCES` 同时是「能配凭据的外部数据源」，自动不是一个数据源。
+AUTO = "auto"
+REFRESH_SOURCES = SOURCES | {AUTO}
 _SOURCE_IDENTIFIER_SCHEME = {"crossref": "doi", "pubmed": "pmid"}
 
 # `source_credential` 连接本身不区分"这是给哪个外部数据源用的"——那是
@@ -337,6 +351,7 @@ def refresh_work_metadata(
     work_id: int,
     source: str,
     identifier: str | None = None,
+    judge: Judge | None = None,
     transport=None,
     resolve=default_resolve,
 ) -> WorkDTO:
@@ -348,6 +363,11 @@ def refresh_work_metadata(
     Crossref 查一下完整元数据补上"。显式传 `identifier` 是给"这条文献还
     没有标识符，但我知道它的 DOI/PMID 是什么"这种场景用的。
     """
+    if source == AUTO:
+        return _refresh_auto(
+            db, account_id=account_id, library_id=library_id, work_id=work_id,
+            judge=judge, transport=transport, resolve=resolve,
+        )
     _validate_source(source)
     work = get_work(db, work_id)
     if work.library_id != library_id:
@@ -399,6 +419,168 @@ def find_pmid_by_doi(db, *, account_id: int, doi: str, transport=None, resolve=d
     return pmids[0] if count == 1 and len(pmids) == 1 else None
 
 
+
+# ── 自动：不指定来源，按固定顺序补 ───────────────────────────────────────────
+#
+# 照 Paperpile 的「Auto update」：同时用 PubMed / Crossref 找，找对了才写。区别是它让
+# 用户在建议里挑，这里**不问人**：
+#
+#   1. 有 PMID（或能用 DOI 在 PubMed 里恰好查到一个 PMID）→ PubMed。摘要最全、最权威。
+#   2. 否则有 DOI → Crossref。
+#   3. 还是没摘要、也没落到 PubMed 的，按标题在 PubMed 找候选（最多 5 篇）：先按硬规则
+#      筛掉不像的，剩下几篇里，分得出高下就取最高的；**分不出就让 AI 裁决**（设了 AI 才用，
+#      裁决失败也算没裁决）；没有 AI 或 AI 不置可否，就取排序最靠前的（最可靠的第一篇）。
+#
+# 一律**只填空字段**（和手动补元数据同一条策略），所以对已经齐全的文献无害。
+
+#: 标题候选取几篇。
+TITLE_CANDIDATES = 5
+#: 标题规范化后相似度低于它的直接剔除。
+MIN_TITLE_SIMILARITY = 0.92
+#: 最高分领先第二名不到这么多，就算「分不出」。
+TIE_MARGIN = 5.0
+
+
+def _norm_title(title: str | None) -> str:
+    return slugify(title, separator="") if title and title.strip() else ""
+
+
+def _first_family(authors) -> str:
+    for person in authors:
+        name = person.family or person.literal
+        if name:
+            return slugify(name, separator="")
+    return ""
+
+
+def score_candidate(work: WorkDTO, known_doi: str | None, candidate: Record) -> float | None:
+    """一个候选有多像这条文献；**不像就返回 `None`**（硬规则，不进排序）。
+
+    硬规则：标题规范化后相似度 ≥ `MIN_TITLE_SIMILARITY`；两边都有年份时相差不超过 1
+    （预印本到正式发表常差一年）；两边都有 DOI 时必须相同（不同 DOI 就是不同的文章）。
+    加分：标题完全一致、年份相同、第一作者姓相同、DOI 相同。
+    """
+    wanted, got = _norm_title(work.title), _norm_title(candidate.title)
+    if not wanted or not got:
+        return None
+    similarity = difflib.SequenceMatcher(None, wanted, got).ratio()
+    if similarity < MIN_TITLE_SIMILARITY:
+        return None
+    if work.year is not None and candidate.year is not None and abs(work.year - candidate.year) > 1:
+        return None
+    if known_doi and candidate.doi and known_doi.lower() != candidate.doi.lower():
+        return None
+    score = similarity * 100
+    if work.year is not None and work.year == candidate.year:
+        score += 10
+    mine, theirs = _first_family(work.authors), _first_family(candidate.authors)
+    if mine and mine == theirs:
+        score += 10
+    if known_doi and candidate.doi and known_doi.lower() == candidate.doi.lower():
+        score += 20
+    return score
+
+
+def _pick_by_title(
+    db, *, account_id: int, work: WorkDTO, known_doi: str | None, judge: Judge | None,
+    transport, resolve,
+) -> tuple[str, Record] | None:
+    """按标题在 PubMed 找候选并选一篇；一篇都不像返回 `None`。"""
+    if not (work.title and work.title.strip()):
+        return None
+    connection = _find_source_connection(db, account_id=account_id, source="pubmed")
+    api_key = (
+        get_decrypted_secret(db, connection.id, secret_key=_connections_secret_key())
+        if connection is not None
+        else None
+    )
+    try:
+        _count, pmids = _pubmed_search_ids(
+            _pubmed_title_term(work.title), api_key=api_key, retmax=TITLE_CANDIDATES,
+            sort="relevance", rate_limiter=_PUBMED_RATE_LIMITER, transport=transport, resolve=resolve,
+        )
+    except PubMedError as exc:
+        raise MetadataLookupFailed(f"按标题查 PubMed 失败：{work.title[:40]}") from exc
+    if not pmids:
+        return None
+    records = fetch_records_by_pmids(
+        db, account_id=account_id, pmids=pmids, transport=transport, resolve=resolve
+    )
+    scored: list[tuple[float, str, Record]] = []
+    for pmid in pmids:  # 保持 PubMed 的相关度次序：同分时靠前的排前面（sorted 是稳定的）
+        record = records.get(pmid)
+        score = score_candidate(work, known_doi, record) if record else None
+        if score is not None:
+            scored.append((score, pmid, record))
+    if not scored:
+        return None
+    scored.sort(key=lambda item: -item[0])
+    chosen = scored[0]
+    tied = [item for item in scored if scored[0][0] - item[0] < TIE_MARGIN]
+    if len(tied) > 1 and judge is not None:
+        known = Record(item_type=work.item_type, title=work.title, authors=tuple(work.authors),
+                       year=work.year, container_title=work.container_title, doi=known_doi)
+        picked = judge(known, [item[2] for item in tied])
+        if picked is not None:
+            chosen = tied[picked]
+    return chosen[1], chosen[2]
+
+
+def _attach_identifiers(db, *, library_id: int, work_id: int, record: Record, pmid: str | None) -> None:
+    """把查到的 PMID / DOI 挂到这条文献上。已被别的文献占用就算了——这里是顺手补，
+    不是合并，不能因此失败。"""
+    for scheme, value in (("pmid", pmid), ("doi", record.doi)):
+        if not value:
+            continue
+        try:
+            add_identifier(db, library_id=library_id, work_id=work_id, scheme=scheme, value=value)
+        except AppError:
+            continue
+
+
+def _fill_from(db, *, work: WorkDTO, record: Record, source: str, source_id: str) -> WorkDTO:
+    updated = _fill_missing_fields(db, existing=work, record=record)
+    record_provenance(
+        db, work_id=work.id, source=source, source_id=source_id, payload=_record_to_payload(record)
+    )
+    return updated
+
+
+def _refresh_auto(
+    db, *, account_id: int, library_id: int, work_id: int, judge: Judge | None, transport, resolve,
+) -> WorkDTO:
+    work = get_work(db, work_id)
+    if work.library_id != library_id:
+        raise ValueError(f"work_id 不属于这个库：{work_id}")
+    known = {row.scheme: row.value for row in list_identifiers(db, work_id)}
+    pmid, doi = known.get("pmid"), known.get("doi")
+    if pmid is None and doi:
+        pmid = find_pmid_by_doi(db, account_id=account_id, doi=doi, transport=transport, resolve=resolve)
+
+    got_pubmed = False
+    if pmid:
+        record = lookup_record(db, account_id=account_id, source="pubmed", identifier=pmid,
+                               transport=transport, resolve=resolve)
+        if record is not None:
+            got_pubmed = True
+            work = _fill_from(db, work=work, record=record, source="pubmed", source_id=pmid)
+            _attach_identifiers(db, library_id=library_id, work_id=work_id, record=record, pmid=pmid)
+    if not got_pubmed and doi:
+        record = lookup_record(db, account_id=account_id, source="crossref", identifier=doi,
+                               transport=transport, resolve=resolve)
+        if record is not None:
+            work = _fill_from(db, work=work, record=record, source="crossref", source_id=doi)
+
+    if not got_pubmed and (_is_empty(work.abstract) or not (pmid or doi)):
+        picked = _pick_by_title(db, account_id=account_id, work=work, known_doi=doi, judge=judge,
+                                transport=transport, resolve=resolve)
+        if picked is not None:
+            picked_pmid, record = picked
+            work = _fill_from(db, work=work, record=record, source="pubmed", source_id=picked_pmid)
+            _attach_identifiers(db, library_id=library_id, work_id=work_id, record=record, pmid=picked_pmid)
+    return work
+
+
 JOB_KIND_BULK_REFRESH_METADATA = "metadata_lookup_batch"
 #: 这个 kind 的状态机。**导出**给 `app/worker/registry` 用——那张表里不许手抄
 #: 一份（抄歪的那次没人会发现）。
@@ -448,7 +630,8 @@ def enqueue_bulk_refresh_metadata(
       要写库的东西都卡住。2026-10-24 之前全站没有 worker，所以只能同步 +
       在调用方加一个篇数上限；现在有 worker 了，上限跟着这一步一起去掉。
     """
-    _validate_source(source)
+    if source not in REFRESH_SOURCES:
+        raise ValueError(f"不认识的来源：{source!r}（支持：{sorted(REFRESH_SOURCES)}）")
     job = create_job(
         db, account_id=account_id, kind=JOB_KIND_BULK_REFRESH_METADATA, library_id=library_id,
         counts={"total": len(work_ids), "done": 0, "failed": 0},
@@ -460,7 +643,7 @@ def enqueue_bulk_refresh_metadata(
 
 
 def run_bulk_refresh_job(
-    db, job: JobDTO, *, transport=None, resolve=default_resolve
+    db, job: JobDTO, *, judge: Judge | None = None, transport=None, resolve=default_resolve
 ) -> BulkRefreshResult:
     """worker 的 handler：把排队好的那条批量补元数据跑完。
 
@@ -515,6 +698,7 @@ def run_bulk_refresh_job(
                 library_id=library_id,
                 work_id=work_id,
                 source=source,
+                judge=judge,
                 transport=transport,
                 resolve=resolve,
             )

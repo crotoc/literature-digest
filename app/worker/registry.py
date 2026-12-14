@@ -54,6 +54,7 @@ from features.ai_enrichment import (
     BULK_TAG_TRANSITIONS,
     JOB_KIND_BULK_ASSESS,
     JOB_KIND_BULK_TAG,
+    default_ai_profile_id,
     resolve_ai_profile,
     run_bulk_review_job,
     run_bulk_tag_job,
@@ -66,6 +67,7 @@ from features.fulltext import (
 from features.metadata_lookup import (
     BULK_REFRESH_TRANSITIONS,
     JOB_KIND_BULK_REFRESH_METADATA,
+    make_ai_judge,
     run_bulk_refresh_job,
 )
 from features.pdf_index import (
@@ -169,6 +171,26 @@ def _run_tag_grouping_propose(db: Session, job: JobDTO) -> None:
     run_propose_job(db, job, provider=provider, model=model, api_key=api_key, base_url=base_url)
 
 
+def _run_bulk_refresh_metadata(db: Session, job: JobDTO) -> None:
+    """「自动」补元数据遇到标题分不出是哪篇时，要请 AI 裁决——**设了 AI 才请**。
+
+    `default_ai_profile_id`/`resolve_ai_profile` 属于 `features.ai_enrichment`，
+    `features/metadata_lookup` 不能 import 它（lint 规则 4），所以由这层把裸的
+    provider/model/key 交给它造的裁决函数。没配 AI、或 AI 连接解析不了，就不带裁决
+    函数跑——那时取排序最靠前的一篇，补元数据不该因为没有 AI 就停。
+    """
+    judge = None
+    if (job.payload or {}).get("source") == "auto":
+        try:
+            connection_id = default_ai_profile_id(db, account_id=job.account_id)
+            if connection_id is not None:
+                provider, model, base_url, api_key = resolve_ai_profile(db, connection_id)
+                judge = make_ai_judge(provider=provider, model=model, api_key=api_key, base_url=base_url)
+        except ValueError:
+            judge = None
+    run_bulk_refresh_job(db, job, judge=judge)
+
+
 def _build(handlers: tuple[Handler, ...]) -> dict[str, Handler]:
     """把那个 tuple 变成按 kind 索引的表，顺手挡掉重复登记。
 
@@ -258,7 +280,7 @@ _TABLE: tuple[Handler, ...] = (
     ),
     Handler(
         kind=JOB_KIND_BULK_REFRESH_METADATA,
-        run=run_bulk_refresh_job,
+        run=_run_bulk_refresh_metadata,
         transitions=BULK_REFRESH_TRANSITIONS,
         # 一篇就是一次外部查询，PubMed 那边还有 0.34s 的限流，所以一篇算一秒上下；
         # 整个库（几百到上千篇）选下去就是十几分钟。1 小时是"再长就肯定是卡住了"

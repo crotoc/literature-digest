@@ -557,7 +557,7 @@
           <form method="post" id="card-refresh-{{ card.work.id }}" hidden
                 action="/l/{{ slug_and_id }}/works/{{ card.work.id }}/refresh-metadata">
             {{ hidden_state() }}
-            <input type="hidden" name="source" value="crossref">
+            <input type="hidden" name="source" value="auto">
           </form>
           <form method="post" id="card-trash-{{ card.work.id }}" hidden
                 action="/l/{{ slug_and_id }}/works/{{ card.work.id }}/delete">

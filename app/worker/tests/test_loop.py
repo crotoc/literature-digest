@@ -161,11 +161,13 @@ def test_the_bulk_metadata_refresh_is_actually_registered():
     "只排队、立刻返回"了——这里没登记的话，那些 job 会永远停在 `queued`，用户看到
     的是"点了之后什么都不发生"。两条一起断言，所以"这张表被整个清空"也会红。
     """
-    from features.metadata_lookup import JOB_KIND_BULK_REFRESH_METADATA, run_bulk_refresh_job
+    from app.worker.registry import _run_bulk_refresh_metadata
+    from features.metadata_lookup import JOB_KIND_BULK_REFRESH_METADATA
 
     handler = handler_for(JOB_KIND_BULK_REFRESH_METADATA)
     assert handler is not None
-    assert handler.run is run_bulk_refresh_job
+    #: 登记的是 app 层那段胶水（它决定要不要给「自动」带上 AI 裁决函数），不是 feature 函数本身
+    assert handler.run is _run_bulk_refresh_metadata
     assert "running" in handler.transitions.get("queued", set())
     # 转移表是**从那个 feature 的 contract 里 import 的**，不是在表里手抄的。
     # 手抄一份的症状是它慢慢和真实状态机漂开，而漂开的那次没人会发现。
@@ -587,3 +589,25 @@ def test_the_sweep_closes_merge_jobs_stuck_in_running(db, monkeypatch):
     assert loop.sweep_lost_jobs(db) == 1
     assert (get_job(db, stuck.id).status, get_job(db, stuck.id).reason) == ("failed", "abandoned")
     assert get_job(db, other.id).status == "running"
+
+
+def test_auto_refresh_glue_hands_the_judge_over_only_when_ai_is_configured(monkeypatch):
+    """「自动」补元数据：设了 AI 才带裁决函数；没设、或不是 auto，就不带——补元数据不能因为没有 AI 而停。"""
+    from types import SimpleNamespace
+
+    from app.worker import registry
+
+    seen = []
+    monkeypatch.setattr(registry, "run_bulk_refresh_job", lambda db, job, judge=None: seen.append(judge))
+    monkeypatch.setattr(registry, "resolve_ai_profile", lambda db, cid: ("openai_compat", "m", None, "k"))
+    monkeypatch.setattr(registry, "make_ai_judge", lambda **kw: "JUDGE")
+
+    def job(source):
+        return SimpleNamespace(payload={"source": source}, account_id=1)
+
+    monkeypatch.setattr(registry, "default_ai_profile_id", lambda db, account_id: 7)
+    registry._run_bulk_refresh_metadata(None, job("auto"))
+    registry._run_bulk_refresh_metadata(None, job("pubmed"))
+    monkeypatch.setattr(registry, "default_ai_profile_id", lambda db, account_id: None)
+    registry._run_bulk_refresh_metadata(None, job("auto"))
+    assert seen == ["JUDGE", None, None]

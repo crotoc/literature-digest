@@ -1,8 +1,11 @@
 """features/metadata_lookup 的对外表面。外部只许 import 这里的东西。"""
 
+from features.metadata_lookup.judge import Judge, make_ai_judge
 from features.metadata_lookup.service import (
+    AUTO,
     BULK_REFRESH_TRANSITIONS,
     JOB_KIND_BULK_REFRESH_METADATA,
+    REFRESH_SOURCES,
     SOURCES,
     BulkRefreshOutcome,
     BulkRefreshResult,
@@ -22,7 +25,11 @@ from features.metadata_lookup.service import (
 __all__ = [
     "BULK_REFRESH_TRANSITIONS",
     "JOB_KIND_BULK_REFRESH_METADATA",
+    "AUTO",
+    "REFRESH_SOURCES",
     "SOURCES",
+    "Judge",
+    "make_ai_judge",
     "BulkRefreshOutcome",
     "BulkRefreshResult",
     "LookupOutcome",
