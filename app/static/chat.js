@@ -133,12 +133,17 @@
   function isQuestion(el) {
     return el && el.tagName === 'TEXTAREA' && el.name === 'question' && el.form && el.form.hasAttribute('data-chat-form');
   }
+  // 所有聊天输入框都遵守同一条规矩：Enter 换行、Ctrl+Enter（Mac ⌘+Enter）发送。
+  // 要这条规矩的输入框加 `data-ctrl-enter-send`（「AI 控制」页的命令栏就是）；聊文献面板的靠 isQuestion。
+  function sendsOnCtrlEnter(el) {
+    return isQuestion(el) || (el && el.tagName === 'TEXTAREA' && el.hasAttribute('data-ctrl-enter-send') && el.form);
+  }
   function grow(el) {
     el.style.height = 'auto';
     el.style.height = el.value ? el.scrollHeight + 'px' : '';   // 最高由 CSS 的 max-height 管
   }
   document.addEventListener('keydown', function (event) {
-    if (event.key !== 'Enter' || !(event.ctrlKey || event.metaKey) || event.isComposing || !isQuestion(event.target)) { return; }
+    if (event.key !== 'Enter' || !(event.ctrlKey || event.metaKey) || event.isComposing || !sendsOnCtrlEnter(event.target)) { return; }
     event.preventDefault();
     var button = event.target.form.querySelector('button[type=submit]');
     if (button && !button.disabled) { event.target.form.requestSubmit(button); }   // 上一问还在生成时不发

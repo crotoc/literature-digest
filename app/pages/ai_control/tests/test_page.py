@@ -303,3 +303,21 @@ def test_embed_url_is_private_to_the_account(client):
     bind_chat_thread(session, account_id=bob, room_id=mine.id, chat_thread_id=1)
     session.commit()
     assert client.get(f"/ai/rooms/{mine.id}/paper").json() == {"embed_url": None}
+
+
+def test_session_actions_live_in_one_menu_and_the_embedded_panel_does_not_repeat_them(client):
+    """★ 用户 2026-12-14：关闭 / 重新打开 / 结束 / 删除的按钮不能乱放。在「AI 控制」里它们只在
+    顶栏右边一个「会话操作」菜单里；嵌进来的聊文献面板不再自带「结束对话」和「删除」（改名还在）。"""
+    _session, _account, work, room = _paper_room(client)
+    page = client.get(f"/ai?room={room.id}").text
+    menu = page.split('id="aic-more"')[1].split("</details>")[0]
+    for button in ('id="aic-reopen"', 'id="aic-end"', 'id="aic-archive"', 'id="aic-delete"'):
+        assert button in menu, f"{button} 不在那个菜单里"
+    assert "data-ctrl-enter-send" in page and "/static/chat.js" in page      # 命令栏和聊文献同一套发送键
+
+    embedded = client.get(f"/ai/rooms/{room.id}/paper").json()["embed_url"]
+    panel = client.get(embedded).text
+    assert "chat-thread-rename-form" in panel                                  # 改名还在
+    assert "chat-thread-more-danger" not in panel and "🔚 结束对话" not in panel
+    plain = client.get(embedded.replace("embed=1", "").rstrip("?&")).text      # 文献库自己的聊天页不受影响
+    assert "chat-thread-more-danger" in plain and "🔚 结束对话" in plain

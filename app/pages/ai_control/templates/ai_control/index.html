@@ -13,9 +13,6 @@
   .aic-tab.active { background: rgba(32,107,196,.12); font-weight: 600; }
   .aic-tab.closed { opacity: .6; }
   .aic-tab .name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .aic-tab .del { flex: none; border: 0; background: none; color: inherit; opacity: 0; padding: 0 .25rem; cursor: pointer; }
-  .aic-tab:hover .del, .aic-tab.active .del { opacity: .55; }
-  .aic-tab .del:hover { opacity: 1; }
   .aic-tab .tag { flex: none; font-size: .7rem; opacity: .6; }
   .aic-empty { padding: .5rem .6rem; font-size: .85rem; opacity: .6; }
   .aic-roombar { display: flex; gap: .4rem; justify-content: flex-end; align-items: center; margin-bottom: .4rem; }
@@ -28,9 +25,13 @@
   .aic-menu { position: absolute; right: 0; top: 100%; z-index: 20; margin-top: .2rem; min-width: 11rem;
               background: var(--tblr-body-bg, #fff); border: 1px solid rgba(128,128,128,.35); border-radius: .4rem;
               box-shadow: 0 4px 12px rgba(0,0,0,.15); }
-  .aic-menu button { display: block; width: 100%; text-align: left; border: 0; background: none; color: #d63939;
-                     padding: .45rem .7rem; cursor: pointer; }
-  .aic-menu button:hover { background: rgba(214,57,57,.1); }
+  .aic-menu button { display: block; width: 100%; text-align: left; border: 0; background: none; color: inherit;
+                     padding: .45rem .7rem; cursor: pointer; white-space: nowrap; }
+  .aic-menu button[hidden] { display: none; }
+  .aic-menu button:hover { background: rgba(32,107,196,.1); }
+  .aic-menu button.danger { color: #d63939; }
+  .aic-menu button.danger:hover { background: rgba(214,57,57,.1); }
+  .aic-menu hr { margin: .2rem 0; }
   .aic-dot { flex: none; width: .55rem; height: .55rem; border-radius: 50%; background: #d63939; }
   .aic-think { flex: none; font-size: .7rem; font-weight: 400; font-style: italic; opacity: .65; }
   .aic-msg.pending { opacity: .6; }
@@ -82,12 +83,16 @@
     <div class="aic-roombar" id="aic-roombar" hidden>
       <strong class="title" id="aic-roomtitle"></strong>
       <span class="note" id="aic-roomnote"></span>
-      <button class="btn btn-sm btn-outline-primary" type="button" id="aic-reopen" hidden>重新打开</button>
-      <button class="btn btn-sm btn-outline-secondary" type="button" id="aic-end" hidden>结束聊天（摘要写进备注）</button>
-      <button class="btn btn-sm btn-outline-secondary" type="button" id="aic-archive" title="只从列表收起，记录保留，可搜到、可重新打开">关闭</button>
+      {#- 会话的生命周期操作（重新打开 / 结束聊天 / 关闭 / 删除）只在这一个菜单里，不散在别处 -#}
       <details class="aic-more" id="aic-more">
-        <summary class="btn btn-sm btn-outline-secondary" title="更多">⋯</summary>
-        <div class="aic-menu"><button type="button" id="aic-delete">删除这个会话…</button></div>
+        <summary class="btn btn-sm btn-outline-secondary" title="这个会话的操作">会话操作 ▾</summary>
+        <div class="aic-menu">
+          <button type="button" id="aic-reopen" hidden>重新打开</button>
+          <button type="button" id="aic-end" hidden>结束聊天（摘要写进备注）</button>
+          <button type="button" id="aic-archive" title="只从列表收起，记录保留，可搜到、可重新打开">关闭（收起，可重新打开）</button>
+          <hr>
+          <button type="button" id="aic-delete" class="danger">删除这个会话…</button>
+        </div>
       </details>
     </div>
     {#- 操作失败的提示：就在会话顶栏下面（代替浏览器自带的 alert() 弹窗）；点 × 关掉，下次操作成功也会收起 -#}
@@ -133,7 +138,7 @@
     <div class="aic-logs" id="aic-logs"></div>
     <div class="aic-typing" id="aic-typing" hidden>AI 正在处理…</div>
     <form class="aic-form" id="aic-form">
-      <textarea class="form-control" id="aic-text" rows="2" autocomplete="off"
+      <textarea class="form-control" id="aic-text" rows="2" autocomplete="off" data-ctrl-enter-send
                 placeholder="直接说要做什么，例如：把 PMID 34069890 加进文献库；聊聊某某这篇  （Enter 换行，Ctrl+Enter 发送）"></textarea>
       <button class="btn btn-primary" type="submit">发送</button>
     </form>
@@ -342,12 +347,6 @@
       if (unread(id)) {
         var u = document.createElement('span'); u.className = 'aic-dot'; u.title = '有新回复'; a.appendChild(u);
       }
-      if (id && !archived) {      // 标签上的 × 只是关闭（收起），不删任何东西
-        var d = document.createElement('button'); d.className = 'del'; d.type = 'button'; d.title = '关闭（只从列表收起，记录保留）';
-        d.textContent = '×';
-        d.onclick = function (ev) { ev.preventDefault(); ev.stopPropagation(); archive(id); };
-        a.appendChild(d);
-      }
       tabs.appendChild(a);
     }
     if (searchQ && !searchHits.length) {
@@ -386,9 +385,13 @@
   }
   var roombar = document.getElementById('aic-roombar'), roomNote = document.getElementById('aic-roomnote');
   var reopenBtn = document.getElementById('aic-reopen');
-  document.getElementById('aic-archive').onclick = function () { if (room) { archive(room); } };
-  document.getElementById('aic-delete').onclick = function () { document.getElementById('aic-more').open = false; if (room) { removeRoom(room); } };
-  reopenBtn.onclick = function () { if (room) { reopen(room); } };
+  var moreMenu = document.getElementById('aic-more');
+  function closeMenu() { moreMenu.open = false; }
+  document.getElementById('aic-archive').onclick = function () { closeMenu(); if (room) { archive(room); } };
+  document.getElementById('aic-delete').onclick = function () { closeMenu(); if (room) { removeRoom(room); } };
+  reopenBtn.onclick = function () { closeMenu(); if (room) { reopen(room); } };
+  // 点菜单外面收起；轮询重画页面时不收（之前每次刷新都收，菜单一伸手就没了）
+  document.addEventListener('click', function (ev) { if (moreMenu.open && !moreMenu.contains(ev.target)) { closeMenu(); } });
 
   /* ── 侧栏搜索：标题 + 聊天内容，含已关闭的 ── */
   var searchQ = '', searchHits = [], searching = false, searchTimer = null;
@@ -414,12 +417,11 @@
     var cur = findRoom(room);
     var archived = !!(cur && cur.status === 'archived');
     text.disabled = !!(cur && (cur.status === 'closed' || archived));
-    text.placeholder = archived ? '这个会话已关闭；点上方「重新打开」继续' :
+    text.placeholder = archived ? '这个会话已关闭；右上角「会话操作」→「重新打开」继续' :
       text.disabled ? '这个会话已结束；回「命令」栏重新开聊' : placeholder;
     roombar.hidden = !room || !cur;
     reopenBtn.hidden = !archived;
     document.getElementById('aic-roomtitle').textContent = cur ? cur.title : '';
-    document.getElementById('aic-more').open = false;
     document.getElementById('aic-archive').hidden = archived;
     roomNote.textContent = archived ? '已关闭：不在列表里，记录都还在' : '';
   }
@@ -601,13 +603,11 @@
     });
   });
   endBtn.onclick = function () {
+    document.getElementById('aic-more').open = false;
     var st = states[room]; if (st.ending) { return; }
     st.ending = true;
     send(st, '聊完了', function () { st.ending = false; });
   };
-  text.addEventListener('keydown', function (ev) {
-    if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey) && !ev.isComposing) { ev.preventDefault(); form.requestSubmit(); }
-  });
 
   function schedule() {
     clearTimeout(timer);
@@ -711,4 +711,5 @@
   $('aic-dir-search').addEventListener('submit', function (ev) { ev.preventDefault(); reload(); });
 })();
 </script>
+<script src="/static/chat.js?v={{ static_version('chat.js') }}"></script>
 {% endblock %}
