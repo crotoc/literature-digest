@@ -313,7 +313,7 @@ def test_session_actions_live_in_one_menu_and_the_embedded_panel_does_not_repeat
     menu = page.split('id="aic-more"')[1].split("</details>")[0]
     for button in ('id="aic-reopen"', 'id="aic-end"', 'id="aic-archive"', 'id="aic-delete"'):
         assert button in menu, f"{button} 不在那个菜单里"
-    assert "data-ctrl-enter-send" in page and "/static/chat.js" in page      # 命令栏和聊文献同一套发送键
+    assert "data-enter-send" in page and "/static/chat.js" in page      # 命令栏和聊文献同一套发送键
 
     embedded = client.get(f"/ai/rooms/{room.id}/paper").json()["embed_url"]
     panel = client.get(embedded).text

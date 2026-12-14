@@ -128,25 +128,36 @@
   window.setInterval(tick, TICK_MS);
 })();
 
-// 输入框：Enter 换行，Ctrl+Enter（Mac 上 ⌘+Enter）发送；随内容长高。监听挂在 document 上，抽屉里换内容也有效。
+// 输入框：Enter 发送，Ctrl+Enter（Mac 上 ⌘+Enter）换行，Shift+Enter 也换行；随内容长高。
+// 监听挂在 document 上，抽屉里换内容也有效。（发送比换行常用得多，所以 Enter 给发送。）
 (function () {
   function isQuestion(el) {
     return el && el.tagName === 'TEXTAREA' && el.name === 'question' && el.form && el.form.hasAttribute('data-chat-form');
   }
-  // 所有聊天输入框都遵守同一条规矩：Enter 换行、Ctrl+Enter（Mac ⌘+Enter）发送。
-  // 要这条规矩的输入框加 `data-ctrl-enter-send`（「AI 控制」页的命令栏就是）；聊文献面板的靠 isQuestion。
-  function sendsOnCtrlEnter(el) {
-    return isQuestion(el) || (el && el.tagName === 'TEXTAREA' && el.hasAttribute('data-ctrl-enter-send') && el.form);
+  // 所有聊天输入框都遵守同一条规矩。要这条规矩的输入框加 `data-enter-send`
+  // （「AI 控制」页的命令栏就是）；聊文献面板的靠 isQuestion。
+  function sendsOnEnter(el) {
+    return isQuestion(el) || (el && el.tagName === 'TEXTAREA' && el.hasAttribute('data-enter-send') && el.form);
   }
   function grow(el) {
     el.style.height = 'auto';
     el.style.height = el.value ? el.scrollHeight + 'px' : '';   // 最高由 CSS 的 max-height 管
   }
   document.addEventListener('keydown', function (event) {
-    if (event.key !== 'Enter' || !(event.ctrlKey || event.metaKey) || event.isComposing || !sendsOnCtrlEnter(event.target)) { return; }
+    if (event.key !== 'Enter' || !sendsOnEnter(event.target)) { return; }
+    // 中文输入法选词时按的 Enter 是「确认候选」，不是发送
+    if (event.isComposing || event.keyCode === 229) { return; }
+    var box = event.target;
+    if (event.ctrlKey || event.metaKey) {          // Ctrl/⌘+Enter：换行（浏览器默认不会在 textarea 里插换行，得自己插）
+      event.preventDefault();
+      box.setRangeText('\n', box.selectionStart, box.selectionEnd, 'end');
+      box.dispatchEvent(new Event('input', { bubbles: true }));
+      return;
+    }
+    if (event.shiftKey || event.altKey) { return; }   // Shift+Enter：浏览器默认换行
     event.preventDefault();
-    var button = event.target.form.querySelector('button[type=submit]');
-    if (button && !button.disabled) { event.target.form.requestSubmit(button); }   // 上一问还在生成时不发
+    var button = box.form.querySelector('button[type=submit]');
+    if (button && !button.disabled) { box.form.requestSubmit(button); }   // 上一问还在生成时不发
   });
   document.addEventListener('input', function (event) {
     if (isQuestion(event.target)) { grow(event.target); }
