@@ -22,7 +22,9 @@ DEFAULT_API_BASE = "http://127.0.0.1:18002"
 
 def main() -> None:
     config = settings()
-    app_logging.configure(config.log_level, config.log_file)
+    app_logging.configure(
+        config.log_level, config.log_file, max_bytes=config.log_max_mb * 1024 * 1024,
+        backups=config.log_backups, levels=config.log_levels)
     log = logging.getLogger(__name__)
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):

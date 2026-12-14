@@ -37,6 +37,12 @@ class Settings(BaseSettings):
     # 的读/清/导三个操作都要有一个具体文件可以指向，不做『不落盘就什么都
     # 读不到』这种默认行为。
     log_file: Path = REPO_ROOT / "data" / "app.log"
+    #: 日志文件的体积上限（MB）、留几个旧的、旧的最多留几天。总占用不超过 (留几个+1) × MB。
+    log_max_mb: int = 10
+    log_backups: int = 4
+    log_keep_days: int = 14
+    #: 按 logger 单独调级别，如 `httpx=INFO,app.bot=DEBUG`；默认见 `infra/logging.QUIET_LOGGERS`
+    log_levels: str = ""
     timezone: str = "UTC"
     allow_self_signup: bool = True
     # 后台 job（worker 进程，没有 HTTP request 可以借 `request.base_url`）要

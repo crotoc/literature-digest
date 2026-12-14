@@ -302,6 +302,23 @@ def tick(db: Session, *, wid: str, stopping: Stopping | None = None) -> TickResu
 CLEANUP_SECONDS = 600
 
 
+#: 多久清一次过期的旧日志（每天一次）
+LOG_PRUNE_SECONDS = 86400
+
+
+def prune_old_logs() -> None:
+    """删掉滚动出来的、超过保留天数的旧日志文件。出错只记日志。"""
+    from infra.logging import prune_logs
+
+    try:
+        cfg = settings()
+        removed = prune_logs(cfg.log_file, keep_days=cfg.log_keep_days)
+        if removed:
+            log.info("清理了 %d 个过期的旧日志文件（保留 %d 天）", removed, cfg.log_keep_days)
+    except Exception:
+        log.exception("清理旧日志出错")
+
+
 def sweep_deleted_blobs() -> None:
     """真删那些记过账、所有文库都不再用的附件文件。出错只记日志。"""
     from adapters.storage.local_fs import LocalFsBackend  # 延迟 import：适配器可整个拿掉

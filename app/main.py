@@ -17,7 +17,9 @@ from infra.config import REPO_ROOT, settings
 
 def create_app() -> FastAPI:
     config = settings()
-    app_logging.configure(config.log_level, config.log_file)
+    app_logging.configure(
+        config.log_level, config.log_file, max_bytes=config.log_max_mb * 1024 * 1024,
+        backups=config.log_backups, levels=config.log_levels)
 
     application = FastAPI(title="ScholarMind", docs_url=None, redoc_url=None)
     application.add_middleware(RequestContextMiddleware)

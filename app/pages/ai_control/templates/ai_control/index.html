@@ -236,7 +236,7 @@
         btn.onclick = function () {
           row.remove();
           api('/ai/button', { room: st.id, message_id: m.id, data: pair[1] })
-            .then(function () { return poll(st); }).catch(alertErr);
+            .then(function () { return kick(st); }).catch(alertErr);
         };
         row.appendChild(btn);
       }); });
@@ -380,7 +380,7 @@
     if (!confirm('删除这个会话和它的全部消息？\n\n不可撤销；如果是聊文献的会话，文献库里的这段聊天记录和 Telegram 话题也会一起删。\n只想从列表收起的话，用「关闭」。')) { return; }
     api('/ai/rooms/' + id + '/delete', {}).then(function () {
       searchHits = searchHits.filter(function (x) { return x.id !== id; });
-      forget(id); if (states[room]) { poll(states[room]); }
+      forget(id); if (states[room]) { kick(states[room]); }
     }).catch(alertErr);
   }
   var roombar = document.getElementById('aic-roombar'), roomNote = document.getElementById('aic-roomnote');
@@ -501,6 +501,8 @@
       if (!st.oldest && j.messages.length) { st.oldest = j.messages[0].id; setMore(st, j.has_more); }
       st.loaded = true;
       j.messages.forEach(function (m) { draw(st, m); });
+      if (j.messages.length && st.loaded && !st.firstFill) { bump(); }
+      st.firstFill = false;
       rooms = j.rooms; latest = j.latest;
       if (visible) {
         markRead(room, st.after);
@@ -553,7 +555,7 @@
     refresh();
     // 要在显示出来、上下的目录按钮和「正在处理」都摆好之后设，对话框高度才是准的
     st.log.scrollTop = st.stick ? st.log.scrollHeight : st.scrollTop;
-    poll(st);
+    kick(st);
   }
 
   /* 会话没了（自己删的，或别处删的）。 */
@@ -581,7 +583,7 @@
       echo.id = j.id;
       if (st.seen[j.id]) { dropEcho(st, echo); }     // 轮询已经把服务端那一行画出来了
       refresh();
-      poll(st);
+      kick(st);
     }, function (e) {
       if (echo.done) { return; }     // 服务端那一行已经出现过：话其实发到了，别再塞回输入框
       dropEcho(st, echo);
@@ -609,13 +611,39 @@
     send(st, '聊完了', function () { st.ending = false; });
   };
 
+  /* 轮询的节奏（不错过消息，又不白问）：
+   *   · 平时慢：页面在前台 30 秒问一次，在后台 60 秒一次——只是兜底，别漏掉 Telegram 那边发来的；
+   *   · 有动静就快：你刚发了话、点了按钮、在等回复（「思考中」）、或刚收到新消息，1.5 秒一次，
+   *     最后一次动静之后再快 60 秒，没有新的就回到慢；
+   *   · 切回这个标签页 / 窗口获得焦点：立刻问一次。 */
+  var IDLE_MS = 30000, IDLE_HIDDEN_MS = 60000, FAST_MS = 1500, ACTIVE_WINDOW_MS = 60000;
+  var fastUntil = 0;
+  function bump() { fastUntil = Date.now() + ACTIVE_WINDOW_MS; }
+  function anyWaiting() {
+    return Object.keys(states).some(function (id) { return waiting(parseInt(id, 10)); });
+  }
+  function nextDelay() {
+    if (anyWaiting()) { return document.hidden ? 5000 : FAST_MS; }
+    if (document.hidden) { return IDLE_HIDDEN_MS; }
+    return Date.now() < fastUntil ? FAST_MS : IDLE_MS;
+  }
   function schedule() {
     clearTimeout(timer);
-    timer = setTimeout(function () { poll(states[room]).then(schedule); }, document.hidden ? 5000 : 1500);
+    timer = setTimeout(function () { poll(states[room]).then(schedule); }, nextDelay());
   }
+  /* 用户做了点什么：快一阵，并且马上问一次（不等已经排好的那个慢定时器）。 */
+  function kick(st) {
+    bump();
+    var p = poll(st);
+    p.then(schedule);
+    return p;
+  }
+  function wake() { if (states[room]) { poll(states[room]).then(schedule); } }
+  document.addEventListener('visibilitychange', function () { if (!document.hidden) { wake(); } });
+  window.addEventListener('focus', wake);
 
   var first = createState(room), initial = {{ initial | tojson }};
-  first.loaded = true;
+  first.loaded = true; first.firstFill = true;
   initial.forEach(function (m) { draw(first, m); });
   if (initial.length) {
     first.oldest = initial[0].id; setMore(first, {{ 'true' if has_more else 'false' }});

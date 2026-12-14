@@ -61,7 +61,9 @@ def _unit_main(account_id: int) -> None:
     from app.worker.loop import Stopping, worker_id
 
     config = settings()
-    app_logging.configure(config.log_level, config.log_file)
+    app_logging.configure(
+        config.log_level, config.log_file, max_bytes=config.log_max_mb * 1024 * 1024,
+        backups=config.log_backups, levels=config.log_levels)
     stopping = Stopping()
     stopping.install()
     drain_account(account_id, wid=worker_id(), stopping=stopping)
@@ -102,16 +104,24 @@ class Units:
 
 
 def supervise(stopping, *, idle_seconds: float, units: Units | None = None) -> None:
-    from app.worker.loop import CLEANUP_SECONDS, sweep_deleted_blobs  # 避免和 loop 互相 import
+    from app.worker.loop import (  # 避免和 loop 互相 import
+        CLEANUP_SECONDS,
+        LOG_PRUNE_SECONDS,
+        prune_old_logs,
+        sweep_deleted_blobs,
+    )
 
     units = units or Units()
-    next_sweep = next_cleanup = 0.0
+    next_sweep = next_cleanup = next_log_prune = 0.0
     import time
 
     while not stopping:
         if time.monotonic() >= next_cleanup:
             next_cleanup = time.monotonic() + CLEANUP_SECONDS
             sweep_deleted_blobs()
+        if time.monotonic() >= next_log_prune:
+            next_log_prune = time.monotonic() + LOG_PRUNE_SECONDS
+            prune_old_logs()
         try:
             everyone = time.monotonic() >= next_sweep
             if everyone:

@@ -18,7 +18,9 @@ from infra.worker_wake import remove_pidfile, write_pidfile
 
 def main() -> None:
     config = settings()
-    app_logging.configure(config.log_level, config.log_file)
+    app_logging.configure(
+        config.log_level, config.log_file, max_bytes=config.log_max_mb * 1024 * 1024,
+        backups=config.log_backups, levels=config.log_levels)
     logging.getLogger(__name__).info("worker 进程启动")
     stopping = Stopping()
     # ★ **先装 SIGUSR1 处理器，再落 pidfile**——顺序反过来的话，pidfile 一落盘

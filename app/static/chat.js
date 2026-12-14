@@ -2,7 +2,8 @@
  *
  * 发消息/切会话的渐进增强仍在 base.html；这里只管：
  *   1. `[data-chat-updates]`（消息区）→ 定时问「最后一条之后有什么」，接到末尾；
- *      挂着「思考中」占位（`[data-chat-poll]`）时问得勤一些；
+ *      挂着「思考中」占位（`[data-chat-poll]`）、或刚收到新消息的 60 秒内问得勤（每 2 秒），
+ *      其余时候 30 秒一次兜底，切回页面时立刻问一次；
  *   2. 有占位的面板禁掉发送按钮并说明原因；
  *   3. 服务端没收下的问题（`[data-chat-rejected]`）放回输入框；
  *   4. 第一问之后露出「在 AI 控制打开」链接（地址由占位的 `data-chat-room` 带回）。
@@ -13,6 +14,8 @@
   'use strict';
   var TICK_MS = 2000;
   var ticks = 0;
+  // 平时慢（30 秒一次，只是兜底）；等回复、或刚收到新消息后的 60 秒内勤一些；切回页面时立刻问一次
+  var IDLE_TICKS = 15, ACTIVE_WINDOW_MS = 60000;
 
   // 嵌入模式：iframe 里切会话不往浏览器历史里叠记录，否则外层页面的「后退」被占住
   if (document.querySelector('.chat-embed')) {
@@ -84,6 +87,7 @@
         // 期间用户点了发送就丢掉这份，下一轮再取
         if (html === null || !box.isConnected || sending(box)) { return; }
         var atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+        box.chatFastUntil = Date.now() + ACTIVE_WINDOW_MS;     // 有新消息：这场对话在活动，勤一阵
         box.querySelectorAll('[data-chat-poll]').forEach(function (node) { node.remove(); });
         box.insertAdjacentHTML('beforeend', html);
         dedupe(box);
@@ -107,8 +111,9 @@
         box.chatStick = false;
       }
       if (box.closest('[hidden]')) { return; }   // 抽屉关着就先不问
-      // 空闲时慢一半，页面在后台时不问
-      if (box.querySelector('[data-chat-poll]') || (!document.hidden && ticks % 2 === 0)) { poll(box); }
+      // 等回复时每轮问；刚有动静的 60 秒内也每轮问；其余时候 30 秒一次兜底；页面在后台时不问（切回来会马上问）
+      var active = box.querySelector('[data-chat-poll]') || Date.now() < (box.chatFastUntil || 0);
+      if (active || (!document.hidden && ticks % IDLE_TICKS === 0)) { poll(box); }
     });
     document.querySelectorAll('.chat-panel').forEach(syncForm);
   }
@@ -126,6 +131,14 @@
   }, true);
 
   window.setInterval(tick, TICK_MS);
+  function wakeAll() {
+    if (document.hidden) { return; }
+    document.querySelectorAll('[data-chat-updates]').forEach(function (box) {
+      if (!box.closest('[hidden]')) { poll(box); }
+    });
+  }
+  document.addEventListener('visibilitychange', wakeAll);
+  window.addEventListener('focus', wakeAll);
 })();
 
 // 输入框：Enter 发送，Ctrl+Enter（Mac 上 ⌘+Enter）换行，Shift+Enter 也换行；随内容长高。
