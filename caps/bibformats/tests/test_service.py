@@ -44,3 +44,19 @@ class TestKeywordsOf:
     def test_blanks_are_dropped_and_duplicates_collapse(self):
         record = parse("bibtex", "@article{a, keywords = {crispr, , crispr,  gene editing  }}")[0]
         assert keywords_of(record) == ("crispr", "gene editing")
+
+
+def test_naming_firstauthor_drops_trailing_initials():
+    """旧数据/没拆开的作者是 `Chen K`，文件名里只要姓；多词姓和机构名不能被误伤。"""
+    from caps.bibformats import Person, Record
+    from caps.bibformats.service import naming_values
+
+    def first(person):
+        return naming_values(Record(item_type="journal_article", title="t", authors=(person,)))["firstauthor"]
+
+    assert first(Person(family="Chen K")) == "Chen"
+    assert first(Person(literal="Smith JA")) == "Smith"
+    assert first(Person(family="Van Der Berg JK")) == "Van Der Berg"
+    assert first(Person(family="Chen")) == "Chen"
+    assert first(Person(literal="WHO")) == "WHO"
+    assert first(Person(literal="Lancet Neurology Commission")) == "Lancet Neurology Commission"

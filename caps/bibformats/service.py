@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from dataclasses import replace
 
@@ -269,7 +270,19 @@ def _person_name(person: Person | None) -> str | None:
     """
     if person is None:
         return None
-    return person.family or person.literal or person.given or None
+    name = person.family or person.literal or person.given or None
+    return _strip_initials(name) if name else None
+
+
+#: 姓后面跟的名字缩写（PubMed esummary 的 `Chen K`、`Smith JA` 那种）。
+_TRAILING_INITIALS = re.compile(r"^(.+?)\s+[A-Z]{1,3}$")
+
+
+def _strip_initials(name: str) -> str:
+    """`Chen K` → `Chen`。文件名只要姓；缩写是旧数据（esummary 那条路）或解析器
+    没拆开的残留。整串全大写的机构缩写（`WHO`）没有空格前缀，不会被误伤。"""
+    match = _TRAILING_INITIALS.match(name.strip())
+    return match.group(1) if match else name
 
 
 def naming_values(record: Record) -> dict[str, object]:
