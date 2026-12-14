@@ -83,6 +83,7 @@ from domain.ai_control import (
     sync_segments,
     unlink_telegram,
 )
+from domain.ai_reviews import list_sections as list_review_sections
 from domain.backups import BackupNotFound
 from domain.backups import get_record as get_backup_record
 from domain.backups import list_records as list_backup_records
@@ -1370,6 +1371,16 @@ def _run_note(ctx: Ctx, p: NoteParams) -> Any:
             "note": note.content if note else None}
 
 
+def _run_reviews(ctx: Ctx, p: NoteParams) -> Any:
+    """读一篇文献现有的 AI 点评各小节（只读；没点评过就是空列表）。
+    指法和 `note` 一样，必须恰好指到一篇。"""
+    resolved = resolve_library(ctx.session, ctx.account_id, p.library)
+    work = _select_one_work(ctx, library_id=resolved.id, term=p.term, type_=p.type)
+    sections = list_review_sections(ctx.session, work_id=work.id)
+    return {"id": work.id, "title": work.title,
+            "sections": [{"heading": sec.heading, "body": sec.body} for sec in sections]}
+
+
 class NoteSetParams(NoteParams):
     text: str = Field(description="笔记正文；空串 = 删掉这条笔记")
 
@@ -2427,6 +2438,8 @@ _TABLE: dict[str, Cmd] = {
             help="在线找 PDF 挂上去；排队跑（用 cmd=job 轮询）；"
                  f"选多少篇都行，每 {FULLTEXT_BATCH_SIZE} 篇一批依次跑，"
                  "回声里 job_ids 是全部批次"),
+        Cmd("reviews", NoteParams, _run_reviews, writes=False,
+            help="读一篇文献已有的 AI 点评全文（各小节标题和正文）；没点评过回空列表，要生成用 review"),
         Cmd("review", ReviewParams, _run_review,
             help="把 AI 点评排进后台队列（唯一真异步的一条；用 cmd=job 轮询）"),
         Cmd("aitag", AiTagParams, _run_aitag,

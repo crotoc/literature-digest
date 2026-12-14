@@ -23,7 +23,7 @@ CMDS = {"import", "ls", "dirs", "libs", "tags", "job",
         "cite", "export", "note", "note-set", "rename-files",
         "proxy-test", "mail-test", "intents", "mkintent", "discover", "mktopic", "dests", "route", "dups", "dismiss",
         "chat", "chatend", "chatroom", "rooms", "rooms-rm", "chattag", "aitag",
-        "backup", "backups", "backup-file", "backup-import", "backup-rm", "history", "chats", "chat-log", "history-index", "history-read", "delete", "setintent", "screen"}
+        "backup", "backups", "backup-file", "backup-import", "backup-rm", "history", "chats", "chat-log", "history-index", "history-read", "delete", "setintent", "screen", "reviews"}
 
 
 def _post(client, token, params):
@@ -933,6 +933,27 @@ def test_note_round_trips_by_pmid(client, monkeypatch):
     read_back = _get(client, token, {"cmd": "note", "term": "1"})
     assert read_back.json()["result"]["note"] == "读完了，有用"
     assert read_back.json()["result"]["title"] == "In Keep"
+
+
+def test_reviews_reads_sections_and_is_empty_when_never_reviewed(client, monkeypatch):
+    """机器人要在 Telegram 里读点评全文：没点评过回空列表（不是 404），有就按节返回；
+    只读，所以 GET 可用。"""
+    from domain.ai_reviews import create_template, upsert_section
+    token, _url, library_id = _two_works(client, monkeypatch, "ex108")
+    empty = _get(client, token, {"cmd": "reviews", "term": "1"})
+    assert empty.status_code == 200, empty.text
+    assert empty.json()["result"]["sections"] == []
+
+    session = next(client.app.dependency_overrides[db_dependency_for_history]())
+    bind_test_tenant(session)
+    work_id = _get(client, token, {"cmd": "ls", "dir": "keep"}).json()["result"]["items"][0]["id"]
+    template = create_template(session, account_id=1, name="总结", description="一句话总结")
+    upsert_section(session, library_id=library_id, work_id=work_id, template_id=template.id,
+                   heading="总结", body="这篇用了单细胞数据。", model="m", sort_order=0)
+    session.commit()
+    got = _get(client, token, {"cmd": "reviews", "term": "1"}).json()["result"]
+    assert got["title"] == "In Keep"
+    assert got["sections"] == [{"heading": "总结", "body": "这篇用了单细胞数据。"}]
 
 
 def test_note_refuses_a_title_that_points_at_more_than_one(client, monkeypatch):
