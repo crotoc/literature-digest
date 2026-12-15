@@ -7,7 +7,7 @@
   <div class="col-12">
     <h3 class="mb-1">网盘</h3>
     <p class="text-muted mb-0">
-      连接你自己的网盘：OneDrive（个人或工作/学校账号），或 WebDAV（坚果云、Nextcloud、群晖、SFTPGo、alist/openlist 等；115、百度网盘经 openlist 或 clouddrive2 接入）。
+      连接你自己的网盘：OneDrive（个人或工作/学校账号）、Google Drive，或 WebDAV（坚果云、Nextcloud、群晖、SFTPGo、alist/openlist 等；115、百度网盘经 openlist 或 clouddrive2 接入）。
       每个网盘有两个互相独立的文件夹：<strong>备份文件夹</strong>放加密的备份包，<strong>附件文件夹</strong>放文献的 PDF 等附件，
       附件在里面按「附件命名」的规则排好，你在网盘里也看得懂、找得到。
       可以连多个网盘；<strong>附件同一时刻只存在一个网盘</strong>，备份则每个网盘各自备份。
@@ -160,7 +160,7 @@
           <div class="small mt-1" data-status>等待你在微软页面上完成…</div>
         </div>
       {% elif t.is_oauth and not t.connected %}
-        <div class="alert alert-secondary mt-2 mb-0 small">还没有连接。点右上角的「连接 {{ t.label }}」，在微软页面上登录并同意一次；之后会自动续期，不用再登录。</div>
+        <div class="alert alert-secondary mt-2 mb-0 small">还没有连接。点右上角的「连接 {{ t.label }}」，在{{ '微软' if t.backend == 'onedrive' else 'Google' }}页面上登录并同意一次；之后会自动续期，不用再登录。</div>
       {% endif %}
       {% if t.last_message %}<div class="small {{ 'text-muted' if t.last_ok else 'text-danger' }} mt-1">{{ t.last_message }}{% if t.last_at %}（{{ t.last_at.strftime('%Y-%m-%d %H:%M') }} UTC）{% endif %}</div>{% endif %}
 
