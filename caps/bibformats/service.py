@@ -7,6 +7,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import replace
 
+from caps.bibformats import latex
 from caps.bibformats.parsers.bibtex import (
     format_file_field,
     parse_bibtex,
@@ -57,6 +58,7 @@ __all__ = [
     "file_refs_of",
     "keywords_of",
     "with_file_refs",
+    "with_keywords",
 ]
 
 SUPPORTED_FORMATS = frozenset({"ris", "bibtex", "csljson"})
@@ -145,6 +147,11 @@ _FILE_FIELD_FOR_FORMAT = {
 }
 
 
+#: RIS 放附件的标签：Zotero 把 PDF 写 `L1`、网页快照写 `L2`、其余写 `L4`，别的软件用 `L3`。
+_RIS_FILE_TAGS = ("L1", "L2", "L3", "L4")
+_NOT_A_FILE_RE = re.compile(r"(?:[a-z][a-z0-9+.-]+://|doi:|10\.\d{4,}/)", re.IGNORECASE)
+
+
 def file_refs_of(record: Record) -> tuple[FileRef, ...]:
     """这条记录随身带的文件，按路径去重、按出现顺序。
 
@@ -164,12 +171,17 @@ def file_refs_of(record: Record) -> tuple[FileRef, ...]:
             seen.add(ref.path)
             refs.append(ref)
 
-    raw = record.extra.get("L1")
-    chunks = list(raw) if isinstance(raw, list | tuple) else [raw]
+    chunks: list[object] = []
+    for tag in _RIS_FILE_TAGS:
+        raw = record.extra.get(tag)
+        chunks += raw if isinstance(raw, list | tuple) else [raw]
     for chunk in chunks:
         if not isinstance(chunk, str):
             continue
         path = chunk.strip()
+        # 这几个标签也会放网页链接、`doi:`、EndNote 的 `internal-pdf://`，都不是能配对的文件
+        if _NOT_A_FILE_RE.match(path):
+            continue
         if path and path not in seen:
             seen.add(path)
             refs.append(FileRef(path=path))
@@ -222,6 +234,8 @@ def keywords_of(record: Record) -> tuple[str, ...]:
     out: list[str] = []
     seen: set[str] = set()
     for key in _KEYWORD_EXTRA_KEYS:
+        # 只有 BibTeX 的 `keywords` 是 LaTeX 写法；`extra` 按约定留着原样，所以在这里还原
+        decode = latex.to_text if key == "keywords" else str
         raw = record.extra.get(key)
         if raw is None:
             continue
@@ -233,11 +247,33 @@ def keywords_of(record: Record) -> tuple[str, ...]:
             for separator in _KEYWORD_SEPARATORS[1:]:
                 piece = piece.replace(separator, _KEYWORD_SEPARATORS[0])
             for name in piece.split(_KEYWORD_SEPARATORS[0]):
-                name = name.strip()
+                name = decode(name).strip()
                 if name and name not in seen:
                     seen.add(name)
                     out.append(name)
     return tuple(out)
+
+
+#: 哪种格式把关键词写在哪个键、怎么写。
+_KEYWORD_FIELD_FOR_FORMAT = {
+    "bibtex": ("keywords", lambda names: ", ".join(latex.from_text(n) for n in names)),
+    "ris": ("KW", list),
+    "csljson": ("keyword", ", ".join),
+}
+
+
+def with_keywords(record: Record, names: Sequence[str], fmt: str) -> Record:
+    """`keywords_of` 的逆：把标签按 `fmt` 的约定写进 `extra`。
+
+    名字里的逗号分号在 BibTeX/CSL 里是分隔符，没有转义写法，换成空格——不换的话一个标签
+    到对面会裂成两个。
+    """
+    if not names:
+        return record
+    key, encode = _KEYWORD_FIELD_FOR_FORMAT[fmt]
+    if fmt != "ris":
+        names = [" ".join(re.sub(r"[,;]", " ", n).split()) for n in names]
+    return replace(record, extra={**record.extra, key: encode(names)})
 
 
 #: 占位名 → 一句人话。**顺序就是设置页上列出来的顺序**，所以按"最常用的在前"排。

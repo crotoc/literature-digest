@@ -93,12 +93,14 @@ class TestParseBibtexEdgeCases:
         assert record.authors == (Person(literal="World Health Organization"),)
         assert record.extra["file"] == "Full Text PDF:files/42/a {b}.pdf:application/pdf"
 
-    def test_escaped_braces_survive(self):
-        r"""转义过的真花括号（`\{`）原样两个字符留着：改成裸的 `{`
-        会让「解析再序列化回 BibTeX」吐出一个不配对的括号。
+    def test_escaped_braces_become_real_ones_and_round_trip(self):
+        r"""★ 标准 2026-12-15 改了：原来 `\{` 原样两个字符留着，怕写回去不配对。现在写出时
+        会转义并配对（`latex.from_text`），所以读进来就还原成真花括号。
         """
         text = r"@article{x, title = {A \{literal\} brace}}"
-        assert parse_bibtex(text)[0].title == r"A \{literal\} brace"
+        records = parse_bibtex(text)
+        assert records[0].title == "A {literal} brace"
+        assert parse_bibtex(serialize_bibtex(records)) == records
 
 
 class TestSerializeBibtex:

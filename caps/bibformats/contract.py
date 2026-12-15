@@ -29,6 +29,7 @@ from caps.bibformats.service import (
     serialize_csljson,
     serialize_ris,
     with_file_refs,
+    with_keywords,
 )
 
 __all__ = [
@@ -39,6 +40,7 @@ __all__ = [
     "file_refs_of",
     "keywords_of",
     "with_file_refs",
+    "with_keywords",
     "naming_values",
     "ITEM_TYPES",
     "NAMING_KEY_HINTS",

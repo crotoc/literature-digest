@@ -35,6 +35,7 @@ DEFAULT_COMPRESS_LEVEL = 6
 CHUNK_SIZE = 1 << 20
 
 _UNSAFE_NAME_CHARS = re.compile(r'[\x00-\x1f<>:"|?*\\]')
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f]")
 
 
 # ── 异常 ───────────────────────────────────────────────────────────────────
@@ -84,7 +85,7 @@ def entry(
 
 # ── 条目名校验 ─────────────────────────────────────────────────────────────
 
-def sanitize_entry_name(name: str) -> str:
+def sanitize_entry_name(name: str, *, reading: bool = False) -> str:
     """把条目名规范成安全的 ZIP 内部路径。
 
     规则：
@@ -93,6 +94,9 @@ def sanitize_entry_name(name: str) -> str:
       - 拒绝 `..` 路径段——**这是路径穿越的防线**，调用方传什么名字都不该
         让解压时跳出目标目录
       - 拒绝控制字符和 Windows 保留字符（`<>:"|?*`）
+
+    `reading=True` 是读别人的包、而且**不解压到磁盘**时用的：`What is X?.pdf` 在 Mac 上是合法
+    文件名，拒掉就是白白丢附件。这时只拦路径穿越和控制字符，首尾空白也原样留着。
 
     Raises:
         UnsafeEntryName
@@ -108,6 +112,10 @@ def sanitize_entry_name(name: str) -> str:
     for segment in segments:
         if segment == "..":
             raise UnsafeEntryName(name, "包含 .. 路径段")
+        if reading:
+            if _CONTROL_CHARS.search(segment):
+                raise UnsafeEntryName(name, "包含控制字符")
+            continue
         if _UNSAFE_NAME_CHARS.search(segment):
             raise UnsafeEntryName(name, "包含控制字符或 Windows 保留字符")
         if segment.strip() != segment:
@@ -320,7 +328,7 @@ class SafeZip:
         for info in infos:
             raw_name = decode_entry_name(info)
             try:
-                safe = sanitize_entry_name(raw_name)
+                safe = sanitize_entry_name(raw_name, reading=True)
             except UnsafeEntryName as exc:
                 skipped.append((raw_name, exc.reason))
                 continue

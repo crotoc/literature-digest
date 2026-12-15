@@ -12,10 +12,12 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 
+from caps.bibformats import latex
 from caps.bibformats.record import (
     FORMAT_TYPE_KEYS,
     FileRef,
     ParseError,
+    Person,
     Record,
     format_person,
     parse_person,
@@ -37,6 +39,10 @@ _BIBTEX_TYPE_TO_ITEM_TYPE = {
     "patent": "patent",
     "dataset": "dataset",
     "misc": "webpage",
+    # BibLaTeX 的写法
+    "online": "webpage",
+    "thesis": "thesis",
+    "report": "report",
 }
 _ITEM_TYPE_TO_BIBTEX_TYPE = {
     "journal_article": "article",
@@ -60,6 +66,7 @@ _CONSUMED_FIELDS = frozenset(
         "journal", "booktitle", "volume", "number", "doi", "pmid", "isbn", "issn", "url",
         "urldate",
         "abstract", "language", "note",
+        "date", "journaltitle", "issue", "annote", "annotation",
     }
 )
 
@@ -137,43 +144,60 @@ def _unwrap_value(raw: str) -> str:
     return raw
 
 
-def _strip_protection(text: str | None) -> str | None:
-    """脱掉 BibTeX 的大小写保护花括号。
+def _split_authors(raw: str) -> list[str]:
+    """按 ` and ` 切作者，不切开花括号里的（`{Barnes and Noble}` 是一个机构）。"""
+    names, depth, start = [], 0, 0
+    for match in re.finditer(r"[{}]|\s+and\s+", raw):
+        token = match.group(0)
+        if token == "{":
+            depth += 1
+        elif token == "}":
+            depth -= 1
+        elif depth == 0:
+            names.append(raw[start:match.start()])
+            start = match.end()
+    names.append(raw[start:])
+    return [name.strip() for name in names if name.strip()]
 
-    `_unwrap_value` 只脱**最外面那一对定界符**，里面的 `{CRISPR}` 原样留着。
-    而 Zotero 给每个缩写都套一层 `{}`，所以**几乎每条 Zotero 标题都会带着
-    花括号进库**（2026-10-26 实测）——这些字符在 BibTeX 里是**排版指令**，
-    不是标题的一部分。
 
-    ★ 刻意不用在三个地方：
-      - `author`：`parse_person` 正是靠 `{...}` 认机构作者的，先脱就认不出来了；
-      - `extra`：那半边的契约就是「没认出来的字段**按原名原样**留着」，
-        脱了就不是原样了（`file = {...}` 这种路径尤其不能动）；
-      - 标识符（doi/url/isbn/...）：它们本来就不该有保护组，真有的话原样留着
-        更容易看出是源文件写错了。
+def _wrapped_in_one_group(text: str) -> bool:
+    """整段被**同一对**花括号包着。`{A} x {B}` 首尾也是花括号，但不算。"""
+    if not (text.startswith("{") and text.endswith("}")):
+        return False
+    depth = 0
+    for i, ch in enumerate(text):
+        depth += (ch == "{") - (ch == "}")
+        if depth == 0:
+            return i == len(text) - 1
+    return False
 
-    转义过的真花括号（`\\{` / `\\}`）**原样两个字符留着**：改成裸的 `{`
-    会让「解析再序列化回 BibTeX」吐出一个不配对的括号。
-    LaTeX 命令（`\\textbf{x}`）这里**不解释**——括号去掉、命令名留着，
-    和改之前一样是半截的；真要处理那是另一件事。
-    """
-    if text is None:
-        return None
-    out: list[str] = []
-    i = 0
-    while i < len(text):
-        ch = text[i]
-        if ch == "\\" and i + 1 < len(text) and text[i + 1] in "{}":
-            out.append(ch)
-            out.append(text[i + 1])
-            i += 2
-            continue
-        if ch in "{}":
-            i += 1
-            continue
-        out.append(ch)
-        i += 1
-    return "".join(out).strip()
+
+def _person(raw: str) -> Person:
+    """先还原重音（`M{\\"u}ller`），再交给 `parse_person`——它靠外层花括号认机构作者。"""
+    text = latex.decode_commands(raw).strip()
+    if not _wrapped_in_one_group(text):
+        text = text.replace("{", "").replace("}", "")
+    person = parse_person(text)
+    return Person(*(None if part is None else latex.finish(part)
+                    for part in (person.family, person.given, person.literal)))
+
+
+def _parse_date(raw: str | None) -> tuple[int | None, int | None, int | None]:
+    """BibLaTeX 的 `date`：`2021`、`2021-03`、`2021-03-04`，区间取开头。"""
+    match = re.match(r"\s*(\d{4})(?:-(\d{1,2}))?(?:-(\d{1,2}))?", raw or "")
+    if match is None:
+        return None, None, None
+    year, month, day = (int(g) if g else None for g in match.groups())
+    return year, month, day
+
+
+#: Zotero 没有 PMID 字段，用户（和它的 PubMed 抓取器）写在「其他」里，导出时落进 `note`。
+_PMID_IN_NOTE_RE = re.compile(r"\bPMID:\s*(\d{1,9})\b", re.IGNORECASE)
+
+
+def _unescape_plain(text: str | None) -> str | None:
+    """DOI / 网址里只可能有 `\\_` `\\%` 这类转义；别的一个字符都不动。"""
+    return None if text is None else re.sub(r"\\([&%$#_])", r"\1", text)
 
 
 def _record_from_entry(entry_type: str, body: str) -> Record:
@@ -182,35 +206,46 @@ def _record_from_entry(entry_type: str, body: str) -> Record:
     citekey = citekey or None
 
     raw_fields: dict[str, str] = {}
+    annotations: list[str] = []          # 一条文献有几条笔记 Zotero 就写几个 annote
     for part in parts[1:]:
         if "=" not in part:
             continue
         key, _, value = part.partition("=")
-        raw_fields[key.strip().lower()] = _unwrap_value(value)
+        key = key.strip().lower()
+        raw_fields[key] = _unwrap_value(value)
+        if key in ("annote", "annotation"):
+            annotations.append(raw_fields[key])
 
     item_type = _BIBTEX_TYPE_TO_ITEM_TYPE.get(entry_type, "journal_article")
 
     authors = ()
     if "author" in raw_fields:
-        names = raw_fields["author"].split(" and ")
-        authors = tuple(parse_person(n) for n in names if n.strip())
+        authors = tuple(_person(n) for n in _split_authors(raw_fields["author"]))
 
-    title = _strip_protection(raw_fields.get("title"))
+    title = latex.to_text(raw_fields.get("title"))
     year = int(raw_fields["year"]) if raw_fields.get("year", "").strip().isdigit() else None
     month = _parse_month(raw_fields.get("month"))
+    date_year, date_month, day = _parse_date(raw_fields.get("date"))
+    year, month = year or date_year, month or date_month
     pages = raw_fields["pages"].replace("--", "-") if "pages" in raw_fields else None
 
     publisher = raw_fields.get("publisher")
     if publisher is None:
         publisher = raw_fields.get("school") or raw_fields.get("institution")
-    publisher = _strip_protection(publisher)
+    publisher = latex.to_text(publisher)
 
     extra = {"bibtex_type": entry_type}
     extra.update({k: v for k, v in raw_fields.items() if k not in _CONSUMED_FIELDS})
 
-    container_title = _strip_protection(raw_fields.get("journal") or raw_fields.get("booktitle"))
+    container_title = latex.to_text(
+        raw_fields.get("journal") or raw_fields.get("journaltitle") or raw_fields.get("booktitle"))
     # BibTeX 不分全称/缩写，所以 journal 只进短名这一个字段——不猜它是哪种。
     accessed_date = raw_fields.get("urldate")
+
+    note = "\n\n".join(filter(None, (latex.to_text(t) for t in [raw_fields.get("note"), *annotations]))) or None
+    pmid = raw_fields.get("pmid")
+    if pmid is None and note and (found := _PMID_IN_NOTE_RE.search(note)):
+        pmid = found.group(1)
 
     return Record(
         item_type=item_type,
@@ -219,20 +254,21 @@ def _record_from_entry(entry_type: str, body: str) -> Record:
         authors=authors,
         year=year,
         month=month,
+        day=day,
         container_title=container_title,
         accessed_date=accessed_date,
         volume=raw_fields.get("volume"),
-        issue=raw_fields.get("number"),
+        issue=raw_fields.get("number") or raw_fields.get("issue"),
         pages=pages,
         publisher=publisher,
-        doi=raw_fields.get("doi"),
-        pmid=raw_fields.get("pmid"),
+        doi=_unescape_plain(raw_fields.get("doi")),
+        pmid=pmid,
         isbn=raw_fields.get("isbn"),
         issn=raw_fields.get("issn"),
-        url=raw_fields.get("url"),
-        abstract=_strip_protection(raw_fields.get("abstract")),
+        url=_unescape_plain(raw_fields.get("url")),
+        abstract=latex.to_text(raw_fields.get("abstract")),
         language=raw_fields.get("language"),
-        note=_strip_protection(raw_fields.get("note")),
+        note=note,
         extra=extra,
     )
 
@@ -255,6 +291,12 @@ def serialize_bibtex(records: Sequence[Record]) -> str:
     return "\n".join(_serialize_one(r) for r in records)
 
 
+def _author_out(person: Person) -> str:
+    """外层花括号（机构作者）是 `format_person` 加的语法，只转义里面的内容。"""
+    return format_person(Person(*(None if part is None else latex.from_text(part)
+                                  for part in (person.family, person.given, person.literal))))
+
+
 def _serialize_one(record: Record) -> str:
     extra = dict(record.extra)
     entry_type = extra.pop("bibtex_type", None) or _ITEM_TYPE_TO_BIBTEX_TYPE.get(
@@ -266,9 +308,9 @@ def _serialize_one(record: Record) -> str:
 
     fields: list[tuple[str, str]] = []
     if record.authors:
-        fields.append(("author", " and ".join(format_person(a) for a in record.authors)))
+        fields.append(("author", " and ".join(_author_out(a) for a in record.authors)))
     if record.title:
-        fields.append(("title", record.title))
+        fields.append(("title", latex.from_text(record.title)))
 
     is_conference_or_chapter = record.item_type in ("conference_paper", "book_chapter")
     # 写出时全称优先：BibTeX 的 journal 字段会被 bst 原样排版，而大多数样式
@@ -276,7 +318,7 @@ def _serialize_one(record: Record) -> str:
     container_out = record.container_title_full or record.container_title
     if container_out:
         key = "booktitle" if is_conference_or_chapter else "journal"
-        fields.append((key, container_out))
+        fields.append((key, latex.from_text(container_out)))
 
     if record.year is not None:
         fields.append(("year", str(record.year)))
@@ -292,7 +334,7 @@ def _serialize_one(record: Record) -> str:
             pages = pages.replace("-", "--")
         fields.append(("pages", pages))
     if record.publisher:
-        fields.append(("publisher", record.publisher))
+        fields.append(("publisher", latex.from_text(record.publisher)))
     if record.doi:
         fields.append(("doi", record.doi))
     if record.pmid:
@@ -306,11 +348,11 @@ def _serialize_one(record: Record) -> str:
     if record.accessed_date:
         fields.append(("urldate", record.accessed_date))
     if record.abstract:
-        fields.append(("abstract", record.abstract))
+        fields.append(("abstract", latex.from_text(record.abstract)))
     if record.language:
         fields.append(("language", record.language))
     if record.note:
-        fields.append(("note", record.note))
+        fields.append(("note", latex.from_text(record.note)))
 
     for key, value in extra.items():
         fields.append((key, str(value)))
@@ -383,6 +425,11 @@ def parse_file_field(value: str) -> tuple[FileRef, ...]:
         if not chunk.strip():
             continue
         parts = _split_escaped(chunk, ":")
+        if len(parts) == 4 and re.fullmatch(r"\s*[A-Za-z]", parts[1]):
+            # 老版本 Zotero 不转义盘符：`标题:E:\dir\x.pdf:MIME`，这里反斜杠也是原样的
+            refs.append(FileRef(title=_unescape(parts[0]).strip(), path=f"{parts[1].strip()}:{parts[2]}",
+                                media_type=_unescape(parts[3]).strip()))
+            continue
         if len(parts) >= 3:
             title, path, media_type = parts[0], parts[1], parts[2]
         elif len(parts) == 2:
