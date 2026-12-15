@@ -41,7 +41,14 @@ class NihReporterError(Exception):
 
 def _criteria(query: str, *, since: date | None) -> dict[str, Any]:
     criteria: dict[str, Any] = {
-        "advanced_text_search": {"operator": "and", "search_field": "all", "search_text": query},
+        # operator 用 "advanced" 而不是 "and"——"and" 是 RePORTER 自己的朴素分词
+        # 匹配（"所有词都要出现"），根本不解析括号/AND/OR 这些布尔语法，而且
+        # "and"/"or" 本身在它的停用词表里会被当词干扔掉；一条
+        # `(A OR B) AND (C OR D)` 式的 query 喂给 "and" 会被打散成"A/B/C/D 都
+        # 要同时出现"，OR 分组越多越难全部命中，查到 0 条。"advanced" 才是
+        # RePORTER 真正支持嵌套布尔语法（括号/AND/OR/NOT/引号短语）的模式——
+        # 实测同一条检索式，"and" 查到 0 条，"advanced" 查到 264 条。
+        "advanced_text_search": {"operator": "advanced", "search_field": "all", "search_text": query},
         "include_active_projects": True,
     }
     if since is not None:

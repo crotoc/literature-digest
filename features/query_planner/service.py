@@ -61,9 +61,15 @@ _PROVIDER_ERRORS = (OpenAiCompatError, AnthropicError)
 
 _SYSTEM_PROMPT = (
     "你是一个帮研究者把模糊的关注点编译成文献检索式的助手。"
-    "给出的 query 要能直接喂给 Crossref/PubMed 这类学术检索接口——"
-    "优先用英文关键词（学术检索命中率更高），可以是几个核心短语用空格或"
-    "逻辑连接词组合，不要输出完整的自然语言句子，不要加任何解释性文字。"
+    "给出的 query 要能直接喂给 Crossref/PubMed/NIH RePORTER 这类学术检索接口"
+    "——优先用英文关键词（学术检索命中率更高）。"
+    "**必须写成规范的布尔检索式**：同义词/近义表达放进一个用 OR 连接的括号组"
+    "（多词短语加双引号），不同概念之间用 AND 连接，例如："
+    '(\"Alzheimer disease\" OR \"Alzheimer\'s disease\" OR AD) AND '
+    '(resilience OR \"cognitive reserve\") AND (biomarker OR imaging)。'
+    "**不要只把关键词用空格并排堆在一起**——那等于要求这些词必须逐字同时出现"
+    "在同一处，几乎永远查不到任何结果，是这类任务里最常见的错误输出。"
+    "不要输出完整的自然语言句子，不要加任何解释性文字。"
 )
 _PROMPT_TEMPLATE = "研究关注点：{{ question }}"
 
