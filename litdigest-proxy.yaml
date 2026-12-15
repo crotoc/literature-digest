@@ -36,7 +36,7 @@ services:
       - my-shared-network
     labels:
       - "traefik.enable=true"
-      - "traefik.http.routers.litdigest.rule=Host(`litdigest.mystreaming.top`) || Host(`litdigest.crazystreaming.net`) || Host(`litdigest.crnethub.cn`)"
+      - "traefik.http.routers.litdigest.rule=Host(`litdigest.mystreaming.top`) || Host(`litdigest.crazystreaming.net`) || Host(`litdigest.crnethub.cn`) || Host(`scholarmind-dev.crazystreaming.net`)"
       - "traefik.http.routers.litdigest.service=litdigest"
       - "traefik.http.services.litdigest.loadbalancer.server.port=80"
 
