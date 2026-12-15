@@ -297,8 +297,8 @@
       if (lost) { throw new Error('有 ' + lost + ' 个附件在选的文件夹里找不到了，请选和刚才同一个文件夹'); }
       try {
         if (jobs.length) { await sendAll(jobs, '附件'); }
-      } catch (e) { show('preview'); throw e; }
-      render(await post('/' + token + '/start', { accept_names: accept }));
+        render(await post('/' + token + '/start', { accept_names: accept }));
+      } catch (e) { show('preview'); throw e; }       // 回到预览：能重试（传过的不重传），也能放弃
       kickBanner();
     }
   };
