@@ -5,8 +5,6 @@
   var base = dialog.dataset.base;
   var form = dialog.querySelector('[data-step=pick]');
   var f = form.elements;
-  // 每个请求都这么小：Cloudflare 免费版单次请求最大 100 MB，反向代理还有 60 秒超时。和备份恢复同一个数。
-  var CHUNK = 5 * 1048576;
   var PARALLEL = 4;                 // 几千个小 PDF 一个个传太慢；同一个文件的各段仍然按顺序
   var token = null;                 // 正在看的这一次
   var localFiles = {};              // 相对路径 → File：开始导入时才传
@@ -52,20 +50,37 @@
   }
 
   // ── 上传 ─────────────────────────────────────────────────────────────
-  async function send(slot, file, sent, onBytes) {
+  /* 传一段。用 XHR 不用 fetch：一段可能有几十 MB，要能看到段内进度。 */
+  function sendChunk(slot, part, offset, onBytes) {
+    return new Promise(function (resolve, reject) {
+      var data = new FormData(), xhr = new XMLHttpRequest();
+      data.append('slot', slot);
+      data.append('offset', offset);
+      data.append('chunk', part, 'chunk');
+      xhr.open('POST', base + '/' + token + '/chunk');
+      xhr.upload.onprogress = function (e) { onBytes(offset + Math.min(e.loaded, part.size)); };
+      xhr.onload = function () {
+        var reply = {};
+        try { reply = JSON.parse(xhr.responseText); } catch (e) { /* 非 JSON：按状态码说 */ }
+        if (xhr.status === 200 || xhr.status === 409) { resolve({ received: reply.received, fresh: xhr.status === 200 }); return; }
+        reject(Object.assign(new Error(reply.detail || ('服务器返回 ' + xhr.status)), { status: xhr.status }));
+      };
+      xhr.onerror = function () { reject(Object.assign(new Error('连不上服务器，检查网络后再试'), { offline: true })); };
+      xhr.send(data);
+    });
+  }
+  async function send(slot, file, sent, onBytes, sizer) {
     var failures = 0;
     while (sent < file.size) {
-      var data = new FormData();
-      data.append('slot', slot);
-      data.append('offset', sent);
-      data.append('chunk', file.slice(sent, sent + CHUNK), 'chunk');
+      var part = file.slice(sent, sent + sizer.size()), began = performance.now();
       try {
-        sent = (await call('/' + token + '/chunk', { method: 'POST', body: data })).received;
-        failures = 0;
+        var reply = await sendChunk(slot, part, sent, onBytes);      // 409 = 位置对不上，从服务器说的地方接着传
+        if (reply.fresh) { sizer.ok(part.size, performance.now() - began); failures = 0; }
+        sent = reply.received;
       } catch (e) {
-        if (e.status === 409) { sent = e.received; continue; }
-        // 断网、5xx、超时（408）、被限流（429）都等一等再试；别的 4xx 重试也没用
-        if (!e.offline && e.status < 500 && e.status !== 408 && e.status !== 429) { throw e; }
+        // 断网、5xx、超时（408）、太大（413）、被限流（429）都等一等再试；别的 4xx 重试也没用
+        if (!e.offline && e.status < 500 && [408, 413, 429].indexOf(e.status) < 0) { throw e; }
+        sizer.failed();
         if (++failures > 8) { throw e; }
         await new Promise(function (r) { setTimeout(r, failures * 1000); });
       }
@@ -74,7 +89,7 @@
   }
   /* jobs = [{slot, file, received}] */
   async function sendAll(jobs, what) {
-    var total = 0, sentOf = [], next = 0, broken = null;
+    var total = 0, sentOf = [], next = 0, broken = null, sizer = window.__chunkSizer();
     jobs.forEach(function (j, i) { total += j.file.size; sentOf[i] = j.received || 0; });
     function draw() {
       var now = sentOf.reduce(function (a, b) { return a + b; }, 0);
@@ -91,7 +106,7 @@
           try {
             await send(jobs[i].slot, jobs[i].file, sentOf[i], (function (k) {
               return function (sent) { sentOf[k] = sent; draw(); };
-            })(i));
+            })(i), sizer);
           } catch (e) { broken = broken || e; }
         }
       };

@@ -175,19 +175,19 @@
 
   {% include "backups/_records.html" %}
 </div>
+<script src="/static/upload-size.js?v={{ static_version('upload-size.js') }}"></script>
 <script>
 (function () {
-  var CHUNK = 5 * 1048576;           // 每块够小，慢网速下也不会撞反向代理的 60 秒请求超时
   var gb = function (n) { return (n / 1073741824).toFixed(1) + ' GB'; };
   var mb = function (n) { return (n / 1048576).toFixed(1) + ' MB'; };
 
-  function sendChunk(file, token, offset, onBytes) {
+  function sendChunk(file, token, offset, size, onBytes) {
     return new Promise(function (resolve, reject) {
       var data = new FormData();
       data.append('token', token);
       data.append('offset', offset);
       data.append('name', file.name || '');
-      data.append('chunk', file.slice(offset, offset + CHUNK), 'chunk');
+      data.append('chunk', file.slice(offset, offset + size), 'chunk');
       var xhr = new XMLHttpRequest();
       xhr.open('POST', '/backups/import/chunk');
       xhr.upload.onprogress = function (e) { onBytes(offset + Math.min(e.loaded, file.size - offset)); };
@@ -196,7 +196,8 @@
         try { reply = JSON.parse(xhr.responseText); } catch (err) { /* 非 JSON：按状态码处理 */ }
         if (xhr.status === 200) { resolve(reply); return; }
         if (xhr.status === 409) { resolve({ token: token, received: reply.received }); return; }
-        reject({ message: reply.error || ('服务器返回 ' + xhr.status), fatal: xhr.status < 500 });
+        reject({ message: reply.error || ('服务器返回 ' + xhr.status),
+                 fatal: xhr.status < 500 && [408, 413, 429].indexOf(xhr.status) < 0 });
       };
       xhr.onerror = function () { reject({ message: '连接中断' }); };
       xhr.send(data);
@@ -247,14 +248,17 @@
     box.classList.remove('d-none');
     status.classList.remove('text-danger');
     try {
-      var token = '', sent = 0, failures = 0;
+      var token = '', sent = 0, failures = 0, sizer = window.__chunkSizer();
       show(0);
       while (sent < file.size) {
         try {
-          var reply = await sendChunk(file, token, sent, show);
+          var size = Math.min(sizer.size(), file.size - sent), began = performance.now();
+          var reply = await sendChunk(file, token, sent, size, show);
+          if (reply.received === sent + size) { sizer.ok(size, performance.now() - began); }
           token = reply.token; sent = reply.received; failures = 0;
           show(sent);
         } catch (err) {
+          sizer.failed();
           if (err.fatal || ++failures > 5) { throw err; }
           status.textContent = err.message + '，' + failures + ' 秒后重试…';
           await new Promise(function (r) { setTimeout(r, failures * 1000); });
