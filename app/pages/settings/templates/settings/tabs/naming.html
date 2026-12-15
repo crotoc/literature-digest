@@ -37,7 +37,10 @@
           没配（保留原始文件名）
         {%- endif -%}
       </span>
-      <details class="help-pop ms-auto">
+      <form method="post" action="/settings/examples/naming" class="ms-auto">
+        <button type="submit" class="btn btn-sm btn-outline-secondary" title="补几个可以照着改的例子；同名的不会覆盖，AI 模板载入后是没勾选的">载入示例</button>
+      </form>
+      <details class="help-pop ms-2">
         <summary title="这张卡片是干什么的" aria-label="这张卡片是干什么的">?</summary>
         <div class="help-pop-panel card p-3">
           <p>

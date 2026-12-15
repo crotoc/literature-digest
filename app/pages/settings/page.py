@@ -75,6 +75,7 @@ from app.bot.config import (
     get_bot_settings,
     save_bot_settings,
 )
+from app.pages.settings import examples as seed_examples
 from app.shell.deps import (
     ai_llm_resolve,
     ai_llm_transport,
@@ -2220,6 +2221,43 @@ def delete_ai_profile_route(
 
     delete_ai_profile(session, connection_id)
     return _back_to_settings(anchor="ai")
+
+
+# ── 载入示例 ──────────────────────────────────────────────────────────────
+
+_EXAMPLE_ANCHORS = {
+    "naming": "naming",
+    "review": "ai-review",
+    "tag": "ai-tag-templates",
+    "intent": "intents",
+}
+
+
+@router.post("/settings/examples/{kind}")
+def load_examples_route(
+    kind: str,
+    account: AccountDTO | None = Depends(current_account),
+    session=Depends(db),
+):
+    """把这一类的示例补进来。只补不覆盖：同名的跳过，用户自己写的不动。"""
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+    anchor = _EXAMPLE_ANCHORS.get(kind)
+    if anchor is None:
+        raise HTTPException(status_code=404, detail="没有这类示例")
+    try:
+        if kind == "naming":
+            result = seed_examples.load_naming(session, account_id=account.id)
+        elif kind == "review":
+            result = seed_examples.load_review(session, account_id=account.id, too_many=TooManyTemplates)
+        elif kind == "tag":
+            result = seed_examples.load_tag(session, account_id=account.id, too_many=TooManyTagTemplates)
+        else:
+            result = seed_examples.load_intent(session, account_id=account.id)
+    except (TemplateError, ValueError) as error:
+        return _back_to_settings(str(error), anchor=anchor)
+    session.commit()
+    return _back_to_settings(notice=result.message(), anchor=anchor)
 
 
 # ── 研究意图（intents）────────────────────────────────────────────────────

@@ -23,7 +23,10 @@
       <span class="text-secondary small ms-2">现在有 {{ review_templates | length }} 个、勾中 {{ review_selected_count }} 个，最多 {{ review_template_max }} 个</span>
       {%- endif %}
       {#- 说明文字全在这里。点一下出来，点任何别的地方收起（__helpPop*）。 -#}
-      <details class="help-pop ms-auto">
+      <form method="post" action="/settings/examples/review" class="ms-auto">
+        <button type="submit" class="btn btn-sm btn-outline-secondary" title="补几个可以照着改的例子；同名的不会覆盖，AI 模板载入后是没勾选的">载入示例</button>
+      </form>
+      <details class="help-pop ms-2">
         <summary title="这张卡片是干什么的" aria-label="这张卡片是干什么的">?</summary>
         <div class="help-pop-panel card p-3">
           <p>
@@ -315,7 +318,10 @@
       {%- if tag_templates %}
       <span class="text-secondary small ms-2">现在有 {{ tag_templates | length }} 个、勾中 {{ tag_template_selected_count }} 个，最多 {{ tag_template_max }} 个</span>
       {%- endif %}
-      <details class="help-pop ms-auto">
+      <form method="post" action="/settings/examples/tag" class="ms-auto">
+        <button type="submit" class="btn btn-sm btn-outline-secondary" title="补几个可以照着改的例子；同名的不会覆盖，AI 模板载入后是没勾选的">载入示例</button>
+      </form>
+      <details class="help-pop ms-2">
         <summary title="这张卡片是干什么的" aria-label="这张卡片是干什么的">?</summary>
         <div class="help-pop-panel card p-3">
           <p>

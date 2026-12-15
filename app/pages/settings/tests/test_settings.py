@@ -2391,3 +2391,43 @@ def test_outlook_poll_of_someone_elses_profile_is_not_found(client, monkeypatch)
     client.post("/settings/mail-profiles/outlook")
     other = client.post("/settings/mail-profiles/9999/outlook/poll")
     assert other.status_code in (403, 404) or other.json().get("status") == "error"
+
+
+# ── 载入示例 ──────────────────────────────────────────────────────────────
+
+
+def test_load_examples_fills_each_category_and_never_overwrites(client):
+    _register(client, username="ex1", email="ex1@example.org")
+
+    # 先自己建一个和示例同名的意图：载入后不能被覆盖、也不能重复
+    client.post(
+        "/settings/intents/create",
+        data={"name": "某疾病的新进展", "question_text": "我自己写的问题", "search_kinds": ["literature"]},
+    )
+    for kind in ("naming", "review", "tag", "intent"):
+        response = client.post(f"/settings/examples/{kind}")
+        assert response.status_code == 200, kind  # 跟随 303 回设置页
+
+    assert "作者_年份_标题" in _tab(client, "naming")
+    review_page = _tab(client, "ai-review")
+    assert "速读" in review_page and "研究方法" in review_page
+    intents_page = _tab(client, "intents")
+    assert "某方法的新用法" in intents_page and "可以申请的基金" in intents_page
+    assert "我自己写的问题" in intents_page
+    assert "【某疾病】" not in intents_page  # 同名的示例被跳过，没有覆盖也没有重复
+
+    # 再点一次：全是同名，什么都不会多出来
+    again = client.post("/settings/examples/review").text
+    assert "载入了 0 个示例" in again and "没动" in again
+
+
+def test_example_ai_templates_are_loaded_unselected(client):
+    _register(client, username="ex2", email="ex2@example.org")
+    client.post("/settings/examples/tag")
+    page = _tab(client, "ai-review")
+    assert "现在有 3 个、勾中 0 个" in page
+
+
+def test_unknown_example_kind_is_404(client):
+    _register(client, username="ex3", email="ex3@example.org")
+    assert client.post("/settings/examples/nope").status_code == 404
