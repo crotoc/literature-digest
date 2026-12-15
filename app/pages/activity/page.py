@@ -47,6 +47,7 @@ from app.worker.attachment_job import (
 )
 from app.worker.backup_job import JOB_KIND_LOCAL_BACKUP, JOB_KIND_REMOTE_BACKUP
 from app.worker.intent_pipeline import JOB_KIND_RUN_INTENT
+from app.worker.library_import_job import JOB_KIND_IMPORT_ANALYSE, JOB_KIND_LIBRARY_IMPORT
 from domain.accounts import AccountDTO
 from domain.jobs import JobDTO, list_active_jobs
 from features.ai_enrichment import JOB_KIND_BULK_ASSESS, JOB_KIND_BULK_TAG
@@ -77,6 +78,8 @@ JOB_KIND_LABELS = {
     JOB_KIND_RENAME: "按模板改名",
     JOB_KIND_PROPOSE: "AI 标签提案",
     JOB_KIND_RUN_INTENT: "去发现",
+    JOB_KIND_IMPORT_ANALYSE: "分析导入文件",
+    JOB_KIND_LIBRARY_IMPORT: "导入文献",
     JOB_KIND_LOCAL_BACKUP: "生成备份",
     JOB_KIND_REMOTE_BACKUP: "备份到网盘",
     JOB_KIND_ATTACHMENT_SYNC: "附件传到网盘",

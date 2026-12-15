@@ -48,6 +48,13 @@ from app.worker.backup_job import (
     run_remote_backup_job,
 )
 from app.worker.intent_pipeline import JOB_KIND_RUN_INTENT, RUN_INTENT_TRANSITIONS, run_intent_pipeline_job
+from app.worker.library_import_job import (
+    IMPORT_TRANSITIONS,
+    JOB_KIND_IMPORT_ANALYSE,
+    JOB_KIND_LIBRARY_IMPORT,
+    run_analyse_job,
+    run_import_job,
+)
 from domain.jobs import JobDTO
 from features.ai_enrichment import (
     BULK_ASSESS_TRANSITIONS,
@@ -244,6 +251,19 @@ _TABLE: tuple[Handler, ...] = (
         run=run_attachment_tidy_job,
         transitions=ATTACHMENT_TIDY_TRANSITIONS,
         timeout_seconds=3600,
+    ),
+    Handler(
+        kind=JOB_KIND_IMPORT_ANALYSE,
+        run=run_analyse_job,
+        transitions=IMPORT_TRANSITIONS,
+        timeout_seconds=1800,
+    ),
+    Handler(
+        kind=JOB_KIND_LIBRARY_IMPORT,
+        run=run_import_job,
+        transitions=IMPORT_TRANSITIONS,
+        # 一段约两分钟，但段内最后一个附件可能很大、网盘可能很慢
+        timeout_seconds=1800,
     ),
     Handler(
         kind=JOB_KIND_LOCAL_BACKUP,

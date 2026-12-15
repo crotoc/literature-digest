@@ -359,6 +359,7 @@ def upload_file(
     allowed_media_types: frozenset[str] | set[str] | None = None,
     on_conflict: str = DEFAULT_ON_CONFLICT,
     naming_template: str | None = None,
+    skip_same_content: bool = False,
 ) -> AttachmentDTO:
     """上传一个文件，挂到 `work_id` 名下。
 
@@ -370,6 +371,8 @@ def upload_file(
     - `"overwrite"`：新文件存好之后再删旧的那条附件记录（顺序很重要，
       见下方实现里的注释），旧 blob 变孤儿才真的删字节。
     - `"rename"`（默认）：追加 `" (1)"`/`" (2)"`... 直到不撞名。
+
+    `skip_same_content`：这篇文献已经有内容一样的附件就直接返回那一条，不再建（重复导入用）。
     """
     if on_conflict not in ON_CONFLICT_POLICIES:
         raise ValueError(f"on_conflict 必须是 {sorted(ON_CONFLICT_POLICIES)} 之一，收到 {on_conflict!r}")
@@ -396,6 +399,8 @@ def upload_file(
             conflicting = None
 
     put_result = blob_store.put(content)
+    if skip_same_content and (same := next((a for a in existing if a.digest == put_result.digest), None)):
+        return same
     attachment = create_attachment(
         db,
         library_id=library_id,

@@ -8,8 +8,10 @@ from features.importing.contract import (
     ImportItemOutcome,
     ImportParseFailed,
     ImportResult,
+    RecordImporter,
     import_parsed_records,
     import_records,
+    preview_records,
 )
 
 __all__ = [
@@ -20,6 +22,8 @@ __all__ = [
     "ImportItemOutcome",
     "ImportParseFailed",
     "ImportResult",
+    "RecordImporter",
     "import_parsed_records",
     "import_records",
+    "preview_records",
 ]

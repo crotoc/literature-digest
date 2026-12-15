@@ -12,7 +12,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
-from caps.bibformats import BibFormatsError, Record, keywords_of, parse
+from caps.bibformats import BibFormatsError, Record, first_author_sort_key, keywords_of, parse
 from domain.jobs import JobDTO, create_job, transition, update_counts
 from domain.libraries import resolve_scope
 from domain.tags import (
@@ -24,6 +24,7 @@ from domain.tags import (
 )
 from domain.works import (
     add_identifier,
+    compute_title_year_key,
     create_work,
     find_by_identifier,
     find_candidates_by_title_year_key,
@@ -282,6 +283,113 @@ def _apply_keywords(db, *, library_id: int, work_id: int, record: Record, index:
             index.setdefault(alias, tag)
         applied += 1
     return applied, skipped
+
+
+# ── 大批量导入（app/shell/library_import）用的：只算不写的预览 + 一次一条 ──────────
+
+def _find_trashed(db, *, library_id: int, record: Record):
+    """命中的是回收站里的那篇。标识符在库里唯一，再建一篇会撞约束。"""
+    for scheme in IDENTIFIER_SCHEMES_FOR_MATCHING:
+        if value := getattr(record, scheme):
+            found = find_by_identifier(
+                db, library_id=library_id, scheme=scheme, value=value, include_deleted=True)
+            if found is not None and found.deleted_at is not None:
+                return found
+    return None
+
+
+def _title_year_key(record: Record) -> str | None:
+    return compute_title_year_key(record.title, record.year) if record.title and record.title.strip() else None
+
+
+def _same_publication(existing, record: Record) -> bool:
+    """没有 DOI/PMID 的记录，是不是库里已有的这一篇。
+
+    只在重复导入同一份文件（或中断后重跑）时该成立，所以要求很严：标题年份、第一作者都一样，
+    刊名卷期页只要两边都有就必须相等——「Editorial 2020」这种同名文章不能并到一起。
+    """
+    if first_author_sort_key(existing.authors) != first_author_sort_key(record.authors):
+        return False
+    if existing.item_type != record.item_type:
+        return False
+    pairs = ((getattr(existing, f), getattr(record, f)) for f in ("container_title", "volume", "issue", "pages"))
+    return all(_is_empty(a) or _is_empty(b) or a == b for a, b in pairs)
+
+
+def _find_same(db, *, library_id: int, record: Record):
+    key = _title_year_key(record)
+    if key is None or record.doi or record.pmid:
+        return None
+    for candidate in find_candidates_by_title_year_key(db, library_id=library_id, title_year_key=key):
+        if _same_publication(candidate, record):
+            return candidate
+    return None
+
+
+def preview_records(db, *, library_id: int, records: Sequence[Record]) -> list[str]:
+    """每条记录导进来会怎样：`created` / `merged` / `flagged_duplicate` / `trashed`。一行都不写。
+
+    同一份文件里前面的记录也算数（第二条同 DOI 的会并进第一条）。
+    """
+    seen_ids: set[tuple[str, str]] = set()
+    seen_keys: dict[str, list[Record]] = {}
+    out = []
+    for record in records:
+        ids = {(s, str(v).strip().casefold()) for s in IDENTIFIER_SCHEMES_FOR_MATCHING if (v := getattr(record, s))}
+        key = _title_year_key(record)
+        if ids & seen_ids or any(
+            find_by_identifier(db, library_id=library_id, scheme=s, value=v) is not None for s, v in ids
+        ):
+            status = "merged"
+        elif _find_trashed(db, library_id=library_id, record=record) is not None:
+            status = "trashed"
+        elif _find_same(db, library_id=library_id, record=record) is not None or (
+            not ids and any(_same_publication(r, record) for r in seen_keys.get(key or "", ()))
+        ):
+            status = "merged"
+        elif key is not None and (
+            key in seen_keys or find_candidates_by_title_year_key(db, library_id=library_id, title_year_key=key)
+        ):
+            status = "flagged_duplicate"
+        else:
+            status = "created"
+        seen_ids |= ids
+        if key is not None:
+            seen_keys.setdefault(key, []).append(record)
+        out.append(status)
+    return out
+
+
+class RecordImporter:
+    """一次导一条，**不 commit、不建 job**：提交和进度归调用方（一篇一提交，不长时间占写锁）。
+
+    和 `import_parsed_records` 用同一套合并、查重、打标签的规则，只多两件事：没有标识符但明显是
+    同一篇的也合并（重跑不会多出一份），命中回收站里的不再建。
+    """
+
+    def __init__(self, db, *, library_id: int, apply_keywords: bool = True) -> None:
+        self._db, self._library_id = db, library_id
+        self._apply_keywords = apply_keywords
+        self._tags = _tag_index(db, library_id=library_id) if apply_keywords else {}
+
+    def reset_tags(self) -> None:
+        """回滚之后调：索引里可能记着刚被回滚掉的标签。"""
+        if self._apply_keywords:
+            self._tags = _tag_index(self._db, library_id=self._library_id)
+
+    def run(self, record: Record) -> ImportItemOutcome:
+        db, library_id = self._db, self._library_id
+        if _find_trashed(db, library_id=library_id, record=record) is not None:
+            return ImportItemOutcome(work_id=None, status="trashed", reason="这篇在回收站里，先恢复它再导入")
+        same = _find_same(db, library_id=library_id, record=record)
+        if same is not None:
+            merged = _fill_missing_fields(db, existing=same, record=record)
+            outcome = ImportItemOutcome(work_id=merged.id, status="merged")
+        else:
+            outcome = _import_one(db, library_id=library_id, record=record)
+        if self._apply_keywords and outcome.work_id is not None:
+            _apply_keywords(db, library_id=library_id, work_id=outcome.work_id, record=record, index=self._tags)
+        return outcome
 
 
 def import_records(
