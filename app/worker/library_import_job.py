@@ -38,7 +38,8 @@ def enqueue_analyse(db: Session, account_id: int, draft: service.Draft) -> JobDT
 
 
 def enqueue_import(db: Session, account_id: int, draft: service.Draft, counts: dict | None = None) -> JobDTO:
-    return _enqueue(db, account_id, draft, JOB_KIND_LIBRARY_IMPORT, counts)
+    total = (draft.meta.get("summary") or {}).get("total", 0)
+    return _enqueue(db, account_id, draft, JOB_KIND_LIBRARY_IMPORT, counts or {"total": total, "done": 0, "failed": 0})
 
 
 def run_analyse_job(db: Session, job: JobDTO) -> None:

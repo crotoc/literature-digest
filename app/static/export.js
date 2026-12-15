@@ -5,7 +5,7 @@
   var base = dialog.dataset.base, form = dialog.querySelector('form'), timer = null;
   function $(name) { return dialog.querySelector('[data-slot="' + name + '"]'); }
   function fail(message) { $('error').textContent = message || ''; $('error').hidden = !message; }
-  function size(n) { return n >= 1073741824 ? (n / 1073741824).toFixed(1) + ' GB' : (n / 1048576).toFixed(1) + ' MB'; }
+  function size(n) { return n < 1048576 ? Math.max(1, Math.round(n / 1024)) + ' KB' : n >= 1073741824 ? (n / 1073741824).toFixed(1) + ' GB' : (n / 1048576).toFixed(1) + ' MB'; }
   function small(text) { var node = document.createElement('small'); node.textContent = text; return node; }
 
   async function load() {
@@ -15,7 +15,7 @@
     var items = await response.json(), running = false, ul = $('recent').querySelector('ul');
     ul.textContent = '';
     items.forEach(function (item) {
-      var li = document.createElement('li'), when = item.created_at.slice(0, 16).replace('T', ' ');
+      var li = document.createElement('li'), when = new Date(item.created_at).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' });
       if (item.state === 'done') {
         var link = document.createElement('a');
         link.href = base + '/' + item.token + '/download';
@@ -70,7 +70,8 @@
     load().catch(function (e) { fail(e.message); });
   }
   window.__openExport = open;
-  document.getElementById('export-open').addEventListener('click', open);
+  var button = document.getElementById('export-open');          // 空文库没有这个按钮
+  if (button) { button.addEventListener('click', open); }
   var url = new URL(location.href);
   if (url.searchParams.has('export')) {
     url.searchParams.delete('export');

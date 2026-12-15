@@ -704,7 +704,7 @@ def status(draft: Draft, *, active: bool, detail: bool = True) -> dict:
         "token": draft.token, "library_id": meta.get("library_id"), "name": meta.get("name") or "导入",
         "state": state, "source": meta.get("source"), "created_at": meta.get("created_at"),
         "error": meta.get("error") or ("中途停了，点「继续」接着导" if state == PAUSED else None),
-        "total": summary.get("total", 0), "files_total": summary.get("matched", 0),
+        "total": summary.get("total", 0), "files_total": summary.get("files", 0),
         "bytes_total": summary.get("bytes", 0),
         "progress": totals, "seen": draft.flag("seen"), "cancelling": draft.flag("cancel") and state not in FINISHED,
         "can_resume": (draft.path / "progress.json").is_file() and (draft.path / "plan.json").is_file()

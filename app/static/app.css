@@ -1199,6 +1199,7 @@ button.todo-badge, a.todo-badge { pointer-events: none; }
 .import-dialog .form-label > .form-control, .import-dialog .form-label > .form-select { margin-top: 0.25rem; }
 .import-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem; }
 .import-sources { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0.6rem; margin-bottom: 1rem; }
+#export-dialog .import-sources { grid-template-columns: 1fr 1fr; }
 .import-sources label { display: flex; cursor: pointer; }
 .import-sources input { position: absolute; opacity: 0; }
 .import-sources span { flex: 1; padding: 0.65rem 0.75rem; border: 1px solid var(--border, #dfe3e8); border-radius: 8px; }
@@ -1218,10 +1219,10 @@ button.todo-badge, a.todo-badge { pointer-events: none; }
 .import-list small { display: block; opacity: 0.75; }
 .import-dialog [data-slot="recent"] { margin-top: 1.25rem; border-top: 1px solid var(--border, #dfe3e8); padding-top: 0.75rem; }
 .import-dialog [data-slot="recent"] ul { list-style: none; margin: 0; padding: 0; }
-.import-dialog [data-slot="recent"] li { display: flex; justify-content: space-between; gap: 1rem; padding: 0.15rem 0; }
-.import-dialog [data-slot="recent"] .btn { text-align: left; overflow-wrap: anywhere; white-space: normal; }
+.import-dialog [data-slot="recent"] li { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; padding: 0.2rem 0; }
+.import-dialog [data-slot="recent"] .btn { min-height: 0; line-height: 1.4; text-align: left; overflow-wrap: anywhere; white-space: normal; }
 @media (max-width: 600px) {
-  .import-sources, .import-two { grid-template-columns: 1fr; }
+  .import-sources, #export-dialog .import-sources, .import-two { grid-template-columns: 1fr; }
   .import-dialog { padding: 1rem; }
 }
 .activity-link { margin-left: 0.6rem; font-weight: 600; }

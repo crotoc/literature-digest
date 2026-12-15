@@ -8,7 +8,7 @@
   var CHUNK = 5 * 1048576;          // 每块够小，慢网速下也不会撞反向代理的请求超时
   var token = null;                 // 正在看的这一次
   var localFiles = {};              // 相对路径 → File：开始导入时才传
-  var uploading = false, imported = false, timer = null;
+  var uploading = false, imported = false, timer = null, lastState = null;
 
   function $(name) { return dialog.querySelector('[data-slot="' + name + '"]'); }
   function mb(n) { return n >= 1073741824 ? (n / 1073741824).toFixed(1) + ' GB' : (n / 1048576).toFixed(1) + ' MB'; }
@@ -198,7 +198,8 @@
     facts('facts', [
       ['文献', m.total + ' 篇：新增 ' + m.created + '，并入已有 ' + m.merged + '，疑似重复 ' + m.flagged +
         (m.trashed ? '，在回收站里（跳过）' + m.trashed : '')],
-      ['附件', m.files ? (s.source === 'none' ? m.files + ' 个，这次不导' : '配上 ' + m.matched + ' / ' + m.files + '，共 ' + mb(m.bytes)) : '没有'],
+      ['附件', m.files ? (s.source === 'none' ? m.files + ' 个，这次不导' : '配上 ' + m.matched + ' / ' + m.files + '，共 ' + mb(m.bytes) +
+        (s.source === 'zotero_webdav' ? '（压缩后）' : '')) : '没有'],
       ['文件夹', s.folder || null]
     ]);
     var notes = $('preview-notes');
@@ -239,6 +240,8 @@
   }
   function render(s) {
     clearTimeout(timer);
+    if (token !== s.token || lastState !== s.state) { kickBanner(); }     // 换了阶段，导航栏马上跟上
+    lastState = s.state;
     token = s.token;
     fail(s.error || '');
     if (s.state === 'ready') { renderPreview(s); return; }
@@ -312,7 +315,7 @@
       var li = el('li');
       li.appendChild(button);
       var word = { ready: '分析好了，等你确认', analysing: '正在分析' }[s.state] || WORDS[s.state];
-      li.appendChild(el('small', (s.created_at || '').slice(0, 10) + ' · ' + word + (s.total ? ' · ' + s.progress.done + ' / ' + s.total : '')));
+      li.appendChild(el('small', new Date(s.created_at).toLocaleDateString() + ' · ' + word + (s.total ? ' · ' + s.progress.done + ' / ' + s.total : '')));
       ul.appendChild(li);
     });
     box.hidden = !items.length;
