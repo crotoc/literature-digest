@@ -1,9 +1,11 @@
 """`/drives`：登录门槛、添加网盘（备份口令只显示一次）、备份和附件两个文件夹、附件存到哪一个、搬位置。"""
 
+import io
+
 import pytest
 
 from app.pages.backups.tests.test_page import PASSWORD, _register, isolated_paths  # noqa: F401
-from app.shell import storage_targets
+from app.shell import backups, storage_targets
 from app.shell.deps import db as db_dependency
 from app.worker.attachment_job import JOB_KIND_ATTACHMENT_MOVE
 from caps.remotestore.testing import MemoryRemoteStore
@@ -300,15 +302,15 @@ def _state_of(location):
 def test_redirect_button_only_appears_on_the_configured_https_address(client, microsoft, https_site):
     _register(client, "alice")
     _add_onedrive(client)
-    assert "/onedrive/redirect" not in client.get("/drives").text                # 测试客户端的 host 不是 site.example
+    assert "/oauth/redirect" not in client.get("/drives").text                # 测试客户端的 host 不是 site.example
     page = client.get("/drives", headers={"host": "site.example"}).text
-    assert "/drives/1/onedrive/redirect" in page and "用验证码连接" in page and "/drives/1/onedrive/start" in page
+    assert "/drives/1/oauth/redirect" in page and "用验证码连接" in page and "/drives/1/onedrive/start" in page
 
 
 def test_redirect_login_round_trip_connects_the_drive(client, microsoft, https_site):
     _register(client, "alice")
     _add_onedrive(client)
-    go = client.post("/drives/1/onedrive/redirect", headers={"host": "site.example"}, follow_redirects=False)
+    go = client.post("/drives/1/oauth/redirect", headers={"host": "site.example"}, follow_redirects=False)
     assert go.status_code == 303 and "login.microsoftonline.com" in go.headers["location"]
     query = _state_of(go.headers["location"])
     assert query["redirect_uri"] == SITE + "/drives/onedrive/callback" and query["code_challenge_method"] == "S256"
@@ -327,7 +329,7 @@ def test_redirect_login_round_trip_connects_the_drive(client, microsoft, https_s
 def test_callback_rejects_a_forged_or_missing_state(client, microsoft, https_site):
     _register(client, "alice")
     _add_onedrive(client)
-    client.post("/drives/1/onedrive/redirect", headers={"host": "site.example"}, follow_redirects=False)
+    client.post("/drives/1/oauth/redirect", headers={"host": "site.example"}, follow_redirects=False)
     assert "没有找到这次授权" in client.get("/drives/onedrive/callback", params={"code": "good-code", "state": "forged"}).text
     assert "没有返回授权信息" in client.get("/drives/onedrive/callback", params={"code": "good-code"}).text
     assert _target(client).connected is False
@@ -339,7 +341,7 @@ def test_callback_shows_a_refusal_and_unregistered_address_clearly(client, micro
     denied = client.get("/drives/onedrive/callback", params={"error": "access_denied", "state": "x"})
     assert "拒绝了授权" in denied.text
     microsoft.redirect_uris = {"https://other.example/cb"}
-    go = client.post("/drives/1/onedrive/redirect", headers={"host": "site.example"}, follow_redirects=False)
+    go = client.post("/drives/1/oauth/redirect", headers={"host": "site.example"}, follow_redirects=False)
     state = _state_of(go.headers["location"])["state"]
     wrong = client.get("/drives/onedrive/callback", params={"code": "good-code", "state": state})
     assert "没有登记这个回调地址" in wrong.text and _target(client).connected is False
@@ -348,10 +350,104 @@ def test_callback_shows_a_refusal_and_unregistered_address_clearly(client, micro
 def test_redirect_login_is_refused_on_an_address_it_cannot_serve(client, microsoft, https_site):
     _register(client, "alice")
     _add_onedrive(client)
-    refused = client.post("/drives/1/onedrive/redirect", follow_redirects=False)       # host 不对
+    refused = client.post("/drives/1/oauth/redirect", follow_redirects=False)       # host 不对
     assert refused.status_code == 200 and "不能用跳转登录" in refused.text
 
 
 def test_callback_needs_login(client, microsoft):
     assert client.get("/drives/onedrive/callback", params={"code": "c", "state": "s"},
                       follow_redirects=False).status_code in (303, 401)
+
+
+# ── Google Drive（只有跳转登录） ─────────────────────────────────────────
+
+@pytest.fixture()
+def google(monkeypatch):
+    """假的 Google：登录服务（换令牌/续期）+ Drive，按主机名分流；站点配了 Google 应用和 https 对外网址。"""
+    import httpx
+
+    from adapters.remote.tests.fake_gdrive import FakeDrive
+    from infra.config import settings
+
+    drive = FakeDrive()
+    seen: list[dict] = []
+
+    def handle(request):
+        if request.url.host != "oauth2.googleapis.com":
+            return drive.handle(request)
+        form = dict(pair.split("=", 1) for pair in request.content.decode().split("&"))
+        seen.append(form)
+        if form["client_secret"] != "g-secret" or form["client_id"] != "g-id":
+            return httpx.Response(401, json={"error": "invalid_client"})
+        if form["grant_type"] == "authorization_code":
+            if form["code"] != "g-code" or not form["code_verifier"]:
+                return httpx.Response(400, json={"error": "invalid_grant"})
+            return httpx.Response(200, json={"access_token": "tok", "refresh_token": "g-refresh", "expires_in": 3599})
+        if form["refresh_token"] != "g-refresh":
+            return httpx.Response(400, json={"error": "invalid_grant"})
+        return httpx.Response(200, json={"access_token": "tok", "expires_in": 3599})
+
+    monkeypatch.setattr(storage_targets, "transport_override", httpx.MockTransport(handle))
+    storage_targets._access_tokens.clear()
+    monkeypatch.setattr(settings(), "google_client_id", "g-id")
+    monkeypatch.setattr(settings(), "google_client_secret", "g-secret")
+    monkeypatch.setattr(settings(), "public_base_url", SITE)
+    drive.oauth_requests = seen
+    return drive
+
+
+def _add_gdrive(client, **extra):
+    return client.post("/drives", data={"backend": "gdrive", "name": "我的谷歌盘", "folder": "ScholarMind/backup",
+                                        "attachment_folder": "ScholarMind/files", **extra})
+
+
+def test_google_drive_is_only_offered_when_the_server_has_a_google_app(client, monkeypatch):
+    from infra.config import settings
+    _register(client, "alice")
+    assert 'value="gdrive"' not in client.get("/drives").text
+    monkeypatch.setattr(settings(), "google_client_id", "g-id")
+    monkeypatch.setattr(settings(), "google_client_secret", "g-secret")
+    assert 'value="gdrive"' in client.get("/drives").text
+    monkeypatch.setattr(settings(), "google_client_secret", "")
+    assert "还没有配置 Google 应用" in _add_gdrive(client).text
+
+
+def test_google_drive_round_trip_connects_and_stores_through_the_drive_api(client, google):
+    _register(client, "alice")
+    added = _add_gdrive(client)
+    assert "已保存「我的谷歌盘」" in added.text and "未连接" in added.text and "Google Drive" in added.text
+    # 不是从配置的 https 地址打开的：不给连接按钮，只说明原因；也不能直接发起
+    assert "/oauth/redirect" not in added.text and "https 网址" in added.text
+    page = client.get("/drives", headers={"host": "site.example"}).text
+    assert "/drives/1/oauth/redirect" in page and "连接 Google Drive" in page and "用验证码连接" not in page
+
+    go = client.post("/drives/1/oauth/redirect", headers={"host": "site.example"}, follow_redirects=False)
+    assert go.status_code == 303 and go.headers["location"].startswith("https://accounts.google.com/")
+    query = _state_of(go.headers["location"])
+    assert query["scope"] == "https://www.googleapis.com/auth/drive.file" and query["access_type"] == "offline"
+    raw = client.get("/drives/onedrive/callback", params={"code": "g-code", "state": query["state"]},
+                     follow_redirects=False)
+    assert raw.status_code == 303 and raw.headers["location"] == "/drives?connected=1"
+    back = client.get(raw.headers["location"])
+    assert "已连接 Google Drive" in back.text and "连接正常" in back.text
+    target = _target(client)
+    assert target.connected and target.backend == "gdrive" and target.label == "Google Drive"
+    assert google.files() == {}                                              # 连接时写的探测文件已删掉
+
+    # 之后用刷新令牌续期，经 store_for 真的能存取
+    for session in client.app.dependency_overrides[db_dependency]():
+        bind_account(session, 1)
+        storage_targets._access_tokens.clear()
+        store = storage_targets.store_for(session, 1, 1, secret_key=backups.default_paths().secret_key)
+        store.put("ScholarMind/files/a.pdf", io.BytesIO(b"hello"))
+        assert b"".join(store.get("ScholarMind/files/a.pdf")) == b"hello"
+    assert any(form["grant_type"] == "refresh_token" for form in google.oauth_requests)
+
+
+def test_google_denial_and_a_forged_state_connect_nothing(client, google):
+    _register(client, "alice")
+    _add_gdrive(client)
+    assert "拒绝了授权" in client.get("/drives/onedrive/callback", params={"error": "access_denied"}).text
+    client.post("/drives/1/oauth/redirect", headers={"host": "site.example"}, follow_redirects=False)
+    assert "没有找到这次授权" in client.get("/drives/onedrive/callback", params={"code": "g-code", "state": "x"}).text
+    assert _target(client).connected is False

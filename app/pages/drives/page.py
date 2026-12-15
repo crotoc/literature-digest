@@ -84,6 +84,7 @@ def _render(request: Request, session, account: AccountDTO, **extra) -> HTMLResp
         **menu_context("drives"),
         "redirect_ok": _redirect_uri(request) is not None,
         "targets": targets, "pending": pending, "onedrive_default": bool(settings().onedrive_client_id),
+        "google_default": storage_targets.google_configured(),
         "attachment_status": attachment_status, "busy": _is_busy(attachment_status),
         "attach_target": next((t for t in targets if t.attachments), None),
         "attach_choices": [t for t in targets if t.connected and not t.attachments],
@@ -131,7 +132,7 @@ def drives_page(
             target = None
         if target is not None and target.connected:
             return _render(request, session, account, **_say(f"drive-{target.id}", "info",
-                                                             f"「{target.name}」已连接 OneDrive。"))
+                                                             f"「{target.name}」已连接 {target.label}。"))
     return _render(request, session, account)
 
 
@@ -153,6 +154,14 @@ def add_drive_route(
         return {"new_target": {"name": target.name, "passphrase": generated},
                 "message": f"已保存「{target.name}」。下一步：点它右上角的「连接 OneDrive」，在微软页面上登录一次。"}
 
+    def add_gdrive():
+        target, generated = storage_targets.create_gdrive_target(
+            session, account.id, name=name, folder=folder, attachment_folder=attachment_folder,
+            passphrase=passphrase, secret_key=_key())
+        return {"new_target": {"name": target.name, "passphrase": generated},
+                "message": f"已保存「{target.name}」。下一步：点它右上角的「连接 Google Drive」，"
+                           "在 Google 页面上登录并同意。"}
+
     def add():
         target, generated = storage_targets.create_target(
             session, account.id, name=name, url=url, username=username, password=password, folder=folder,
@@ -160,7 +169,8 @@ def add_drive_route(
         return {"new_target": {"name": target.name, "passphrase": generated},
                 "message": f"已连接「{target.name}」。备份内容和频率到「备份与迁移」里设置。"}
 
-    return _act(request, session, account, add_onedrive if backend == "onedrive" else add, slot="add")
+    chosen = {"onedrive": add_onedrive, "gdrive": add_gdrive}.get(backend, add)
+    return _act(request, session, account, chosen, slot="add")
 
 
 @router.post("/drives/{target_id}/update", response_class=HTMLResponse)
@@ -175,7 +185,7 @@ def update_drive_route(
 
     def update():
         current = storage_targets.get_target(session, account.id, target_id)
-        if current.backend == storage_targets.BACKEND_ONEDRIVE:
+        if current.is_oauth:
             target = storage_targets.update_onedrive_target(
                 session, account.id, target_id, name=name, folder=folder, attachment_folder=attachment_folder,
                 client_id=client_id or None)
@@ -220,8 +230,8 @@ def _redirect_uri(request: Request) -> str | None:
     return base + storage_targets.CALLBACK_PATH
 
 
-@router.post("/drives/{target_id}/onedrive/redirect")
-def onedrive_redirect_route(
+@router.post("/drives/{target_id}/oauth/redirect")
+def oauth_redirect_route(
     request: Request, target_id: int,
     account: AccountDTO | None = Depends(current_account), session=Depends(db),
 ):
@@ -232,7 +242,7 @@ def onedrive_redirect_route(
     try:
         if uri is None:
             raise storage_targets.StorageError("这个地址不能用跳转登录，请用验证码方式连接")
-        url = storage_targets.onedrive_redirect_start(session, account.id, target_id, uri, secret_key=_key())
+        url = storage_targets.oauth_redirect_start(session, account.id, target_id, uri, secret_key=_key())
     except storage_targets.StorageError as exc:
         session.rollback()
         return _render(request, session, account, **_say(f"drive-{target_id}", "danger", str(exc)))
@@ -253,7 +263,7 @@ def onedrive_callback_route(
                   else f"微软返回了错误（{error}）{error_description[:150]}")
         return _render(request, session, account, **_say("add", "danger", reason))
     try:
-        target = storage_targets.onedrive_redirect_finish(
+        target = storage_targets.oauth_redirect_finish(
             session, account.id, state=state, code=code, secret_key=_key())
     except storage_targets.StorageError as exc:
         session.commit()                       # 用过的 state 已作废，要存下来

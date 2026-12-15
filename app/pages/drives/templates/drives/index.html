@@ -30,7 +30,7 @@
     <div class="d-flex flex-wrap gap-2 align-items-center">
       <h4 class="card-title mb-0">附件默认存储</h4>
       {% if cur %}
-        <span class="badge bg-azure-lt">{{ cur.name }}（{{ 'OneDrive' if cur.backend == 'onedrive' else 'WebDAV' }}）</span>
+        <span class="badge bg-azure-lt">{{ cur.name }}（{{ cur.label }}）</span>
         {% if attachment_status %}<span class="small">网盘上 {{ attachment_status.done }} / {{ attachment_status.total }} 个附件{% if attachment_status.running %}，正在传…{% endif %}</span>
         {% if attachment_status.missing %}<span class="small text-warning">两边都找不到文件 {{ attachment_status.missing }} 个</span>{% endif %}
         {% if attachment_status.changed %}<span class="small text-warning">网盘上被改过 {{ attachment_status.changed }} 个（没有覆盖）</span>{% endif %}
@@ -62,7 +62,7 @@
         <label class="small mb-0">{{ '换成' if cur else '存到' }}</label>
         <select class="form-select form-select-sm" style="width:auto" name="target_id" required>
           <option value="">选一个网盘…</option>
-          {% for c in attach_choices %}<option value="{{ c.id }}">{{ c.name }}（{{ 'OneDrive' if c.backend == 'onedrive' else 'WebDAV' }}）</option>{% endfor %}
+          {% for c in attach_choices %}<option value="{{ c.id }}">{{ c.name }}（{{ c.label }}）</option>{% endfor %}
         </select>
         <button class="btn btn-sm btn-primary" type="submit">{{ '设为默认并迁移' if cur and attachment_status and attachment_status.done else '设为默认' }}</button>
       </form>
@@ -123,19 +123,27 @@
     <div class="col-12"><div class="card"><div class="card-body">
       <div class="d-flex flex-wrap gap-2 align-items-center">
         <h4 class="card-title mb-0">{{ t.name }}</h4>
-        <span class="badge bg-secondary-lt">{{ 'OneDrive' if t.backend == 'onedrive' else 'WebDAV' }}</span>
-        {% if t.backend == 'onedrive' and not t.connected %}<span class="badge bg-warning-lt">未连接</span>{% endif %}
+        <span class="badge bg-secondary-lt">{{ t.label }}</span>
+        {% if t.is_oauth and not t.connected %}<span class="badge bg-warning-lt">未连接</span>{% endif %}
         {% if t.attachments %}<span class="badge bg-azure-lt">附件存在这里</span>{% endif %}
-        {% if t.backend != 'onedrive' %}<span class="small text-muted text-break">{{ t.url }}</span>{% endif %}
+        {% if not t.is_oauth %}<span class="small text-muted text-break">{{ t.url }}</span>{% endif %}
         <span class="ms-auto d-flex gap-1">
           {% if t.backend == 'onedrive' %}
             {% set label = '重新连接' if t.connected else '连接 OneDrive' %}
             {% set cls = 'btn-outline-secondary' if t.connected else 'btn-warning' %}
             {% if redirect_ok %}
-              <form method="post" action="/drives/{{ t.id }}/onedrive/redirect"><button class="btn btn-sm {{ cls }}" type="submit">{{ label }}</button></form>
+              <form method="post" action="/drives/{{ t.id }}/oauth/redirect"><button class="btn btn-sm {{ cls }}" type="submit">{{ label }}</button></form>
               <form method="post" action="/drives/{{ t.id }}/onedrive/start"><button class="btn btn-sm btn-link text-muted" type="submit" title="跳转登录用不了时，改用微软的「输入验证码」方式">用验证码连接</button></form>
             {% else %}
               <form method="post" action="/drives/{{ t.id }}/onedrive/start"><button class="btn btn-sm {{ cls }}" type="submit">{{ label }}</button></form>
+            {% endif %}
+          {% endif %}
+          {% if t.backend == 'gdrive' %}
+            {% set label = '重新连接' if t.connected else '连接 Google Drive' %}
+            {% if redirect_ok %}
+              <form method="post" action="/drives/{{ t.id }}/oauth/redirect"><button class="btn btn-sm {{ 'btn-outline-secondary' if t.connected else 'btn-warning' }}" type="submit">{{ label }}</button></form>
+            {% else %}
+              <span class="small text-muted align-self-center">要用本站的 https 网址打开这个页面才能连接 Google</span>
             {% endif %}
           {% endif %}
           {% if t.connected %}<form method="post" action="/drives/{{ t.id }}/test"><button class="btn btn-sm btn-outline-secondary" type="submit">测试连接</button></form>{% endif %}
@@ -151,8 +159,8 @@
           <div>3. 点「继续」并同意权限。完成后这里会自动刷新。<span class="text-muted">（码约 15 分钟内有效，过期了重新点「连接 OneDrive」）</span></div>
           <div class="small mt-1" data-status>等待你在微软页面上完成…</div>
         </div>
-      {% elif t.backend == 'onedrive' and not t.connected %}
-        <div class="alert alert-secondary mt-2 mb-0 small">还没有连接。点右上角的「连接 OneDrive」，在微软页面上登录并同意一次；之后会自动续期，不用再登录。</div>
+      {% elif t.is_oauth and not t.connected %}
+        <div class="alert alert-secondary mt-2 mb-0 small">还没有连接。点右上角的「连接 {{ t.label }}」，在微软页面上登录并同意一次；之后会自动续期，不用再登录。</div>
       {% endif %}
       {% if t.last_message %}<div class="small {{ 'text-muted' if t.last_ok else 'text-danger' }} mt-1">{{ t.last_message }}{% if t.last_at %}（{{ t.last_at.strftime('%Y-%m-%d %H:%M') }} UTC）{% endif %}</div>{% endif %}
 
@@ -171,6 +179,7 @@
           <div class="col-sm-4"><label class="form-label">名字</label><input class="form-control" name="name" required value="{{ t.name }}"></div>
           {% if t.backend == 'onedrive' %}
           <div class="col-sm-8"><label class="form-label">微软应用（客户端）ID{% if onedrive_default %}（留空 = 用本站的应用）{% endif %}</label><input class="form-control" name="client_id" value="{{ t.client_id }}"></div>
+          {% elif t.backend == 'gdrive' %}
           {% else %}
           <div class="col-sm-8"><label class="form-label">WebDAV 地址</label><input class="form-control" name="url" type="url" required value="{{ t.url }}"></div>
           <div class="col-sm-6"><label class="form-label">用户名</label><input class="form-control" name="username" autocomplete="off" value="{{ t.username }}"></div>
@@ -178,7 +187,7 @@
           {% endif %}
           <div class="col-sm-6"><label class="form-label">备份文件夹</label><input class="form-control" name="folder" value="{{ t.folder }}"></div>
           <div class="col-sm-6"><label class="form-label">附件文件夹</label><input class="form-control" name="attachment_folder" value="{{ t.attachment_folder }}"></div>
-          <div class="col-12 form-text">{% if t.backend == 'onedrive' %}换了应用 ID 要重新点「连接 OneDrive」授权。OneDrive 的文件夹名不能含 " * : &lt; &gt; ? | \ 。{% else %}换服务器要重新填密码，旧服务器上的文件不会自动搬过去。{% endif %}改附件文件夹后，页面会提示把旧位置的附件搬过来。备份文件夹改了，以前的备份仍在原处、仍能下载。</div>
+          <div class="col-12 form-text">{% if t.backend == 'onedrive' %}换了应用 ID 要重新点「连接 OneDrive」授权。OneDrive 的文件夹名不能含 " * : &lt; &gt; ? | \ 。{% elif t.backend == 'gdrive' %}Google Drive 只能访问本应用自己建的文件夹，不会碰你 Drive 里的其他文件。{% else %}换服务器要重新填密码，旧服务器上的文件不会自动搬过去。{% endif %}改附件文件夹后，页面会提示把旧位置的附件搬过来。备份文件夹改了，以前的备份仍在原处、仍能下载。</div>
           <div class="col-12"><button class="btn btn-sm btn-primary" type="submit">保存</button></div>
         </form>
       </details>
@@ -189,11 +198,13 @@
     <details {% if not targets %}open{% endif %}><summary><strong>添加网盘</strong></summary>
       <form method="post" action="/drives" class="row g-2 mt-1" id="add-drive-form">
         <div class="col-sm-4"><label class="form-label">类型</label>
-          <select class="form-select" name="backend" id="add-backend"><option value="webdav">WebDAV</option><option value="onedrive">OneDrive</option></select></div>
+          <select class="form-select" name="backend" id="add-backend"><option value="webdav">WebDAV</option><option value="onedrive">OneDrive</option>{% if google_default %}<option value="gdrive">Google Drive</option>{% endif %}</select></div>
         <div class="col-sm-8"><label class="form-label">名字</label><input class="form-control" name="name" required placeholder="我的网盘"></div>
         <div class="col-sm-8 f-webdav"><label class="form-label">WebDAV 地址</label><input class="form-control" name="url" type="url" required placeholder="https://dav.jianguoyun.com/dav/"></div>
         <div class="col-sm-6 f-webdav"><label class="form-label">用户名</label><input class="form-control" name="username" autocomplete="off"></div>
         <div class="col-sm-6 f-webdav"><label class="form-label">密码（很多网盘要用「应用密码」）</label><input class="form-control" name="password" type="password" autocomplete="new-password"></div>
+        <div class="col-12 f-gdrive" hidden>
+          <div class="form-text">Google Drive 只能访问本应用自己创建的文件，不会碰你 Drive 里的其他文件。保存后点「连接 Google Drive」，在 Google 页面上登录并同意。要用本站的 https 网址打开这个页面。</div></div>
         <div class="col-12 f-onedrive" hidden>
           {% if onedrive_default %}
             <div class="form-text">本站已配置微软应用，不用填 ID。保存后点「连接 OneDrive」，在微软页面上登录一次。</div>
@@ -221,14 +232,14 @@
     var sel = document.getElementById('add-backend');
     if (!sel) return;
     var apply = function () {
-      var od = sel.value === 'onedrive';
-      document.querySelectorAll('#add-drive-form .f-webdav').forEach(function (el) {
-        el.hidden = od; el.querySelectorAll('input').forEach(function (i) { i.disabled = od; });
+      var od = sel.value === 'onedrive', gd = sel.value === 'gdrive', dav = !od && !gd;
+      var show = {'f-webdav': dav, 'f-onedrive': od, 'f-gdrive': gd};
+      Object.keys(show).forEach(function (cls) {
+        document.querySelectorAll('#add-drive-form .' + cls).forEach(function (el) {
+          el.hidden = !show[cls]; el.querySelectorAll('input').forEach(function (i) { i.disabled = !show[cls]; });
+        });
       });
-      document.querySelectorAll('#add-drive-form .f-onedrive').forEach(function (el) {
-        el.hidden = !od; el.querySelectorAll('input').forEach(function (i) { i.disabled = !od; });
-      });
-      document.getElementById('add-submit').textContent = od ? '保存，下一步连接 OneDrive' : '测试并保存';
+      document.getElementById('add-submit').textContent = od ? '保存，下一步连接 OneDrive' : (gd ? '保存，下一步连接 Google Drive' : '测试并保存');
     };
     sel.addEventListener('change', apply); apply();
   }

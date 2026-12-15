@@ -46,6 +46,8 @@ from infra.config import settings
 KIND = "storage_target"
 BACKEND_WEBDAV = "webdav"
 BACKEND_ONEDRIVE = "onedrive"
+BACKEND_GDRIVE = "gdrive"
+GDRIVE_LABEL = "Google Drive"
 ONEDRIVE_LABEL = "OneDrive"
 SCHEDULE_KIND = "backup"
 SYNC_SCHEDULE_KIND = "attachment_sync"
@@ -87,6 +89,15 @@ class Target:
     backup: bool = True               # 勾选了「备份到这里」
     own_settings: bool = False        # 备份内容/频率/份数用这个网盘自己的，不跟账号统一设置走
     backup_default: bool = False      # 是「默认备份网盘」（手动「立即备份」、默认列表用它）
+
+    @property
+    def label(self) -> str:
+        return {BACKEND_ONEDRIVE: ONEDRIVE_LABEL, BACKEND_GDRIVE: GDRIVE_LABEL}.get(self.backend, "WebDAV")
+
+    @property
+    def is_oauth(self) -> bool:
+        """要在微软/Google 页面上授权的网盘（不是填网址和密码的 WebDAV）。"""
+        return self.backend in (BACKEND_ONEDRIVE, BACKEND_GDRIVE)
 
 
 def generate_passphrase() -> str:
@@ -302,7 +313,8 @@ def _target(db: Session, row: ConnectionDTO) -> Target:
             shared.frequency, shared.hour, shared.tiers, shared.include_secrets, shared.keep)
     enabled = config.get("backup", True) is not False
     return Target(
-        row.id, row.name, config.get("url") or (ONEDRIVE_LABEL if config.get("backend") == BACKEND_ONEDRIVE else ""),
+        row.id, row.name, config.get("url") or {BACKEND_ONEDRIVE: ONEDRIVE_LABEL, BACKEND_GDRIVE: GDRIVE_LABEL}.get(
+            config.get("backend"), ""),
         config.get("username", ""), config.get("folder", DEFAULT_FOLDER),
         list(tiers), secrets_in, keep, frequency, hour,
         row.last_check_ok, row.last_check_message, row.last_checked_at, bool(config.get("attachments")),
@@ -433,6 +445,38 @@ def _onedrive_token_provider(db: Session, account_id: int, target_id: int, *, se
     return provide
 
 
+def google_configured() -> bool:
+    return bool(settings().google_client_id and settings().google_client_secret)
+
+
+def _google_token_provider(db: Session, account_id: int, target_id: int, *, secret_key: str, transport=None):
+    """给 Google Drive 适配器的令牌来源。Google 的刷新令牌不轮换，所以不用存新的。"""
+    from adapters.remote import google_oauth
+
+    def provide(force: bool) -> str:
+        key = (account_id, target_id)
+        with _token_lock:
+            cached = _access_tokens.get(key)
+            if cached is not None and not force and time.time() < cached.expires_at:
+                return cached.access_token
+            _own(db, account_id, target_id)
+            data = _secret_data(db, target_id, secret_key=secret_key)
+            if not data.get("refresh_token"):
+                raise StorageError("还没有连接 Google Drive：到「网盘」页点「连接 Google Drive」")
+            if not google_configured():
+                raise StorageError("服务器没有配置 Google 应用（GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET）")
+            try:
+                tokens = google_oauth.refresh_tokens(
+                    settings().google_client_id, settings().google_client_secret, data["refresh_token"],
+                    transport=transport)
+            except RemoteStoreError as exc:
+                raise StorageError(str(exc)) from exc
+            _access_tokens[key] = tokens
+            return tokens.access_token
+
+    return provide
+
+
 def store_for(db: Session, account_id: int, target_id: int, *, secret_key: str, transport=None) -> RemoteStore:
     row = _own(db, account_id, target_id)
     transport = transport or transport_override
@@ -442,6 +486,13 @@ def store_for(db: Session, account_id: int, target_id: int, *, secret_key: str, 
         from adapters.remote.onedrive import OneDriveStore  # 延迟 import：适配器可整个拿掉
         return OneDriveStore(
             _onedrive_token_provider(db, account_id, target_id, secret_key=secret_key, transport=transport),
+            transport=transport)
+    if row.config.get("backend") == BACKEND_GDRIVE:
+        if row.config.get("connected") is False:
+            raise StorageError("还没有连接 Google Drive：到「网盘」页点「连接 Google Drive」")
+        from adapters.remote.gdrive import GoogleDriveStore
+        return GoogleDriveStore(
+            _google_token_provider(db, account_id, target_id, secret_key=secret_key, transport=transport),
             transport=transport)
     password, _passphrase = credentials(db, account_id, target_id, secret_key=secret_key)
     return open_store(row.config.get("url", ""), row.config.get("username", ""), password)
@@ -535,6 +586,37 @@ def _clean_onedrive_folder(folder: str) -> str:
     return cleaned
 
 
+def create_gdrive_target(
+    db: Session, account_id: int, *, name: str, folder: str, passphrase: str, secret_key: str,
+    attachment_folder: str = "", tiers: set[str] | None = None, include_secrets: bool = True,
+    keep: int = DEFAULT_KEEP, frequency: str = "", hour: int = 3,
+) -> tuple[Target, str | None]:
+    """Google Drive 目标。授权要在 Google 页面上点同意，所以这里**不联网**：先存成「未连接」，再跳转登录。"""
+    name = name.strip()
+    if not name:
+        raise StorageError("给这个存储目标起个名字")
+    if any(t.name == name for t in list_targets(db, account_id)):
+        raise StorageError(f"已经有叫「{name}」的存储目标了")
+    if not google_configured():
+        raise StorageError("服务器还没有配置 Google 应用（GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET）")
+    folder = _clean_folder(folder)
+    files_folder = _clean_folder(attachment_folder) if attachment_folder.strip() else f"{folder}/files"
+    if tiers is not None:
+        _check_choices(tiers, keep, frequency, hour)
+    generated = None if passphrase.strip() else generate_passphrase()
+    secret = _checked_passphrase(passphrase.strip() or generated)
+    row = create_connection(
+        db, account_id=account_id, kind=KIND, name=name,
+        config={"backend": BACKEND_GDRIVE, "connected": False, "folder": folder,
+                "attachment_folder": files_folder, **_own_config(tiers, include_secrets, keep)},
+        secret_plain=json.dumps({"passphrase": secret}), secret_key=secret_key)
+    if tiers is not None:
+        _set_schedule(db, account_id, row.id, frequency, hour)
+    else:
+        sync_backup_schedules(db, account_id)
+    return get_target(db, account_id, row.id), generated
+
+
 def update_onedrive_target(
     db: Session, account_id: int, target_id: int, *, name: str | None = None, folder: str | None = None,
     attachment_folder: str | None = None, client_id: str | None = None,
@@ -547,13 +629,15 @@ def update_onedrive_target(
         raise StorageError("给这个存储目标起个名字")
     if any(t.name == new_name and t.id != target_id for t in list_targets(db, account_id)):
         raise StorageError(f"已经有叫「{new_name}」的存储目标了")
+    clean = _clean_folder if config.get("backend") == BACKEND_GDRIVE else _clean_onedrive_folder
     if folder is not None:
-        config["folder"] = _clean_onedrive_folder(folder)
+        config["folder"] = clean(folder)
     old_files = attachment_root(config)
-    new_files = old_files if attachment_folder is None else _clean_onedrive_folder(attachment_folder)
+    new_files = old_files if attachment_folder is None else clean(attachment_folder)
     pending = _pending_old_folder(config, old_files, new_files)
     config.update(attachment_folder=new_files, attachment_from=pending)
-    if client_id is not None and client_id.strip() != config.get("client_id"):
+    own_app = config.get("backend") != BACKEND_GDRIVE and client_id is not None
+    if own_app and client_id.strip() != config.get("client_id"):
         if not _looks_like_client_id(client_id.strip()):
             raise StorageError("应用（客户端）ID 是一串 36 位的 ID，形如 xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx")
         config.update(client_id=client_id.strip(), connected=False)
@@ -617,7 +701,6 @@ def onedrive_poll(db: Session, account_id: int, target_id: int, *, secret_key: s
 
 def _save_connected(db, account_id, target_id, row, data, tokens, *, secret_key: str, transport) -> None:
     """授权成功（设备码或跳转登录都一样）：存刷新令牌、标成已连接、马上真写一个小文件试一下。"""
-    from adapters.remote.onedrive import OneDriveStore
     data.pop("flow", None)
     data.pop("auth", None)
     data["refresh_token"] = tokens.refresh_token
@@ -625,46 +708,63 @@ def _save_connected(db, account_id, target_id, row, data, tokens, *, secret_key:
     update_connection(db, target_id, config={**row.config, "connected": True})
     with _token_lock:
         _access_tokens[(account_id, target_id)] = tokens
+    provider = lambda force: tokens.access_token       # noqa: E731
+    if row.config.get("backend") == BACKEND_GDRIVE:
+        from adapters.remote.gdrive import GoogleDriveStore
+        store: RemoteStore = GoogleDriveStore(provider, transport=transport)
+    else:
+        from adapters.remote.onedrive import OneDriveStore
+        store = OneDriveStore(provider, transport=transport)
     try:
-        probe(OneDriveStore(lambda force: tokens.access_token, transport=transport),
-              (row.config or {}).get("folder", DEFAULT_FOLDER))
+        probe(store, (row.config or {}).get("folder", DEFAULT_FOLDER))
         record_check_result(db, target_id, ok=True, message="连接正常")
     except (StorageError, RemoteStoreError) as exc:
         record_check_result(db, target_id, ok=False, message=str(exc))
 
 
 AUTH_TTL_SECONDS = 900
-CALLBACK_PATH = "/drives/onedrive/callback"
+CALLBACK_PATH = "/drives/onedrive/callback"      # 微软和 Google 共用这一个回调地址（已在微软应用里登记）
 
 
-def onedrive_redirect_start(
+def _oauth_login(row: ConnectionDTO):
+    """这个网盘登录用哪家：(模块, 客户端 ID, 客户端密钥或 None)。"""
+    if row.config.get("backend") == BACKEND_GDRIVE:
+        from adapters.remote import google_oauth
+        if not google_configured():
+            raise StorageError("服务器还没有配置 Google 应用（GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET）")
+        return google_oauth, settings().google_client_id, settings().google_client_secret
+    from adapters.remote import ms_oauth
+    return ms_oauth, effective_client_id(row.config), None
+
+
+def oauth_redirect_start(
     db: Session, account_id: int, target_id: int, redirect_uri: str, *, secret_key: str,
 ) -> str:
-    """跳转登录第一步：存下一次性的校验值（state）和 PKCE verifier（加密），返回要让浏览器去的微软地址。"""
-    from adapters.remote import ms_oauth
+    """跳转登录第一步：存下一次性的校验值（state）和 PKCE verifier（加密），返回要让浏览器去的登录地址。
+    微软和 Google 通用。"""
     row = _own(db, account_id, target_id)
-    if row.config.get("backend") != BACKEND_ONEDRIVE:
-        raise StorageError("这个目标不是 OneDrive")
-    verifier, challenge = ms_oauth.new_pkce()
+    if row.config.get("backend") not in (BACKEND_ONEDRIVE, BACKEND_GDRIVE):
+        raise StorageError("这个目标不需要在网页上授权")
+    module, client_id, _secret = _oauth_login(row)
+    verifier, challenge = module.new_pkce()
     state = secrets.token_urlsafe(24)
     data = _secret_data(db, target_id, secret_key=secret_key)
     data["auth"] = {"state": state, "verifier": verifier, "redirect_uri": redirect_uri,
                     "expires_at": time.time() + AUTH_TTL_SECONDS}
     _save_secret_data(db, target_id, data, secret_key=secret_key)
-    return ms_oauth.authorize_url(effective_client_id(row.config), redirect_uri, state, challenge)
+    return module.authorize_url(client_id, redirect_uri, state, challenge)
 
 
-def onedrive_redirect_finish(
+def oauth_redirect_finish(
     db: Session, account_id: int, *, state: str, code: str, secret_key: str, transport=None,
 ) -> Target:
-    """跳转登录最后一步（微软跳回来时）：按 state 找到是哪个网盘发起的，核对后拿 code 换令牌。
+    """跳转登录最后一步（对方跳回来时）：按 state 找到是哪个网盘发起的，核对后拿 code 换令牌。
     state 对不上、过期、不是自己的网盘一律拒绝，防止别人伪造回调。"""
-    from adapters.remote import ms_oauth
     transport = transport or transport_override
     if not state or not code:
-        raise StorageError("微软没有返回授权信息，请重新连接")
+        raise StorageError("没有返回授权信息，请重新连接")
     for row in list_connections(db, account_id=account_id, kind=KIND):
-        if row.config.get("backend") != BACKEND_ONEDRIVE:
+        if row.config.get("backend") not in (BACKEND_ONEDRIVE, BACKEND_GDRIVE):
             continue
         data = _secret_data(db, row.id, secret_key=secret_key)
         auth = data.get("auth")
@@ -673,16 +773,21 @@ def onedrive_redirect_finish(
         data.pop("auth", None)                                   # 一次性：不管成败，用过就作废
         if time.time() >= auth["expires_at"]:
             _save_secret_data(db, row.id, data, secret_key=secret_key)
-            raise StorageError("这次授权超过 15 分钟了，请重新点「连接 OneDrive」")
+            raise StorageError("这次授权超过 15 分钟了，请重新点「连接」")
+        module, client_id, client_secret = _oauth_login(row)
         try:
-            tokens = ms_oauth.exchange_code(
-                effective_client_id(row.config), code, auth["redirect_uri"], auth["verifier"], transport=transport)
+            if client_secret is None:
+                tokens = module.exchange_code(client_id, code, auth["redirect_uri"], auth["verifier"],
+                                              transport=transport)
+            else:
+                tokens = module.exchange_code(client_id, client_secret, code, auth["redirect_uri"],
+                                              auth["verifier"], transport=transport)
         except RemoteStoreError as exc:
             _save_secret_data(db, row.id, data, secret_key=secret_key)
             raise StorageError(str(exc)) from exc
         _save_connected(db, account_id, row.id, row, data, tokens, secret_key=secret_key, transport=transport)
         return get_target(db, account_id, row.id)
-    raise StorageError("没有找到这次授权对应的网盘（页面可能放太久，或已经完成过），请重新点「连接 OneDrive」")
+    raise StorageError("没有找到这次授权对应的网盘（页面可能放太久，或已经完成过），请重新点「连接」")
 
 
 def update_target(

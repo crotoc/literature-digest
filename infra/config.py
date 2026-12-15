@@ -58,6 +58,10 @@ class Settings(BaseSettings):
     #: OneDrive 用的微软应用（客户端）ID：管理员在 Microsoft Entra 登记一次，所有用户共用，
     #: 用户添加 OneDrive 时就不用自己填。它不是密码。留空 = 每个网盘自己填。
     onedrive_client_id: str = ""
+    #: Google Drive 用的 OAuth 客户端（类型「Web 应用」）。ID 不是密码，**密钥是**，只放服务器配置。
+    #: Google 没有设备码方式，所以要用 Google Drive 就要配这两个，并且实例有 https 的对外网址。
+    google_client_id: str = ""
+    google_client_secret: str = ""
     #: 这个实例叫什么（开发、生产…），显示在设置页上，提醒「同一个机器人别在两个实例同时收命令」。可空。
     instance_name: str = ""
 
