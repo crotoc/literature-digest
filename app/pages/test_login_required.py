@@ -8,7 +8,7 @@ import re
 
 #: 本来就不需要登录的（最后一条是扩展源码包，里面没有任何账号数据）
 PUBLIC = re.compile(
-    r"^/(login|logout|register|forgot-password|reset-password|health|healthz|s/"
+    r"^/(login|logout|register|forgot-password|reset-password|health|healthz|privacy|s/"
     r"|api/frontend/features|api/extension/dist/download)"
 )
 

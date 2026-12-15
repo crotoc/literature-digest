@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block title %}隐私政策 · ScholarMind{% endblock %}
+{% block content %}
+  <div class="card"><div class="card-body">
+    <h1 class="mb-3">隐私政策 / Privacy Policy</h1>
+    <p class="text-muted">ScholarMind 是个人文献管理软件，由站点管理员自己部署和使用。下面说明连接你的网盘（OneDrive、Google Drive、WebDAV）时，本站做什么、不做什么。</p>
+
+    <h2 class="h4 mt-4">我们访问什么</h2>
+    <ul>
+      <li><strong>Google Drive</strong>：只请求 <code>drive.file</code> 权限，即只能读写<strong>本应用自己创建的</strong>文件和文件夹，看不到、也改不了你 Drive 里的其他文件。</li>
+      <li><strong>OneDrive</strong>：请求读写文件的权限，只在你指定的文件夹里存取本应用的备份和附件。</li>
+      <li>网盘里存放的内容只有两类：你主动触发的<strong>加密备份包</strong>，和你文库里的<strong>文献附件（PDF 等）</strong>。</li>
+    </ul>
+
+    <h2 class="h4 mt-4">怎么保存和使用</h2>
+    <ul>
+      <li>授权后得到的长期令牌加密保存在本站服务器上，不展示在网页里，不写入日志。</li>
+      <li>数据只用于把你的备份和附件存到你自己的网盘、再取回来，不用于广告、画像或任何其他目的。</li>
+      <li>不会出售、出租或分享给第三方，也不会用于训练 AI 模型。</li>
+      <li>备份包用你设置的口令加密；本站不会读取网盘上你自己的其他内容。</li>
+    </ul>
+
+    <h2 class="h4 mt-4">你的控制权</h2>
+    <ul>
+      <li>随时可以在「设置 → 网盘」里删除这个网盘的连接，本站就不再保存它的令牌。</li>
+      <li>也可以直接在你的 Google 账号（第三方应用访问权限）或 Microsoft 账号（应用和服务）里撤销授权，授权立即失效。</li>
+      <li>网盘上已经存放的文件由你自己管理，删除连接不会替你删除它们。</li>
+    </ul>
+
+    <h2 class="h4 mt-4">联系</h2>
+    <p class="mb-0">有疑问请联系站点管理员。本页内容可能随功能调整而更新。</p>
+  </div></div>
+{% endblock %}
