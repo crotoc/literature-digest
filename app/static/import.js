@@ -11,7 +11,10 @@
   var uploading = false, imported = false, timer = null, lastState = null;
 
   function $(name) { return dialog.querySelector('[data-slot="' + name + '"]'); }
-  function mb(n) { return n >= 1073741824 ? (n / 1073741824).toFixed(1) + ' GB' : (n / 1048576).toFixed(1) + ' MB'; }
+  function mb(n) {
+    if (n < 1048576) { return Math.round(n / 1024) + ' KB'; }
+    return n >= 1073741824 ? (n / 1073741824).toFixed(1) + ' GB' : (n / 1048576).toFixed(1) + ' MB';
+  }
   function el(tag, text, cls) {
     var node = document.createElement(tag);
     if (text != null) { node.textContent = text; }        // 文献标题是用户数据，一律当文本
