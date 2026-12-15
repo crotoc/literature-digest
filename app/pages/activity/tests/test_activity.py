@@ -147,6 +147,7 @@ def test_a_finished_job_disappears(client):
     assert client.get("/activity").json() == {
         "running": {"jobs": [], "text": ""},
         "attention": {"count": 0, "categories": []},
+        "imports": [],
         "fingerprint": "",
     }
 

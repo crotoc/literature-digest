@@ -1,0 +1,30 @@
+{#- 「导出到 Zotero」弹框。行为在 static/export.js，和导入弹框共用样式。 -#}
+<dialog class="import-dialog" id="export-dialog" data-base="/l/{{ slug_and_id }}/zotero-exports" aria-labelledby="export-title">
+  <div class="import-head">
+    <h3 id="export-title" class="m-0">导出到 Zotero</h3>
+    <button type="button" class="btn-close" data-act="close" aria-label="关闭"></button>
+  </div>
+  <div class="alert alert-danger" data-slot="error" role="alert" hidden></div>
+  <form>
+    <label class="form-label">导出哪些
+      <select class="form-select" name="scope">
+        <option value="library">整个文献库</option>
+        <option value="selection">选中的文献</option>
+      </select></label>
+    <div class="import-sources" role="radiogroup" aria-label="附件怎么带">
+      <label><input type="radio" name="mode" value="zip" checked>
+        <span><strong>带上附件文件</strong><small>一个 zip，适合换电脑或发给别人</small></span></label>
+      <label><input type="radio" name="mode" value="pointers">
+        <span><strong>只带附件位置</strong><small>一个 .bib，附件已经同步在你电脑上</small></span></label>
+    </div>
+    <div data-mode="pointers" hidden>
+      <label class="form-label">附件文件夹在你电脑上的位置
+        <input class="form-control" name="root" placeholder="例如 C:\Users\你\OneDrive\{{ export_drive_folder | replace('/', '\\') }}" autocomplete="off"></label>
+      <p class="form-text mt-0">就是网盘里「{{ export_drive_folder }}」那个文件夹同步到电脑上的完整路径。</p>
+    </div>
+    <p class="form-text">标签和笔记会一起带上，附件用现在的文件名。文件夹不带。</p>
+    <div class="import-actions"><button class="btn btn-primary" type="submit">开始导出</button></div>
+  </form>
+  <section data-slot="recent" hidden><h4>最近的导出（保留 7 天）</h4><ul></ul></section>
+  <p class="form-text">在 Zotero 里：zip 先解压，再选 文件 → 导入，选里面的 .bib。</p>
+</dialog>

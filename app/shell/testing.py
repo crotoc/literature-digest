@@ -20,6 +20,7 @@ import httpx
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from app.shell.deps import SESSION_COOKIE_NAME, SESSION_MAX_AGE_SECONDS
 from app.shell.deps import ai_llm_resolve as ai_llm_resolve_dependency
 from app.shell.deps import ai_llm_transport as ai_llm_transport_dependency
 from app.shell.deps import blob_store as blob_store_dependency
@@ -131,3 +132,30 @@ def test_client(app: FastAPI) -> Iterator[TestClient]:
             app.dependency_overrides.pop(ai_llm_transport_dependency, None)
             app.dependency_overrides.pop(ai_llm_resolve_dependency, None)
             app.dependency_overrides.pop(telegram_transport_dependency, None)
+
+
+@contextmanager
+def tenant_session(client: TestClient) -> Iterator[tuple]:
+    """`(session, account_id, library_id)`：当前登录的账号和它的文库，绑好了库。退出时提交。"""
+    from features.accounts_auth import resume_session
+    from infra.config import settings
+    from infra.db import bind_account, bind_library
+
+    library_id = int(str(client.get("/library").url).rstrip("/").rpartition("-")[2])
+    with contextmanager(client.app.dependency_overrides[db_dependency])() as session:
+        account_id = resume_session(
+            session, cookie_token=client.cookies.get(SESSION_COOKIE_NAME),
+            session_secret=settings().app_secret_key, max_age_seconds=SESSION_MAX_AGE_SECONDS).id
+        bind_account(session, account_id)
+        bind_library(session, library_id)
+        yield session, account_id, library_id
+
+
+def import_text(client: TestClient, raw_text: str, format: str = "ris") -> list[int]:
+    """给当前登录账号的文库里放几篇文献，返回 work_id。布置前置条件用：真正的导入要经过后台任务。"""
+    from features.importing import import_records
+
+    with tenant_session(client) as (session, account_id, library_id):
+        result = import_records(
+            session, account_id=account_id, library_id=library_id, format=format, raw_text=raw_text)
+        return [o.work_id for o in result.outcomes]

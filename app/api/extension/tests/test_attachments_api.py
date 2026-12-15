@@ -2,6 +2,8 @@
 
 import re
 
+from app.shell.testing import import_text
+
 PASSWORD = "correct-horse-battery-staple"
 SAMPLE_RIS = "TY  - JOUR\nTI  - Sample For Attach\nPY  - 2022///\nER  -\n"
 PDF_BYTES = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n%%EOF\n"
@@ -25,9 +27,7 @@ def _auth(token):
 
 
 def _import_sample(client):
-    library_url = str(client.get("/library").url).replace("http://testserver", "")
-    response = client.post(f"{library_url}import", data={"format": "ris", "raw_text": SAMPLE_RIS})
-    return int(re.search(r"work_id=(\d+)", response.text).group(1))
+    return import_text(client, SAMPLE_RIS)[0]
 
 
 def test_attach_uploads_a_new_attachment(client):

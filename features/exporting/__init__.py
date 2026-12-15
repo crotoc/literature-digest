@@ -2,11 +2,12 @@
 
 from features.exporting.contract import (
     DEFAULT_CITATION_STYLE,
-    DEFAULT_FILENAME_TEMPLATE,
     FORMAT_CONTENT_TYPES,
     FORMAT_EXTENSIONS,
     SETTINGS_MODULE,
     STYLE_SETTING_KEY,
+    FileUnavailable,
+    ZoteroExport,
     cite_formatted,
     cite_formatted_many,
     cite_keys,
@@ -16,15 +17,18 @@ from features.exporting.contract import (
     export_with_attachments_zip,
     resolve_citation_style,
     set_default_citation_style,
+    write_zotero_zip,
+    zotero_pointers,
 )
 
 __all__ = [
     "DEFAULT_CITATION_STYLE",
-    "DEFAULT_FILENAME_TEMPLATE",
     "FORMAT_CONTENT_TYPES",
     "FORMAT_EXTENSIONS",
     "SETTINGS_MODULE",
     "STYLE_SETTING_KEY",
+    "FileUnavailable",
+    "ZoteroExport",
     "cite_formatted",
     "cite_formatted_many",
     "cite_keys",
@@ -34,4 +38,6 @@ __all__ = [
     "export_with_attachments_zip",
     "resolve_citation_style",
     "set_default_citation_style",
+    "write_zotero_zip",
+    "zotero_pointers",
 ]

@@ -1186,53 +1186,45 @@ button.todo-badge, a.todo-badge { pointer-events: none; }
    搬到了导航栏，样式跟着改名叫 `.activity-banner`（在本文件末尾）。留着一条
    没有任何元素会命中的规则，下一个人会照着它以为那个元素还在。 */
 
-/* ── 导入弹层（工具栏 ＋Add） ─────────────────────────────────────────────
-   2026-10-27 从一张单独的页面搬进这个面板。
-
-   ★ 比别的下拉面板宽、也高：里头是**一个表单加一份结果报告**（计数、逐条
-   结果、附件没挂上的原因、包里没人引用的文件），按 `.dropdown-panel` 的
-   14rem / 20rem 摆的话每一行都要折两次，附件那串原因根本读不了。
-   `max-height` 用 vh 而不是 rem：结果长度取决于导了多少条，而屏幕高度是
-   唯一真正的上限。`.dropdown-panel` 本身已经有 `overflow-y: auto`。 */
-/* ★ min-width 必须自己收窄：CSS 里 min-width 永远压过 max-width，所以原来
-   那个写死的 26rem 在 390px 的手机上把面板右半边顶出了屏幕，而 max-width
-   那条形同虚设。2026-10-27 截的 390px 图才看见。 */
-.import-panel {
-  min-width: min(26rem, calc(100vw - 2rem));
-  max-width: min(34rem, calc(100vw - 2rem));
-  max-height: 72vh;
+/* ── 导入弹框（工具栏 ＋Add） ───────────────────────────────────────────── */
+.import-dialog {
+  width: min(44rem, calc(100vw - 2rem)); max-height: calc(100vh - 3rem); overflow: auto;
+  padding: 1.25rem 1.5rem; border: 1px solid var(--border, #dfe3e8); border-radius: 10px;
+  background: var(--tblr-bg-surface, #fff); color: inherit; box-shadow: 0 16px 48px rgba(0, 0, 0, 0.22);
 }
-
-/* 上传进度条。★ 只有上传那一段有真进度（服务端那段同步跑在一个请求里，
-   轮询不到中间值），所以这里只有一个确定宽度的条，没有"假装在动"的动画——
-   条停住的时候用户看到的那句话是「正在解析并入库…」，那是实话。 */
-.import-progress-track {
-  height: 0.4rem; border-radius: 0.2rem; overflow: hidden;
-  background: var(--border, #dfe3e8); margin: 0.25rem 0 0.35rem;
+.import-dialog::backdrop { background: rgba(15, 23, 42, 0.45); }
+.import-dialog [hidden] { display: none !important; }
+.import-dialog progress { width: 100%; height: 0.6rem; accent-color: var(--tblr-primary, #206bc4); }
+.import-dialog .form-label { display: block; margin-bottom: 0.75rem; }
+.import-dialog .form-label > .form-control, .import-dialog .form-label > .form-select { margin-top: 0.25rem; }
+.import-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem; }
+.import-sources { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0.6rem; margin-bottom: 1rem; }
+.import-sources label { display: flex; cursor: pointer; }
+.import-sources input { position: absolute; opacity: 0; }
+.import-sources span { flex: 1; padding: 0.65rem 0.75rem; border: 1px solid var(--border, #dfe3e8); border-radius: 8px; }
+.import-sources small { display: block; margin-top: 0.15rem; opacity: 0.75; }
+.import-sources input:checked + span { border-color: var(--tblr-primary, #206bc4); box-shadow: inset 0 0 0 1px var(--tblr-primary, #206bc4); }
+.import-sources input:focus-visible + span { outline: 2px solid var(--tblr-primary, #206bc4); outline-offset: 2px; }
+.import-two { display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem; }
+.import-paste { margin-bottom: 0.75rem; }
+.import-paste > summary, .import-list > summary { cursor: pointer; }
+.import-actions { display: flex; justify-content: flex-end; gap: 0.5rem; margin-top: 1.25rem; }
+.import-facts { display: grid; grid-template-columns: max-content 1fr; gap: 0.35rem 1rem; margin: 0.75rem 0; }
+.import-facts dt { font-weight: 600; }
+.import-facts dd { margin: 0; font-variant-numeric: tabular-nums; }
+.import-list { margin-top: 0.75rem; }
+.import-list ul { max-height: 15rem; overflow: auto; margin: 0.4rem 0 0; padding-left: 1.1rem; font-size: 0.86rem; }
+.import-list li { overflow-wrap: anywhere; }
+.import-list small { display: block; opacity: 0.75; }
+.import-dialog [data-slot="recent"] { margin-top: 1.25rem; border-top: 1px solid var(--border, #dfe3e8); padding-top: 0.75rem; }
+.import-dialog [data-slot="recent"] ul { list-style: none; margin: 0; padding: 0; }
+.import-dialog [data-slot="recent"] li { display: flex; justify-content: space-between; gap: 1rem; padding: 0.15rem 0; }
+.import-dialog [data-slot="recent"] .btn { text-align: left; overflow-wrap: anywhere; white-space: normal; }
+@media (max-width: 600px) {
+  .import-sources, .import-two { grid-template-columns: 1fr; }
+  .import-dialog { padding: 1rem; }
 }
-.import-progress-fill {
-  height: 100%; width: 0; border-radius: 0.2rem;
-  background: var(--accent, #206bc4); transition: width 0.15s linear;
-}
-
-.import-paste > summary { cursor: pointer; font-size: 0.88rem; }
-.import-batch { margin-top: 0.6rem; }
-.import-batch + .import-batch { border-top: 1px solid var(--border, #dfe3e8); padding-top: 0.6rem; }
-/* 来源名可能很长（`zotero-export.zip › My Collection/refs.bib`）。不截断：
-   截断之后用户分不清是哪个文件出的问题，而这正是分段列的全部意义。 */
-.import-batch-label { font-weight: 600; font-size: 0.9rem; overflow-wrap: anywhere; }
-.import-counts { font-size: 0.86rem; line-height: 1.55; }
-.import-trouble > summary, .import-outcomes > summary { cursor: pointer; font-size: 0.86rem; }
-.import-reasons {
-  margin: 0.25rem 0 0; padding-left: 1.1rem;
-  font-size: 0.82rem; line-height: 1.5; overflow-wrap: anywhere;
-}
-/* ★ Tabler 的 .alert 是 display:flex;flex-direction:row（给「图标 ｜ 正文」
-   两栏用的）。这段说明往里放了 label/正文/清单几个平级子元素，于是排成了
-   几窄栏——26rem 的弹层里正文被压到一行八个字。2026-10-27 截图才看见：
-   pytest 和 node 夹具都只看 DOM，看不出这个。 */
-.import-note { display: block; margin-top: 0.6rem; font-size: 0.82rem; }
-.import-note p { font-size: 0.82rem; }
+.activity-link { margin-left: 0.6rem; font-weight: 600; }
 
 /* 「按现在这条模板重整已有附件」那一组。和上面「＋ 加一个命名模板」中间要有
    一道线：它们是两件事（加一条模板 vs 把已有的全改一遍），而且确认框得看得

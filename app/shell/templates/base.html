@@ -260,7 +260,23 @@
           /* textContent，不是 innerHTML：这句话里有任务数和失败数，而且以后可能
              带上文献标题——拼 HTML 就是给自己开一个注入口。 */
           box.textContent = running.text || '';
-          box.hidden = !running.text;
+          /* 导入：进度能点回弹框；分析好了、停了、完成了在这里提醒，看过才消失。 */
+          (data.imports || []).forEach(function (item) {
+            var link = document.createElement('a');
+            link.href = item.url;
+            link.textContent = item.text;
+            link.className = 'activity-link';
+            link.addEventListener('click', function (event) {
+              /* 就在那个库的页面上：直接打开弹框，不重新加载 */
+              var open = item.what === 'export' ? window.__openExport : window.__openImport;
+              if (open && item.library_id === window.__libraryId) {
+                event.preventDefault();
+                open(item.token);
+              }
+            });
+            box.appendChild(link);
+          });
+          box.hidden = !box.textContent;
           /* 栈那边：这一层**只负责把答案放下**，画不画、画成什么样是文献库页的事
              （③.3）。没人接的时候这两行什么都不做。 */
           window.__attention = data.attention || { count: 0, categories: [] };

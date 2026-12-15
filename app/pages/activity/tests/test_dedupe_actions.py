@@ -14,7 +14,7 @@
 ★ 这一包测试**只走 HTTP**，不 import 任何别的 page 模块（跨 page import 禁止）。
 """
 
-import re
+from app.shell.testing import import_text
 
 PASSWORD = "correct-horse-battery-staple"
 
@@ -58,10 +58,7 @@ def _library_id(library_url: str) -> int:
 
 
 def _import(client, raw_text=SAME_TITLE_RIS) -> int:
-    r = client.post(f"{_library_url(client)}import", data={"format": "ris", "raw_text": raw_text})
-    match = re.search(r"work_id=(\d+)", r.text)
-    assert match is not None, r.text
-    return int(match.group(1))
+    return import_text(client, raw_text)[0]
 
 
 def _make_pending_pair(client):

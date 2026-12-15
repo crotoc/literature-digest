@@ -12,6 +12,7 @@ import re
 import httpx
 
 from app.shell.deps import ai_llm_transport as ai_llm_transport_dependency
+from app.shell.testing import import_text
 
 PASSWORD = "correct-horse-battery-staple"
 SAMPLE_RIS = "TY  - JOUR\nTI  - Sample For AI Assess\nPY  - 2022///\nER  -\n"
@@ -35,9 +36,7 @@ def _auth(token):
 
 
 def _import_sample(client):
-    library_url = str(client.get("/library").url).replace("http://testserver", "")
-    response = client.post(f"{library_url}import", data={"format": "ris", "raw_text": SAMPLE_RIS})
-    return int(re.search(r"work_id=(\d+)", response.text).group(1))
+    return import_text(client, SAMPLE_RIS)[0]
 
 
 def _create_ai_profile(client, *, name="ai1"):

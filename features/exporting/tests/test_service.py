@@ -3,16 +3,23 @@ import json
 import re
 import zipfile
 
-from caps.bibformats import FORMAT_FOR_EXTENSION, file_refs_of, parse
+import pytest
+
+from caps.bibformats import FORMAT_FOR_EXTENSION, file_refs_of, keywords_of, parse
 from caps.blobstore import BlobStore
 from caps.blobstore.testing import MemoryBackend
-from domain.attachments import create_attachment
+from domain.attachments import create_attachment, set_remote_location
+from domain.notes import set_note
+from domain.tags import add_tag_to_work, create_tag
 from domain.works import add_identifier, create_work
 from features.exporting.service import (
     FORMAT_EXTENSIONS,
+    FileUnavailable,
     cite_keys,
     export_bibliography,
     export_with_attachments_zip,
+    write_zotero_zip,
+    zotero_pointers,
 )
 
 LIBRARY = 1
@@ -96,7 +103,7 @@ def test_export_with_attachments_zip_includes_bibliography_and_file(db):
     with zipfile.ZipFile(io.BytesIO(data)) as zf:
         names = zf.namelist()
         assert "bibliography.json" in names
-        pdf_entries = [n for n in names if n.startswith("attachments/") and n.endswith(".pdf")]
+        pdf_entries = [n for n in names if n.startswith("files/") and n.endswith(".pdf")]
         assert len(pdf_entries) == 1
         assert zf.read(pdf_entries[0]) == b"%PDF-1.4 fake pdf bytes"
         bib_items = json.loads(zf.read("bibliography.json"))
@@ -146,42 +153,73 @@ def test_ris_export_uses_l1_and_the_import_side_reads_it(db):
     )
 
     text = _bib_text(data, "bibliography.ris")
-    assert "L1  - attachments/" in text, text
+    assert "L1  - files/" in text, text
     refs = file_refs_of(parse("ris", text)[0])
     assert len(refs) == 1
     assert refs[0].path in _zip_names(data)
 
 
-def test_the_path_written_is_the_renamed_one_when_two_attachments_collide(db):
-    """★ 这是这一组里最要紧的一条。两个附件按命名模板渲染出同一个名字时，
-    `next_entry_name` 会把第二个改成 `… (2).pdf`——写进 `file=` 的必须是
-    **改名之后**那个。
-
-    为什么这条能抓到 bug 而上面那条不能：上面那条只有一个附件，撞不上名，
-    所以"先序列化后定名字"那个旧顺序照样能过。
-    """
+def test_files_keep_their_current_names_even_when_two_papers_share_one(db):
+    """★ 标准 2026-12-15 改了：附件用**当前文件名**，不再按另一套格式重新起名。同名的放在各自的
+    编号文件夹里，所以谁都不用改名，`file=` 写的就是包里的真实路径。"""
     store = BlobStore(MemoryBackend())
-    work = _work(db, title="Two Files", doi="10.1000/two")
-    _attach(db, store, work, filename="a.pdf", payload=b"%PDF-1.4 first")
-    _attach(db, store, work, filename="b.pdf", payload=b"%PDF-1.4 second")
+    works = [_work(db, title=t) for t in ("One", "Two")]
+    for i, work in enumerate(works):
+        _attach(db, store, work, filename="Wang 2020 - What is x?.pdf", payload=b"%%PDF-1.4 %d" % i)
 
     data = export_with_attachments_zip(
-        db, library_id=LIBRARY, work_ids=[work.id], format="bibtex",
-        blob_store=store, filename_template="[year]",
-    )
+        db, library_id=LIBRARY, work_ids=[w.id for w in works], format="bibtex", blob_store=store)
 
-    names = _zip_names(data)
-    refs = file_refs_of(parse("bibtex", _bib_text(data, "bibliography.bib"))[0])
-    assert len(refs) == 2, refs
-    # 两个条目真的撞了名并被改了名（不然这条测试测的是另一回事）
-    assert sorted(n for n in names if n.startswith("attachments/")) == [
-        "attachments/2020 (2).pdf",
-        "attachments/2020.pdf",
-    ], names
-    assert sorted(ref.path for ref in refs) == [
-        "attachments/2020 (2).pdf",
-        "attachments/2020.pdf",
-    ], refs
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        for record in parse("bibtex", _bib_text(data, "bibliography.bib")):
+            [ref] = file_refs_of(record)
+            assert ref.path.endswith("/Wang 2020 - What is x.pdf") and ref.title == "Wang 2020 - What is x?.pdf"
+            assert archive.read(ref.path) == b"%%PDF-1.4 %d" % ["One", "Two"].index(record.title)
+
+
+# ── 导出到 Zotero ─────────────────────────────────────────────────────────
+
+
+def _full_work(db):
+    work = _work(db, title="Cells & 50% {odd", doi="10.1000/z")
+    add_tag_to_work(db, library_id=LIBRARY, work_id=work.id,
+                    tag_id=create_tag(db, library_id=LIBRARY, name="R&D").id)
+    set_note(db, library_id=LIBRARY, work_id=work.id, content="my note")
+    return work
+
+
+def test_zotero_zip_carries_tags_and_notes_and_reports_missing_files(db):
+    store = BlobStore(MemoryBackend())
+    work = _full_work(db)
+    _attach(db, store, work, filename="here.pdf")
+    gone = _attach(db, store, work, filename="gone.pdf", payload=b"%PDF-1.4 gone")
+
+    def open_file(attachment):
+        if attachment.id == gone.id:
+            raise FileUnavailable("网盘上找不到")
+        return store.open(attachment.digest)
+
+    out = io.BytesIO()
+    result = write_zotero_zip(db, out, library_id=LIBRARY, work_ids=[work.id], open_file=open_file)
+    [record] = parse("bibtex", _bib_text(out.getvalue(), "bibliography.bib"))
+    assert record.title == "Cells & 50% {odd" and keywords_of(record) == ("R&D",) and record.note == "my note"
+    assert [r.title for r in file_refs_of(record)] == ["here.pdf"]
+    assert (result.works, result.files, result.missing) == (1, 1, (("Cells & 50% {odd", "gone.pdf", "网盘上找不到"),))
+
+
+@pytest.mark.parametrize(("root", "expected"), [
+    ("C:\\Users\\me\\OneDrive\\files\\", "C:\\Users\\me\\OneDrive\\files\\L\\W\\a.pdf"),
+    ("/Users/me/OneDrive/files", "/Users/me/OneDrive/files/L/W/a.pdf"),
+])
+def test_pointer_export_writes_paths_on_the_users_computer(db, root, expected):
+    store = BlobStore(MemoryBackend())
+    work = _full_work(db)
+    synced = _attach(db, store, work, filename="a.pdf")
+    _attach(db, store, work, filename="b.pdf", payload=b"%PDF-1.4 b")
+    set_remote_location(db, synced.id, remote_path="L/W/a.pdf")
+    text, result = zotero_pointers(db, library_id=LIBRARY, work_ids=[work.id], root=root)
+    assert [r.path for r in file_refs_of(parse("bibtex", text)[0])] == [expected]
+    assert [m[1] for m in result.missing] == ["b.pdf"]
 
 
 # ── 两张后缀表必须对得上 ──────────────────────────────────────────────────

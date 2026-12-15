@@ -16,6 +16,7 @@ import pytest
 from app.shell.deps import ai_llm_transport as ai_llm_transport_dependency
 from app.shell.deps import blob_store as blob_store_dependency
 from app.shell.deps import db as db_dependency
+from app.shell.testing import import_text
 from domain.attachments import create_attachment
 from domain.pdf_chunks import list_chunks_for_work
 from features.annotating import get_work_note
@@ -32,16 +33,11 @@ def _register(client, *, username, email):
 
 
 def _import_sample(client, *, title="A Sample Paper", abstract=None) -> int:
-    lib_response = client.get("/library")
-    library_url = str(lib_response.url).replace("http://testserver", "")
     raw_text = f"TY  - JOUR\nTI  - {title}\nPY  - 2020///\n"
     if abstract:
         raw_text += f"AB  - {abstract}\n"
     raw_text += "ER  -\n"
-    r = client.post(f"{library_url}import", data={"format": "ris", "raw_text": raw_text})
-    match = re.search(r"work_id=(\d+)", r.text)
-    assert match is not None, r.text
-    return int(match.group(1))
+    return import_text(client, raw_text)[0]
 
 
 def _library_url(client) -> str:

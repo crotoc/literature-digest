@@ -59,6 +59,7 @@ __all__ = [
     "keywords_of",
     "with_file_refs",
     "with_keywords",
+    "with_note_item",
 ]
 
 SUPPORTED_FORMATS = frozenset({"ris", "bibtex", "csljson"})
@@ -274,6 +275,13 @@ def with_keywords(record: Record, names: Sequence[str], fmt: str) -> Record:
     if fmt != "ris":
         names = [" ".join(re.sub(r"[,;]", " ", n).split()) for n in names]
     return replace(record, extra={**record.extra, key: encode(names)})
+
+
+def with_note_item(record: Record, text: str | None) -> Record:
+    """用户单独写的笔记，BibTeX 里写成 `annote`——Zotero 会把它导成一条笔记（`note` 则进「其他」栏）。"""
+    if not text or not text.strip():
+        return record
+    return replace(record, extra={**record.extra, "annote": latex.from_text(text.strip())})
 
 
 #: 占位名 → 一句人话。**顺序就是设置页上列出来的顺序**，所以按"最常用的在前"排。

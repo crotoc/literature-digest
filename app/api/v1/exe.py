@@ -1341,7 +1341,7 @@ def _run_export(ctx: Ctx, p: ExportParams) -> Any:
         if p.attachments:
             payload = export_with_attachments_zip(
                 ctx.session, library_id=resolved.id, work_ids=work_ids,
-                format=p.format, blob_store=ctx.blob_store, include_notes=p.notes,
+                format=p.format, blob_store=ctx.blob_store, include_notes=p.notes, include_tags=True,
             )
             return Response(
                 content=payload, media_type="application/zip",
@@ -1349,7 +1349,7 @@ def _run_export(ctx: Ctx, p: ExportParams) -> Any:
             )
         text = export_bibliography(
             ctx.session, library_id=resolved.id, work_ids=work_ids,
-            format=p.format, include_notes=p.notes,
+            format=p.format, include_notes=p.notes, include_tags=True,
         )
     return Response(
         content=text, media_type=FORMAT_CONTENT_TYPES[p.format],

@@ -37,7 +37,9 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
 
 from app.pages.activity.attention import attention_sections
+from app.shell import library_export, library_import
 from app.shell.deps import current_account, db
+from app.shell.liburl import library_path
 from app.worker.attachment_job import (
     JOB_KIND_ATTACHMENT_CHECK,
     JOB_KIND_ATTACHMENT_MIGRATE,
@@ -47,9 +49,11 @@ from app.worker.attachment_job import (
 )
 from app.worker.backup_job import JOB_KIND_LOCAL_BACKUP, JOB_KIND_REMOTE_BACKUP
 from app.worker.intent_pipeline import JOB_KIND_RUN_INTENT
-from app.worker.library_import_job import JOB_KIND_IMPORT_ANALYSE, JOB_KIND_LIBRARY_IMPORT
+from app.worker.library_export_job import JOB_KIND_ZOTERO_EXPORT
+from app.worker.library_import_job import JOB_KIND_IMPORT_ANALYSE, JOB_KIND_LIBRARY_IMPORT, active_tokens
 from domain.accounts import AccountDTO
 from domain.jobs import JobDTO, list_active_jobs
+from domain.libraries import list_libraries_for_account
 from features.ai_enrichment import JOB_KIND_BULK_ASSESS, JOB_KIND_BULK_TAG
 from features.fulltext import JOB_KIND_BULK_FULLTEXT, JOB_KIND_FULLTEXT, JOB_KIND_PROXY_TEST
 from features.metadata_lookup import JOB_KIND_BULK_REFRESH_METADATA
@@ -80,6 +84,7 @@ JOB_KIND_LABELS = {
     JOB_KIND_RUN_INTENT: "去发现",
     JOB_KIND_IMPORT_ANALYSE: "分析导入文件",
     JOB_KIND_LIBRARY_IMPORT: "导入文献",
+    JOB_KIND_ZOTERO_EXPORT: "导出到 Zotero",
     JOB_KIND_LOCAL_BACKUP: "生成备份",
     JOB_KIND_REMOTE_BACKUP: "备份到网盘",
     JOB_KIND_ATTACHMENT_SYNC: "附件传到网盘",
@@ -177,6 +182,23 @@ def progress_text(jobs: tuple[JobDTO, ...] | list[JobDTO]) -> str:
     return "后台正在跑：" + " · ".join(parts)
 
 
+def import_links(session, account_id: int, jobs) -> list[dict]:
+    """导航栏上关于导入的链接：在跑的（点回进度页）和还没看过结果的。"""
+    links = [
+        {"token": job.payload.get("token"), "library_id": job.library_id, "text": "查看导入进度"}
+        for job in jobs if job.kind in (JOB_KIND_IMPORT_ANALYSE, JOB_KIND_LIBRARY_IMPORT)]
+    running = {link["token"] for link in links}
+    exports = [{**n, "what": "export"} for n in library_export.notices(account_id)]
+    links = list({link["token"]: link for link in links}.values())
+    links += [n for n in library_import.notices(account_id, active=active_tokens(session, account_id))
+              if n["token"] not in running]
+    links += exports
+    mine = {lib.id: lib for lib in list_libraries_for_account(session, account_id)} if links else {}
+    return [{"what": "import", **link,
+             "url": f"{library_path(mine[link['library_id']])}?{link.get('what', 'import')}={link['token']}"}
+            for link in links if link["library_id"] in mine]
+
+
 def split_by_who_is_waiting(
     jobs: tuple[JobDTO, ...] | list[JobDTO],
 ) -> tuple[list[JobDTO], list[JobDTO]]:
@@ -237,6 +259,7 @@ def activity_route(
                 ],
             },
             "attention": attention,
+            "imports": import_links(session, account.id, running),
             # ★ 一个指纹盖住两边。`blocked` 那些也要进来：一条卡住的任务被解开
             #   （或者耐心用完被钉成失败）时指纹会变，调度器于是知道还值得再看一眼。
             "fingerprint": ";".join(

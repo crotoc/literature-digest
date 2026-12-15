@@ -8,6 +8,7 @@ import httpx
 
 from app.shell.deps import ai_llm_transport as ai_llm_transport_dependency
 from app.shell.deps import metadata_lookup_transport as metadata_lookup_transport_dependency
+from app.shell.testing import import_text
 
 PASSWORD = "correct-horse-battery-staple"
 
@@ -16,17 +17,6 @@ TI  - A Sample Paper
 PY  - 2020///
 ER  -
 """
-
-
-def _import_url(client) -> str:
-    """`POST {这个库}/import` 的地址。
-
-    2026-10-27 导入从 `/import` 搬到了文库底下（`/l/<slug>-<id>/import`）：
-    导到哪个库由 **URL** 回答，不再有 `library_id` 表单字段。`/library` 会
-    303 到 `/l/<slug>-<id>/`（带尾斜杠），所以直接接上 `import`。
-    """
-    response = client.get("/library")
-    return str(response.url).replace("http://testserver", "") + "import"
 
 
 def _register(client, *, username, email):
@@ -42,18 +32,12 @@ def _library_id_from_url(url) -> int:
 
 
 def _import_sample(client) -> int:
-    r = client.post(_import_url(client), data={"format": "ris", "raw_text": SAMPLE_RIS})
-    match = re.search(r"work_id=(\d+)", r.text)
-    assert match is not None, r.text
-    return int(match.group(1))
+    return import_text(client, SAMPLE_RIS)[0]
 
 
 def _import_with_title(client, *, title, year) -> int:
     raw_text = f"TY  - JOUR\nTI  - {title}\nPY  - {year}///\nER  -\n"
-    r = client.post(_import_url(client), data={"format": "ris", "raw_text": raw_text})
-    match = re.search(r"work_id=(\d+)", r.text)
-    assert match is not None, r.text
-    return int(match.group(1))
+    return import_text(client, raw_text)[0]
 
 
 def _add_tag(client, library_url, work_id, name) -> int:
@@ -267,10 +251,7 @@ def _crossref_transport(status_code: int = 200, *, container_title: str = "Natur
 
 def _import_with_doi(client, *, title: str, doi: str) -> int:
     raw_text = f"TY  - JOUR\nTI  - {title}\nPY  - 2021///\nDO  - {doi}\nER  -\n"
-    r = client.post(_import_url(client), data={"format": "ris", "raw_text": raw_text})
-    match = re.search(r"work_id=(\d+)", r.text)
-    assert match is not None, r.text
-    return int(match.group(1))
+    return import_text(client, raw_text)[0]
 
 
 def test_refresh_metadata_fills_missing_fields_from_crossref(client):
@@ -330,7 +311,7 @@ def test_export_with_attachments_returns_zip_with_bibliography_and_file(client):
     with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
         names = archive.namelist()
         assert "bibliography.ris" in names
-        assert any(name.startswith("attachments/") for name in names)
+        assert any(name.startswith("files/") for name in names)
         assert "A Sample Paper" in archive.read("bibliography.ris").decode("utf-8")
 
 
@@ -1539,7 +1520,7 @@ def test_turning_the_page_keeps_the_filters(client):
     raw_text = "".join(
         f"TY  - JOUR\nTI  - Paged W{i}\nPY  - 2020///\nER  -\n\n" for i in range(55)
     )
-    client.post(_import_url(client), data={"format": "ris", "raw_text": raw_text})
+    import_text(client, raw_text)
     library_url = str(client.get("/library").url)
 
     html = client.get(f"{library_url}?view=all&query=Paged").text

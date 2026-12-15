@@ -1,0 +1,126 @@
+{#- ＋Add 的导入弹框。行为全在 static/import.js；这里只有结构。
+    一次只露一个 `data-step`：pick（选来源）→ upload → wait → preview → progress。 -#}
+<dialog class="import-dialog" id="import-dialog" data-base="/l/{{ slug_and_id }}/imports"
+        data-max-mb="{{ import_max_file_mb }}" aria-labelledby="import-title">
+  <div class="import-head">
+    <h3 id="import-title" class="m-0">导入文献</h3>
+    <button type="button" class="btn-close" data-act="close" aria-label="关闭"></button>
+  </div>
+  <div class="alert alert-danger" data-slot="error" role="alert" hidden></div>
+
+  <form data-step="pick">
+    <div class="import-sources" role="radiogroup" aria-label="导入什么">
+      <label><input type="radio" name="mode" value="simple" checked>
+        <span><strong>书目文件或文本</strong><small>.bib / .ris / .json，只有文献信息</small></span></label>
+      <label><input type="radio" name="mode" value="export">
+        <span><strong>Zotero 导出，带了附件</strong><small>导出时勾了 Export Files</small></span></label>
+      <label><input type="radio" name="mode" value="apart">
+        <span><strong>Zotero 导出，附件分开放</strong><small>.bib 加上附件所在的位置</small></span></label>
+    </div>
+
+    <div data-mode="simple">
+      <label class="form-label">书目文件
+        <input class="form-control" type="file" name="bib" multiple accept=".bib,.bibtex,.ris,.json"></label>
+      <details class="import-paste"><summary>或者粘一段文本</summary>
+        <select name="format" class="form-select form-select-sm my-1" aria-label="文本格式">
+          <option value="bibtex">BibTeX</option><option value="ris">RIS</option><option value="csljson">CSL-JSON</option>
+        </select>
+        <textarea name="text" class="form-control" rows="5" aria-label="书目文本"></textarea>
+      </details>
+    </div>
+
+    <div data-mode="export" hidden>
+      <p class="form-text mt-0">在 Zotero 里：文件 → 导出文献库，格式选 <strong>BibTeX</strong>，勾上 <strong>Export Files</strong>。
+        会得到一个文件夹，里面有 .bib 和 files。</p>
+      <label class="form-label">选那个文件夹
+        <input class="form-control" type="file" name="exportdir" webkitdirectory></label>
+      <label class="form-label">或者打好的 zip
+        <input class="form-control" type="file" name="zip" accept=".zip"></label>
+    </div>
+
+    <div data-mode="apart" hidden>
+      <p class="form-text mt-0">在 Zotero 里：文件 → 导出文献库，格式选 <strong>BibTeX</strong>，<strong>不勾</strong> Export Files。</p>
+      <label class="form-label">.bib 文件
+        <input class="form-control" type="file" name="apartbib" accept=".bib,.bibtex"></label>
+      <label class="form-label">附件在哪里
+        <select class="form-select" name="files">
+          <option value="zotero_webdav">Zotero 同步用的 WebDAV（服务器直接取，不用上传）</option>
+          <option value="local">这台电脑上的文件夹</option>
+          <option value="none">先不要附件，只导文献信息</option>
+        </select></label>
+      <div data-files="zotero_webdav">
+        {% if import_webdav_targets %}
+        <label class="form-label">连接
+          <select class="form-select" name="target_id">
+            {% for t in import_webdav_targets %}<option value="{{ t.id }}">{{ t.name }}（{{ t.url }}）</option>{% endfor %}
+            <option value="">填另一个地址…</option>
+          </select></label>
+        {% endif %}
+        <div data-webdav-manual {% if import_webdav_targets %}hidden{% endif %}>
+          <label class="form-label">WebDAV 地址（和 Zotero 设置 → 同步 → 文件同步里填的一样）
+            <input class="form-control" name="url" type="url" placeholder="https://" autocomplete="off"></label>
+          <div class="import-two">
+            <label class="form-label">用户名 <input class="form-control" name="username" autocomplete="off"></label>
+            <label class="form-label">密码 <input class="form-control" name="password" type="password" autocomplete="new-password"></label>
+          </div>
+        </div>
+        <label class="form-label">文件夹
+          <input class="form-control" name="davfolder" value="zotero" autocomplete="off"></label>
+        <p class="form-text mt-0">只读取，不会改动 Zotero 的文件。Zotero 里要先同步完，最近加的附件才在上面。</p>
+      </div>
+      <div data-files="local" hidden>
+        <label class="form-label">附件所在的文件夹（Zotero 数据目录里的 storage，或者你自己放附件的文件夹）
+          <input class="form-control" type="file" name="filesdir" webkitdirectory></label>
+        <p class="form-text mt-0">先只比对文件名单，只上传配得上的。</p>
+      </div>
+    </div>
+
+    <label class="form-check"><input class="form-check-input" type="checkbox" name="keywords" checked>
+      <span class="form-check-label">把关键词变成标签</span></label>
+    <label class="form-check"><input class="form-check-input" type="checkbox" name="usefolder">
+      <span class="form-check-label">放进一个新文件夹，方便检查</span></label>
+    <input class="form-control" name="folder" aria-label="文件夹名字" hidden>
+    <div class="import-actions"><button class="btn btn-primary" type="submit">下一步：预览</button></div>
+
+    <section data-slot="recent" hidden><h4>最近的导入</h4><ul></ul></section>
+  </form>
+
+  <div data-step="upload" hidden>
+    <p data-slot="upload-text" role="status"></p>
+    <progress max="100" value="0" data-slot="upload-bar"></progress>
+    <p class="form-text">正在从你的电脑上传，传完之前别关这个页面。断了可以再选同一个文件夹接着传。</p>
+  </div>
+
+  <div data-step="wait" hidden>
+    <p role="status">正在分析：读取书目、配对附件、检查重复…</p>
+    <progress></progress>
+    <p class="form-text">可以关掉这个框，分析好了导航栏会提醒。</p>
+  </div>
+
+  <div data-step="preview" hidden>
+    <p class="form-text mt-0">还没有写入任何东西。</p>
+    <dl class="import-facts" data-slot="facts"></dl>
+    <div data-slot="preview-notes"></div>
+    <label class="form-check" data-slot="names" hidden><input class="form-check-input" type="checkbox" name="accept_names">
+      <span class="form-check-label"></span></label>
+    <div data-slot="preview-lists"></div>
+    <label class="form-label" data-slot="refolder" hidden>页面刷新过，请再选一次附件所在的文件夹
+      <input class="form-control" type="file" webkitdirectory></label>
+    <div class="import-actions">
+      <button type="button" class="btn btn-link" data-act="discard">不导了</button>
+      <button type="button" class="btn btn-primary" data-act="start">开始导入</button>
+    </div>
+  </div>
+
+  <div data-step="progress" hidden>
+    <p data-slot="state" role="status"></p>
+    <progress max="100" value="0" data-slot="bar"></progress>
+    <dl class="import-facts" data-slot="counts"></dl>
+    <div data-slot="problems"></div>
+    <div class="import-actions">
+      <button type="button" class="btn btn-link" data-act="cancel">取消导入</button>
+      <button type="button" class="btn btn-outline-primary" data-act="resume"></button>
+      <button type="button" class="btn btn-primary" data-act="close" data-slot="close-label">收起，后台继续</button>
+    </div>
+  </div>
+</dialog>

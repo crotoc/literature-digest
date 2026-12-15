@@ -5,6 +5,8 @@
 
 import re
 
+from app.shell.testing import import_text
+
 PASSWORD = "correct-horse-battery-staple"
 PAGE_SIZE = 50
 
@@ -26,8 +28,7 @@ def _import_many(client, library_url, count, *, prefix="Scroll"):
         f"DO  - 10.1000/{prefix.lower()}{i:03d}\nER  - \n\n"
         for i in range(count)
     )
-    response = client.post(f"{library_url}import", data={"format": "ris", "raw_text": ris})
-    assert response.status_code in (200, 303), response.status_code
+    assert len(import_text(client, ris)) == count
 
 
 def _card_titles(html: str) -> list[str]:

@@ -1077,9 +1077,18 @@ def main() -> int:
         # 库由 URL 回答。所以先拿到库地址，再往它底下 POST。
         lib = client.get(BASE + "/library", follow_redirects=True)
         library_url = str(lib.url).replace(BASE, "")
-        client.post(BASE + library_url + "import", data={"format": "ris", "raw_text":
-            "TY  - JOUR\nTI  - Smoke Settings Paper\nAU  - Smoke, Test\nPY  - 2024///\nER  -\n"},
-            follow_redirects=True)
+        # 导入走后台任务：分析 → 确认 → 入库，所以 worker 得在跑
+        imports = BASE + library_url + "imports"
+        one = f"{imports}/{client.post(imports).json()['token']}"
+        client.post(one + "/analyse", json={"source": "none", "format": "ris", "text":
+            "TY  - JOUR\nTI  - Smoke Settings Paper\nAU  - Smoke, Test\nPY  - 2024///\nER  -\n"})
+        for wanted in ("ready", "done"):
+            for _ in range(60):
+                if client.get(one).json()["state"] == wanted:
+                    break
+                time.sleep(0.5)
+            if wanted == "ready":
+                client.post(one + "/start", json={})
         lib = client.get(BASE + library_url, follow_redirects=True)
         work_ids = re.findall(r'class="work-select[^"]*"[^>]*value="(\d+)"', lib.text)
         if check("导进来一条文献", bool(work_ids)):

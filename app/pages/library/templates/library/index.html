@@ -44,69 +44,9 @@
   {% endfor %}
 
   <div class="library-toolbar-row">
-    {#- ＋Add——导入。2026-10-27 从一张单独的页面搬进这个弹层（用户：「导入的
-        单独页面不要了,放到文献库页面的+号里面,popup」）。
-
-        表单本体是**平级的隐藏 <form>**（下面那个 #import-form），面板里的控件
-        靠 `form="import-form"` 跨 DOM 关联——和文件夹▾ 新建那条同一个理由：
-        面板里别的控件都靠 `form="batch-form"` 关联，嵌套 <form> 会把它们吃掉。
-        而且这个表单要 `multipart/form-data`，挂不到 batch-form 上。
-
-        提交走 `__importSubmit`（XHR），结果直接渲染在面板里，不跳页。 -#}
-    <details class="dropdown-toolbar import-dropdown" id="import-dropdown"
-             ontoggle="__onImportToggle(this)">
-      <summary class="btn btn-sm btn-icon"
-               title="Add：导入新文献（.ris / .bib / .json，或 bib + 附件的 zip）">＋ Add</summary>
-      <div class="dropdown-panel card p-2 import-panel">
-        <div id="import-form-body">
-          <label class="form-label d-block mb-1">选文件或压缩包（可多选）</label>
-          <input type="file" name="files" class="form-control form-control-sm mb-1" multiple
-                 accept="{{ import_accept }}" form="import-form">
-          <small class="muted d-block mb-2">
-            格式按后缀自动判断（{{ import_accept }}），不用在下面再挑一次。
-            <strong>.zip 也行</strong>：Zotero 里选 BibTeX、勾上「Export Files」，
-            把整个导出文件夹打成包，附件会按 <code>file=</code> 字段挂到对应
-            文献上（包上限 {{ import_max_archive_mb }} MB，单个书目文件
-            {{ import_max_source_mb }} MB）。
-          </small>
-
-          {#- `checked` 写死在这儿就是「默认开」的**唯一住处**。后端那个字段的
-              默认值必须是空串：复选框没勾上时浏览器什么都不发，给默认值 True
-              的话这个框根本关不掉（见 routes_import.py 的 POST 签名）。 -#}
-          <label class="form-check mb-2">
-            <input type="checkbox" class="form-check-input" name="apply_keywords" value="1"
-                   checked form="import-form">
-            <span class="form-check-label">把关键词变成标签</span>
-          </label>
-
-          {#- 粘文本收进一个 <details>：文件是主路径（Zotero 导出的就是文件），
-              粘贴是偶尔用一次的旁路，摊开摆着只会让这个面板看上去很重。 -#}
-          <details class="import-paste">
-            <summary>或者粘一段文本</summary>
-            <label class="form-label d-block mt-1 mb-1">这段文本的格式</label>
-            <select name="format" class="form-select form-select-sm mb-1" form="import-form">
-              {% for f in import_formats %}<option value="{{ f }}">{{ f }}</option>{% endfor %}
-            </select>
-            <textarea name="raw_text" class="form-control form-control-sm" rows="4"
-                      placeholder="RIS / BibTeX / CSL-JSON…" form="import-form"></textarea>
-          </details>
-
-          <button type="submit" class="btn btn-sm btn-primary d-block mt-2"
-                  form="import-form">开始导入</button>
-        </div>
-
-        {#- 进度。★ 只有**上传**那一段是真进度，见 `__importSubmit` 里的说明。 -#}
-        <div id="import-progress" hidden>
-          <div class="import-progress-track"><div class="import-progress-fill"></div></div>
-          <p class="muted mb-0" id="import-progress-label">正在上传…</p>
-        </div>
-
-        <div id="import-result"></div>
-      </div>
-    </details>
-    <form method="post" id="import-form" hidden enctype="multipart/form-data"
-          action="/l/{{ slug_and_id }}/import"
-          onsubmit="return __importSubmit(this)"></form>
+    {#- ＋Add——导入。弹框在 `_import_dialog.html`，行为在 static/import.js。 -#}
+    <button type="button" class="btn btn-sm btn-icon" id="import-open"
+            title="导入文献：.bib / .ris / .json，或整个 Zotero 文献库">＋ Add</button>
 
     {#- 待处理栈（用户：「可以在文献页设置一个图标显示有需要我人工介入的问题
         …类似于我需要处理的栈，我点击出现popup，然后我处理」）。
@@ -296,6 +236,9 @@
       <button type="button" class="btn btn-sm batch-needs-single" id="toolbar-edit-btn"
               onclick="__openSingleEdit()" disabled title="选中且仅选中 1 篇才能编辑">编辑</button>
 
+      <button type="button" class="btn btn-sm" id="export-open"
+              title="整个文献库或选中的文献，连附件、标签、笔记一起导成 Zotero 能直接导入的格式">导出到 Zotero</button>
+
       <details class="dropdown-toolbar batch-needs-selection">
         <summary class="btn btn-sm">引用</summary>
         <div class="dropdown-panel card p-2">
@@ -304,9 +247,6 @@
             <option value="bibtex">BibTeX</option>
             <option value="csljson">CSL-JSON</option>
           </select>
-          <label class="export-with-attachments d-block mb-1">
-            <input type="checkbox" name="with_attachments" value="true" form="batch-form"> 含附件
-          </label>
           <button type="submit" formaction="/l/{{ slug_and_id }}/export-selection" form="batch-form"
                   class="btn btn-sm btn-outline-secondary batch-needs-selection d-block mb-1">导出选中/筛选结果</button>
           {#- ★ 这三个按钮**真的往剪贴板里写**（`__copyCitations`）。
@@ -448,7 +388,7 @@
           <button type="submit" name="action" value="purge" form="batch-form"
                   class="btn btn-sm btn-outline-danger batch-needs-selection d-block mb-1">批量彻底删除</button>
         {% endif %}
-        <span class="muted d-block mb-1" style="font-size:0.85rem;">Download ZIP 已被"含附件打包 ZIP"覆盖（见上面"引用▾"的导出）</span>
+        <span class="muted d-block mb-1" style="font-size:0.85rem;">带附件打包：工具栏「导出到 Zotero」</span>
         {% if library_page.items and view == "all" %}
           {# 批量复制：和卡片 ⋯ 菜单里的「复制一份」走同一个
              `features/organizing.duplicate_one_work`，所以复制范围（带标签和
@@ -468,6 +408,8 @@
      滑出来，内容是 `library/_chat_panel.html` 那份 `?panel=1` 片段，和独立
      聊天页（`chat.html`）同一份模板。没有 JS 时 `data-chat-trigger` 的链接
      就是普通链接，整页跳到独立页——这个抽屉整个不会被用到。 #}
+  {% include "library/_import_dialog.html" %}
+  {% include "library/_export_dialog.html" %}
   <div id="chat-drawer-backdrop" class="chat-drawer-backdrop" hidden></div>
   <aside id="chat-drawer" class="chat-drawer" hidden aria-hidden="true">
     {# 拉左边缘调宽度——鼠标/触摸拖这根线，宽度记到 localStorage，下次打开
@@ -478,6 +420,8 @@
   </aside>
 {% endblock %}
 {% block body_end %}
+  <script src="/static/import.js?v={{ static_version('import.js') }}" defer></script>
+  <script src="/static/export.js?v={{ static_version('export.js') }}" defer></script>
   <script>
     // ★ 这一行必须在 `base.html` 末尾那段调度器之前跑到（`body_end` 这个 block
     //   就在它上面）。`/activity` 拿它去问「这个库里有几对待确认的重复」——
@@ -643,82 +587,6 @@
         panel.appendChild(det);
       });
     };
-
-    // ── 导入（工具栏 ＋Add 弹层） ────────────────────────────────────────
-    var __importDidImport = false;
-
-    function __importEl(id) { return document.getElementById(id); }
-
-    function __importSetProgress(pct, text) {
-      var fill = document.querySelector('#import-progress .import-progress-fill');
-      if (fill) { fill.style.width = pct + '%'; }
-      var label = __importEl('import-progress-label');
-      if (label) { label.textContent = text; }
-    }
-
-    function __importSubmit(form) {
-      var body = __importEl('import-form-body');
-      var progress = __importEl('import-progress');
-      var out = __importEl('import-result');
-      var data = new FormData(form);   // 跨 DOM 关联的控件也在里面（form= 属性）
-
-      out.innerHTML = '';
-      body.hidden = true;
-      progress.hidden = false;
-      __importSetProgress(0, '正在上传…');
-
-      var xhr = new XMLHttpRequest();
-      xhr.open('POST', form.action, true);
-
-      // ★ 只有上传这一段有**真**进度。服务端那段（解析 + 入库 + 附件落盘）是
-      //   同步跑在同一个请求里的，而 `app/shell/deps.db` 整个请求结束才 commit
-      //   一次，所以另开一条请求轮询不到任何中间值——硬做一个百分比出来就是
-      //   编的。对一个几十上百 MB 的 Zotero 包来说上传恰好就是最慢那一段，
-      //   所以这个真进度是有用的；之后那一段只说"在做什么"，不说"做了几成"。
-      xhr.upload.onprogress = function (evt) {
-        if (!evt.lengthComputable) { return; }
-        var pct = Math.round((evt.loaded / evt.total) * 100);
-        __importSetProgress(pct, '正在上传… ' + pct + '%');
-      };
-      xhr.upload.onload = function () {
-        __importSetProgress(100, '上传完了，正在解析并入库…');
-      };
-
-      xhr.onload = function () {
-        progress.hidden = true;
-        body.hidden = false;
-        var type = xhr.getResponseHeader('content-type') || '';
-        if (type.indexOf('text/html') >= 0) {
-          // 200（成功/部分成功）和 422（全军覆没）回的都是那个片段。
-          out.innerHTML = xhr.responseText;
-          if (xhr.status === 200) { __importDidImport = true; }
-        } else {
-          // 401/404 回的是 JSON（`{"detail": "…"}`）——登录页的 HTML 绝不能
-          // 原样塞进这个面板里（§33.6）。
-          var msg = '导入没成功';
-          try { msg = JSON.parse(xhr.responseText).detail || msg; } catch (e) { /* 原样 */ }
-          out.innerHTML = '<div class="alert alert-danger mb-0"></div>';
-          out.firstChild.textContent = msg;
-        }
-      };
-      xhr.onerror = function () {
-        progress.hidden = true;
-        body.hidden = false;
-        // 不知道服务端到底做了没有，所以不编一句"失败了"——让用户自己看。
-        out.innerHTML = '<div class="alert alert-danger mb-0"></div>';
-        out.firstChild.textContent = '没拿到结果，关掉这个面板刷新一下看看导进去没有';
-      };
-      xhr.send(data);
-      return false;   // 永远不让浏览器自己提交（那会跳页）
-    }
-
-    // 结果留在面板里给用户读完，**关掉面板的那一下**才刷新列表——不然刚导完
-    // 就 reload，用户还没看见"附件 2/3 和原因"就没了。整页刷一次（而不是换
-    // 列表片段）是刻意的：这一下**一次导入只发生一次**，和 AI 点评跑完那次
-    // reload 同一条权衡（§35.1）。
-    function __onImportToggle(details) {
-      if (!details.open && __importDidImport) { location.reload(); }
-    }
 
     function __setSelectionMode(mode) {
       var el = document.getElementById('batch-selection-mode');
@@ -1597,12 +1465,14 @@
     //    卡片了**（见上 `__pollFulltextStates`），不需要整页刷。所以只在"这一波里
     //    有非取全文的 kind"时才 reload——纯取全文跑完就**不刷**，不白闪、不丢滚动
     //    位置（用户 2026-11-09）。base.html 的横幅探针会把这一波的 kind 列表传进来。
-    var __FT_SELF_RENDERING = { fulltext: 1, fulltext_batch: 1 };
+    // 导出和「分析导入文件」不改文献，也不用刷。
+    var __FT_SELF_RENDERING = { fulltext: 1, fulltext_batch: 1, zotero_export: 1, library_import_analyse: 1 };
     window.__onBackgroundWorkDone = function (kinds) {
       kinds = kinds || [];
       // 不知道跑的是什么（空列表）就照旧刷，别漏掉该刷的（保守兜底）。
       var needsReload = !kinds.length || kinds.some(function (k) { return !__FT_SELF_RENDERING[k]; });
-      if (needsReload) { window.location.reload(); }
+      // 导入弹框开着就别刷：报告还没看完。关掉弹框时它自己会刷。
+      if (needsReload && !document.querySelector('dialog[open]')) { window.location.reload(); }
     };
 
     function __afterListSwap() {

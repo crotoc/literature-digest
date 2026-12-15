@@ -148,10 +148,8 @@ def list_drafts(account_id: int) -> list[Draft]:
     return sorted(found, key=lambda d: d.meta.get("created_at", ""), reverse=True)
 
 
-def discard(account_id: int, token: str) -> None:
-    draft = get_draft(account_id, token)
-    if draft.meta.get("state") in (ANALYSING, RUNNING):
-        raise LibraryImportError("正在跑，先取消再删除")
+def remove(draft: Draft) -> None:
+    """连上传的文件带报告一起删。在跑的由调用方先拦住（它知道队列里还有没有任务）。"""
     shutil.rmtree(draft.path, ignore_errors=True)
 
 
@@ -718,4 +716,22 @@ def status(draft: Draft, *, active: bool, detail: bool = True) -> dict:
             [entry["title"], reason] for entry in report.values()
             for reason in ([entry["reason"]] if entry.get("reason") else [])
             + [f"{f['path']}：{f['reason']}" for f in entry["files"] if not f["ok"]]][:2000]
+    return out
+
+
+_NOTICES = {
+    READY: "导入分析好了，等你确认", PAUSED: "导入停下来了", DONE: "导入完成，查看报告", ERROR: "导入文件有问题",
+}
+
+
+def notices(account_id: int, *, active: set[str]) -> list[dict]:
+    """导航栏上要提醒的：分析好了等确认、停下来了、完成了还没看报告的。每次轮询都会问，所以只读 meta。"""
+    out = []
+    for draft in list_drafts(account_id):
+        meta = draft.meta
+        state = meta.get("state")
+        if state in (ANALYSING, RUNNING) and draft.token not in active:
+            state = PAUSED
+        if state in _NOTICES and not draft.flag("seen"):
+            out.append({"token": draft.token, "library_id": meta["library_id"], "text": _NOTICES[state]})
     return out

@@ -10,6 +10,7 @@ from app.shell.deps import log_file as log_file_dependency
 from app.shell.deps import (
     metadata_lookup_transport as metadata_lookup_transport_dependency,
 )
+from app.shell.testing import import_text
 from domain.accounts import verify_password
 from domain.ai_tag_templates import list_templates as list_tag_templates
 from domain.jobs import claim_next_job
@@ -26,17 +27,6 @@ PANE_END = "// 别处的链接和老书签"
 def _tab(client, tab, query=""):
     """设置页一次只渲染一个 tab。"""
     return client.get(f"/settings?tab={tab}{query}").text
-
-
-def _import_url(client) -> str:
-    """`POST {这个库}/import` 的地址。
-
-    2026-10-27 导入从 `/import` 搬到了文库底下（`/l/<slug>-<id>/import`）：
-    导到哪个库由 **URL** 回答，不再有 `library_id` 表单字段。`/library` 会
-    303 到 `/l/<slug>-<id>/`（带尾斜杠），所以直接接上 `import`。
-    """
-    response = client.get("/library")
-    return str(response.url).replace("http://testserver", "") + "import"
 
 
 def _register(client, *, username, email):
@@ -911,13 +901,7 @@ def test_upsert_then_delete_intent_schedule(client):
 
 
 def _import_one(client, *, title="Tag Pool Paper") -> int:
-    response = client.post(
-        _import_url(client),
-        data={"format": "ris", "raw_text": f"TY  - JOUR\nTI  - {title}\nPY  - 2023///\nER  -\n"},
-    )
-    match = re.search(r"work_id=(\d+)", response.text)
-    assert match is not None, response.text
-    return int(match.group(1))
+    return import_text(client, f"TY  - JOUR\nTI  - {title}\nPY  - 2023///\nER  -\n")[0]
 
 
 def _library_url(client) -> str:

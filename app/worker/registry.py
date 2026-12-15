@@ -48,6 +48,7 @@ from app.worker.backup_job import (
     run_remote_backup_job,
 )
 from app.worker.intent_pipeline import JOB_KIND_RUN_INTENT, RUN_INTENT_TRANSITIONS, run_intent_pipeline_job
+from app.worker.library_export_job import EXPORT_TRANSITIONS, JOB_KIND_ZOTERO_EXPORT, run_export_job
 from app.worker.library_import_job import (
     IMPORT_TRANSITIONS,
     JOB_KIND_IMPORT_ANALYSE,
@@ -264,6 +265,12 @@ _TABLE: tuple[Handler, ...] = (
         transitions=IMPORT_TRANSITIONS,
         # 一段约两分钟，但段内最后一个附件可能很大、网盘可能很慢
         timeout_seconds=1800,
+    ),
+    Handler(
+        kind=JOB_KIND_ZOTERO_EXPORT,
+        run=run_export_job,
+        transitions=EXPORT_TRANSITIONS,
+        timeout_seconds=3600,                  # 附件不在服务器上的要先从网盘取回
     ),
     Handler(
         kind=JOB_KIND_LOCAL_BACKUP,

@@ -18,18 +18,24 @@ from __future__ import annotations
 
 import io
 import os
-from dataclasses import replace
+import re
+import zipfile
+from dataclasses import dataclass, replace
+from typing import BinaryIO
 
-from caps.archive import entry, next_entry_name, write_zip_to
-from caps.bibformats import FileRef, Record, naming_values, serialize, with_file_refs
+from caps.archive import entry, write_zip_to
+from caps.bibformats import FileRef, Record, serialize, with_file_refs, with_keywords, with_note_item
 from caps.citation import generate_bibtex_key, latex_cite, list_styles, render_citation
-from caps.template import ON_MISSING_EMPTY, render_bracket, tidy_separators
 from domain.attachments import list_attachments_for_work
+from domain.notes import list_notes_for_works
 from domain.settings import resolve_setting, set_account_setting
+from domain.tags import list_tags_for_work
 from domain.works import WorkDTO, get_work, list_identifiers, list_works
 
 DEFAULT_CITATION_STYLE = "apa"
-DEFAULT_FILENAME_TEMPLATE = "[firstauthor:1]_[year]_[title:60]"
+
+_UNSAFE_IN_ZIP = re.compile(r'[\x00-\x1f<>:"|?*\\/{}]')
+_NO_BRACES = str.maketrans("{}", "  ")
 
 SETTINGS_MODULE = "exporting"
 STYLE_SETTING_KEY = "default_citation_style"
@@ -105,7 +111,7 @@ def _with_citekeys(records: list[Record]) -> list[Record]:
 
 
 def export_bibliography(
-    db, *, library_id: int, work_ids, format: str, include_notes: bool = True
+    db, *, library_id: int, work_ids, format: str, include_notes: bool = True, include_tags: bool = False
 ) -> str:
     """把给定的条目导出成一份纯参考文献文本（RIS/BibTeX/CSL-JSON 之一），
     不含附件。
@@ -114,11 +120,18 @@ def export_bibliography(
     `N1`）。这一项是给公开分享页用的：那边有一个"一起分享笔记"开关，关着
     的时候页面上不显示笔记，导出文件里当然也不能有——用户在编辑表单里能
     往这一栏打字，它不是纯粹的书目字段。
-    （用户**自己写的**笔记在 `domain/notes` 另一张表上，本模块从来不碰。）
+    （用户**自己写的**笔记在 `domain/notes` 另一张表上，只有导出到 Zotero 时才带。）
+    `include_tags` 默认关，也是为了分享页：标签是库主人自己的整理，不随分享出去。
     """
-    works = list_works(db, library_id=library_id, work_ids=list(work_ids))
-    records = [_work_to_record(db, work, include_notes=include_notes) for work in works]
-    return serialize(format, _with_citekeys(records))
+    pairs = _bundle_records(db, library_id=library_id, work_ids=work_ids, format=format, include_notes=include_notes,
+                            include_tags=include_tags, work_notes=False)
+    return serialize(format, [record for _, record in pairs])
+
+
+def _entry_name(filename: str) -> str:
+    """附件**当前的文件名**，只换掉进不了压缩包的字符；花括号会弄坏 BibTeX，也换掉。"""
+    stem, ext = os.path.splitext(_UNSAFE_IN_ZIP.sub(" ", filename))
+    return (" ".join(stem.split()).strip(" .") or "attachment") + ext.strip()
 
 
 def export_with_attachments_zip(
@@ -128,67 +141,129 @@ def export_with_attachments_zip(
     work_ids,
     format: str,
     blob_store,
-    filename_template: str = DEFAULT_FILENAME_TEMPLATE,
     include_notes: bool = True,
+    include_tags: bool = False,
 ) -> bytes:
-    """同上，但把每条条目的附件一起打进一个 ZIP：根目录一份参考文献文件 +
-    `attachments/` 下按 `filename_template` 命名的各个附件原文件（后缀保留
-    原始文件名的后缀）。
+    """同上，但把附件一起打进一个 ZIP。整包在内存里，只给少量文献用（分享页、API）；
+    整库导出用 `write_zotero_zip`。
 
-    ★ 2026-10-26：书目文件里会**写上每个附件在包里的相对路径**（BibTeX 的
-    `file=`、RIS 的 `L1`，由 `caps/bibformats.with_file_refs` 按格式决定），
-    所以这个包**导回来还是这个样子**——附件会自动挂回对应的文献上
-    （`app/pages/importing` 那条 zip 路径）。原来那条裁剪「`caps/bibformats`
-    目前没有对应的字段约定」作废了：约定现在有了。
-
-    CSL-JSON 不写（它没有这个约定，见 `_FILE_FIELD_FOR_FORMAT` 的说明），
-    所以 CSL-JSON 的包导回来只有元数据，附件会被报成"没有被任何一条记录
-    引用"——那是实话，不是 bug。
-
-    ★ 顺序上有一处要紧的事：**必须先定下所有附件在包里的最终名字，再序列化
-    书目文本**。`next_entry_name` 在撞名时会改名（`a.pdf` → `a (2).pdf`），
-    而写进 `file=` 的必须是改名**之后**那个——否则路径指向一个包里不存在的
-    条目，导回来附件就配不上，而**没有任何一步会报错**。所以这里拿
-    `caps/archive` 自己那个函数逐个定名字（不是自己再实现一遍净化+去重），
-    最后 `write_zip_to` 用 `on_duplicate="raise"`：名字已经是唯一的，真要是
-    它还能撞上，说明两边不一致，宁可当场炸。
+    书目文件里写着每个附件在包里的相对路径（BibTeX 的 `file=`、RIS 的 `L1`），所以这个包能再导
+    回来。CSL-JSON 没有这个约定，附件只是放在包里。附件名就是当前的文件名（2026-12-15 改：原来
+    按另一套固定格式重新起名）。
     """
-    works = list_works(db, library_id=library_id, work_ids=list(work_ids))
-    records = [_work_to_record(db, work, include_notes=include_notes) for work in works]
-
-    used: set[str] = set()
-    bib_name = next_entry_name(f"bibliography.{FORMAT_EXTENSIONS[format]}", used)
-
-    attachment_entries = []
-    records_with_files: list[Record] = []
-    # 一篇文献算一次名字（原来是每个附件各算一次，同一篇的结果必然一样）。
-    # 占位的词表来自 `caps/bibformats.naming_values`，和上传改名用的是同一份
-    # ——它原来在这里和 `features/uploading` 各有一份逐字相同的拷贝。
-    for work, record in zip(works, records, strict=True):
-        rendered = tidy_separators(
-            render_bracket(filename_template, naming_values(record), on_missing=ON_MISSING_EMPTY)
-        )
-        refs: list[FileRef] = []
-        for attachment in list_attachments_for_work(db, work.id):
-            # 整条渲染结果为空（模板里的占位一个都取不到值）时退回用原始
-            # 文件名：不然这个附件在 ZIP 里会叫 `.pdf`，解出来认不出是什么。
-            ext = os.path.splitext(attachment.filename)[1]
-            name = f"{rendered}{ext}" if rendered else attachment.filename
-            final = next_entry_name(f"attachments/{name}", used, on_duplicate="rename")
-            attachment_entries.append(entry(final, blob_store.open(attachment.digest)))
-            # `title` 用**原始文件名**而不是改过名的那个：导回去时它是附件
-            # 的显示名，用户认得的是自己当初上传那个名字。
-            refs.append(
-                FileRef(title=attachment.filename, path=final, media_type=attachment.content_type or "")
-            )
-        records_with_files.append(with_file_refs(record, refs, format))
-
-    bibliography_text = serialize(format, records_with_files)
-    entries = [entry(bib_name, bibliography_text.encode("utf-8")), *attachment_entries]
-
     buffer = io.BytesIO()
-    write_zip_to(buffer, entries, on_duplicate="raise")
+    _write_bundle(
+        db, buffer, library_id=library_id, work_ids=work_ids, format=format, include_notes=include_notes,
+        include_tags=include_tags, work_notes=False, open_file=lambda a: blob_store.open(a.digest))
     return buffer.getvalue()
+
+
+# ── 导出成 Zotero 能导入的格式 ──────────────────────────────────────────────
+
+class FileUnavailable(Exception):
+    """`open_file` 取不到这个附件时抛，消息给用户看：跳过它、记进结果，不让整个导出失败。"""
+
+
+@dataclass(frozen=True)
+class ZoteroExport:
+    works: int
+    files: int
+    #: `(文献标题, 附件名, 为什么没带上)`
+    missing: tuple[tuple[str, str, str], ...]
+
+
+def _bundle_records(db, *, library_id: int, work_ids, format: str, include_notes: bool, include_tags: bool,
+                    work_notes: bool) -> list[tuple[WorkDTO, Record]]:
+    works = list_works(db, library_id=library_id, work_ids=list(work_ids))
+    notes = list_notes_for_works(db, [w.id for w in works]) if work_notes else {}
+    out = []
+    for work, record in zip(
+        works, _with_citekeys([_work_to_record(db, w, include_notes=include_notes) for w in works]), strict=True
+    ):
+        if include_tags:
+            record = with_keywords(record, [t.name for t in list_tags_for_work(db, work.id)], format)
+        if work.id in notes:
+            record = with_note_item(record, notes[work.id].content)
+        out.append((work, record))
+    return out
+
+
+def _write_bundle(
+    db, destination: BinaryIO, *, library_id: int, work_ids, format: str, include_notes: bool, include_tags: bool,
+    work_notes: bool, open_file, on_progress=lambda done, total: None,
+) -> ZoteroExport:
+    pairs = _bundle_records(db, library_id=library_id, work_ids=work_ids, format=format, include_notes=include_notes,
+                            include_tags=include_tags, work_notes=work_notes)
+    records: list[Record] = []
+    missing: list[tuple[str, str, str]] = []
+    files = 0
+
+    def entries():
+        nonlocal files
+        for done, (work, record) in enumerate(pairs):
+            on_progress(done, len(pairs))
+            refs = []
+            for attachment in list_attachments_for_work(db, work.id):
+                try:
+                    stream = open_file(attachment)
+                except (FileUnavailable, KeyError, OSError) as exc:
+                    missing.append((work.title or "（无标题）", attachment.filename, str(exc) or "取不到文件"))
+                    continue
+                # 每个附件一个编号文件夹（Zotero 自己也这么放）：两篇文献的附件同名时不用改名
+                path = f"files/{attachment.id}/{_entry_name(attachment.filename)}"
+                with stream:
+                    yield entry(path, stream)
+                files += 1
+                refs.append(FileRef(title=attachment.filename, path=path, media_type=attachment.content_type or ""))
+            records.append(with_file_refs(record, refs, format))
+        # 书目文件最后写：到这里才知道哪些附件真的进了包，`file=` 不会指向不存在的文件
+        yield entry(f"bibliography.{FORMAT_EXTENSIONS[format]}", serialize(format, records).encode("utf-8"))
+
+    # PDF 本来就是压缩过的，再压一遍只是费时间
+    write_zip_to(destination, entries(), compression=zipfile.ZIP_STORED)
+    on_progress(len(pairs), len(pairs))
+    return ZoteroExport(works=len(pairs), files=files, missing=tuple(missing))
+
+
+def write_zotero_zip(
+    db, destination: BinaryIO, *, library_id: int, work_ids, open_file, on_progress=lambda done, total: None,
+) -> ZoteroExport:
+    """整库打包：`bibliography.bib` + `files/<编号>/<当前文件名>`，边读边写，内存不随体积增长。
+
+    `open_file(attachment)` 给出字节流，取不到就抛 `FileUnavailable`。
+    """
+    return _write_bundle(
+        db, destination, library_id=library_id, work_ids=work_ids, format="bibtex", include_notes=True,
+        include_tags=True, work_notes=True, open_file=open_file, on_progress=on_progress)
+
+
+def local_path(root: str, relative: str) -> str:
+    """用户电脑上的路径：看他填的文件夹是 Windows 写法还是 Mac/Linux 写法。"""
+    root = root.strip()
+    separator = "\\" if "\\" in root or re.match(r"^[A-Za-z]:", root) else "/"
+    return root.rstrip("/\\") + separator + relative.replace("/", separator)
+
+
+def zotero_pointers(db, *, library_id: int, work_ids, root: str) -> tuple[str, ZoteroExport]:
+    """只有书目：`file=` 指向用户电脑上同步下来的网盘文件夹（`root` + 附件在网盘里的现有路径）。"""
+    records, missing, files = [], [], 0
+    pairs = _bundle_records(db, library_id=library_id, work_ids=work_ids, format="bibtex", include_notes=True,
+                            include_tags=True, work_notes=True)
+    for work, record in pairs:
+        refs = []
+        for attachment in list_attachments_for_work(db, work.id):
+            title = work.title or "（无标题）"
+            if not attachment.remote_path:
+                missing.append((title, attachment.filename, "还没传到网盘"))
+            elif "{" in attachment.remote_path or "}" in attachment.remote_path:
+                missing.append((title, attachment.filename, "文件名里有花括号，BibTeX 写不了"))
+            else:
+                refs.append(FileRef(title=attachment.filename.translate(_NO_BRACES),
+                                    path=local_path(root, attachment.remote_path),
+                                    media_type=attachment.content_type or ""))
+        files += len(refs)
+        records.append(with_file_refs(record, refs, "bibtex"))
+    return serialize("bibtex", records), ZoteroExport(works=len(pairs), files=files, missing=tuple(missing))
 
 
 def cite_record_text(db, *, work_id: int, format: str) -> str:

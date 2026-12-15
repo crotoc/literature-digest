@@ -8,6 +8,8 @@
 
 import re
 
+from app.shell.testing import import_text
+
 PASSWORD = "correct-horse-battery-staple"
 
 SAMPLE_RIS = """TY  - JOUR
@@ -17,17 +19,6 @@ PY  - 2021///
 AB  - 这是摘要。
 ER  -
 """
-
-
-def _import_url(client) -> str:
-    """`POST {这个库}/import` 的地址。
-
-    2026-10-27 导入从 `/import` 搬到了文库底下（`/l/<slug>-<id>/import`）：
-    导到哪个库由 **URL** 回答，不再有 `library_id` 表单字段。`/library` 会
-    303 到 `/l/<slug>-<id>/`（带尾斜杠），所以直接接上 `import`。
-    """
-    response = client.get("/library")
-    return str(response.url).replace("http://testserver", "") + "import"
 
 
 def _register(client, *, username, email):
@@ -42,10 +33,7 @@ def _library_url(client) -> str:
 
 
 def _import(client, raw_text=SAMPLE_RIS) -> int:
-    r = client.post(_import_url(client), data={"format": "ris", "raw_text": raw_text})
-    match = re.search(r"work_id=(\d+)", r.text)
-    assert match is not None, r.text
-    return int(match.group(1))
+    return import_text(client, raw_text)[0]
 
 
 def _mint(client, library_url, work_ids, **fields):
@@ -229,7 +217,7 @@ def test_the_zip_carries_the_bibliography_and_the_files(client):
     assert response.status_code == 200
     names = zipfile.ZipFile(io.BytesIO(response.content)).namelist()
     assert "bibliography.ris" in names
-    assert any(n.startswith("attachments/") for n in names)
+    assert any(n.startswith("files/") for n in names)
 
 
 def test_no_zip_when_the_files_toggle_is_off(client):

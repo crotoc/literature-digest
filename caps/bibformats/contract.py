@@ -30,6 +30,7 @@ from caps.bibformats.service import (
     serialize_ris,
     with_file_refs,
     with_keywords,
+    with_note_item,
 )
 
 __all__ = [
@@ -41,6 +42,7 @@ __all__ = [
     "keywords_of",
     "with_file_refs",
     "with_keywords",
+    "with_note_item",
     "naming_values",
     "ITEM_TYPES",
     "NAMING_KEY_HINTS",

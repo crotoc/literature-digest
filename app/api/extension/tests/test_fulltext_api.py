@@ -8,6 +8,7 @@
 
 import re
 
+from app.shell.testing import import_text
 from features.fulltext.service import PROXY_PROBE_HOST_PATTERN
 from infra.db import bind_test_tenant
 
@@ -35,9 +36,7 @@ def _api_token(client):
 def _import_one(client, *, title, year):
     library_url = str(client.get("/library").url).replace("http://testserver", "")
     raw = f"TY  - JOUR\nTI  - {title}\nPY  - {year}///\nER  -\n"
-    response = client.post(f"{library_url}import", data={"format": "ris", "raw_text": raw})
-    work_id = int(re.search(r"work_id=(\d+)", response.text).group(1))
-    return library_url, work_id
+    return library_url, import_text(client, raw)[0]
 
 
 def _attach_pdf(client, library_url, work_id, name):

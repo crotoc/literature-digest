@@ -7,13 +7,15 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Form, HTTPException
-from fastapi.responses import PlainTextResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse, Response
 
 from app.pages.library.guards import _require_library, _require_work_in_library
 from app.pages.library.state import ListState, _back_to_list_with_error, list_state
+from app.shell import library_export, storage_targets
 from app.shell.attachment_fetch import AttachmentUnavailable, ensure_works_local
 from app.shell.backups import default_paths
 from app.shell.deps import blob_store, current_account, db
+from app.worker.library_export_job import active_tokens, enqueue_export
 from caps.bibformats import SUPPORTED_FORMATS
 from domain.accounts import AccountDTO
 from domain.folders import FolderNotFound
@@ -33,6 +35,12 @@ from features.exporting import (
 from features.library_browse import resolve_selection
 
 router = APIRouter()
+
+
+def export_dialog_context(session, account_id: int) -> dict:
+    """「只带附件位置」那一栏要告诉用户：网盘里是哪个文件夹。"""
+    target = storage_targets.attachment_target(session, account_id)
+    return {"export_drive_folder": target.attachment_folder if target else "ScholarMind/files"}
 
 
 #: 格式表搬到了 `features/exporting`（那边也有一份一模一样的，而"RIS 文件的
@@ -73,7 +81,8 @@ def export_library_route(
         except AttachmentUnavailable as error:
             raise HTTPException(status_code=404, detail=f"导出失败：{error}") from None
         zip_body = export_with_attachments_zip(
-            session, library_id=library_id, work_ids=work_ids, format=format, blob_store=store
+            session, library_id=library_id, work_ids=work_ids, format=format, blob_store=store,
+            include_tags=True,
         )
         return Response(
             content=zip_body,
@@ -81,7 +90,8 @@ def export_library_route(
             headers={"Content-Disposition": 'attachment; filename="library.zip"'},
         )
 
-    body = export_bibliography(session, library_id=library_id, work_ids=work_ids, format=format)
+    body = export_bibliography(
+        session, library_id=library_id, work_ids=work_ids, format=format, include_tags=True)
 
     ext = _EXPORT_EXTENSIONS[format]
     return Response(
@@ -151,7 +161,8 @@ def export_selection_route(
         except AttachmentUnavailable as error:
             raise HTTPException(status_code=404, detail=f"导出失败：{error}") from None
         zip_body = export_with_attachments_zip(
-            session, library_id=library_id, work_ids=work_ids, format=format, blob_store=store
+            session, library_id=library_id, work_ids=work_ids, format=format, blob_store=store,
+            include_tags=True,
         )
         return Response(
             content=zip_body,
@@ -159,13 +170,94 @@ def export_selection_route(
             headers={"Content-Disposition": 'attachment; filename="selection.zip"'},
         )
 
-    body = export_bibliography(session, library_id=library_id, work_ids=work_ids, format=format)
+    body = export_bibliography(
+        session, library_id=library_id, work_ids=work_ids, format=format, include_tags=True)
     ext = _EXPORT_EXTENSIONS[format]
     return Response(
         content=body,
         media_type=_EXPORT_CONTENT_TYPES[format],
         headers={"Content-Disposition": f'attachment; filename="selection.{ext}"'},
     )
+
+
+# ── 导出到 Zotero：后台生成，好了下载 ────────────────────────────────────────
+
+def _zotero_export(token: str, slug_and_id: str, account, session) -> library_export.Draft:
+    if account is None:
+        raise HTTPException(status_code=401, detail="登录已失效，请刷新页面重新登录")
+    library_id = _require_library(session, account.id, slug_and_id)
+    try:
+        export = library_export.get(account.id, token)
+    except library_export.LibraryExportError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+    if export.meta["library_id"] != library_id:
+        raise HTTPException(status_code=404, detail="这份导出不属于这个文库")
+    return export
+
+
+@router.post("/l/{slug_and_id}/zotero-exports")
+def start_zotero_export(
+    slug_and_id: str,
+    scope: str = Form("library"),
+    mode: str = Form(library_export.ZIP),
+    root: str = Form(""),
+    work_ids: list[int] = Form([]),
+    selection_mode: str = Form("explicit"),
+    state: ListState = Depends(list_state),
+    account: AccountDTO | None = Depends(current_account),
+    session=Depends(db),
+):
+    if account is None:
+        raise HTTPException(status_code=401, detail="登录已失效，请刷新页面重新登录")
+    library_id = _require_library(session, account.id, slug_and_id)
+    if scope == "library":
+        chosen = list_work_ids(session, library_id=library_id)
+    elif selection_mode == "all_filtered":
+        try:
+            chosen = resolve_selection(session, library_id=library_id, mode="all_filtered", **state.scope)
+        except (ValueError, TagNotFound, FolderNotFound) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+    else:
+        # 混进来的别的库的 id 由 `list_works` 按 library_id 滤掉
+        chosen = work_ids
+    try:
+        export = library_export.create(account.id, library_id, work_ids=list(chosen), mode=mode, root=root)
+    except library_export.LibraryExportError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    enqueue_export(session, account.id, export)
+    return library_export.status(export, active=True)
+
+
+@router.get("/l/{slug_and_id}/zotero-exports")
+def list_zotero_exports(
+    slug_and_id: str, account: AccountDTO | None = Depends(current_account), session=Depends(db),
+):
+    """最近的导出。打开弹框就会问一次，所以顺手记成「看过了」。"""
+    if account is None:
+        raise HTTPException(status_code=401, detail="登录已失效，请刷新页面重新登录")
+    library_id = _require_library(session, account.id, slug_and_id)
+    active = active_tokens(session, account.id)
+    out = []
+    for export in library_export.recent(account.id):
+        if export.meta["library_id"] != library_id:
+            continue
+        status = library_export.status(export, active=export.token in active)
+        if status["state"] != library_export.QUEUED:
+            (export.path / "seen").touch()
+        out.append(status)
+    return out
+
+
+@router.get("/l/{slug_and_id}/zotero-exports/{token}/download")
+def download_zotero_export(
+    slug_and_id: str, token: str, account: AccountDTO | None = Depends(current_account), session=Depends(db),
+):
+    export = _zotero_export(token, slug_and_id, account, session)
+    try:
+        path, filename = library_export.result_file(export)
+    except library_export.LibraryExportError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+    return FileResponse(path, media_type="application/octet-stream", filename=filename)
 
 
 @router.get("/l/{slug_and_id}/works/{work_id}/cite")

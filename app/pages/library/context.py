@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from fastapi import HTTPException
 
+from app.pages.library.routes_export import export_dialog_context
 from app.pages.library.routes_import import import_panel_context
 from app.shell.liburl import library_path
 from app.shell.tagcolors import TAG_COLOR_LABELS, TAG_COLOR_PALETTE, tag_color_class
@@ -335,10 +336,9 @@ def _build_library_context(
         # 从 `slug_and_id` 的尾号反解也能拿到，但那是在模板里做字符串切割——
         # 这个值本来就在手上。
         "library_id": library_id,
-        # 工具栏 ＋Add 弹层要的那几个常量（认得哪些后缀、包的上限）。它们和
-        # 导入的实现同住 `routes_import.py`，这里只是拌进来——在这儿再抄一份
-        # 的话，改上限时只会改一边。
-        **import_panel_context(),
+        # ＋Add 导入弹框要的上限和 WebDAV 连接，和导入的实现同住 `routes_import.py`
+        **import_panel_context(session, account.id),
+        **export_dialog_context(session, account.id),
         "library_page": library_page,
         "ai_sections_by_work_id": ai_sections_by_work_id,
         "ai_template_count": ai_template_count,
