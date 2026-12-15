@@ -5,7 +5,9 @@
   var base = dialog.dataset.base;
   var form = dialog.querySelector('[data-step=pick]');
   var f = form.elements;
-  var CHUNK = 5 * 1048576;          // 每块够小，慢网速下也不会撞反向代理的请求超时
+  // 每个请求都这么小：Cloudflare 免费版单次请求最大 100 MB，反向代理还有 60 秒超时。和备份恢复同一个数。
+  var CHUNK = 5 * 1048576;
+  var PARALLEL = 4;                 // 几千个小 PDF 一个个传太慢；同一个文件的各段仍然按顺序
   var token = null;                 // 正在看的这一次
   var localFiles = {};              // 相对路径 → File：开始导入时才传
   var uploading = false, imported = false, timer = null, lastState = null;
@@ -62,8 +64,9 @@
         failures = 0;
       } catch (e) {
         if (e.status === 409) { sent = e.received; continue; }
-        if (!e.offline && e.status < 500) { throw e; }
-        if (++failures > 5) { throw e; }
+        // 断网、5xx、超时（408）、被限流（429）都等一等再试；别的 4xx 重试也没用
+        if (!e.offline && e.status < 500 && e.status !== 408 && e.status !== 429) { throw e; }
+        if (++failures > 8) { throw e; }
         await new Promise(function (r) { setTimeout(r, failures * 1000); });
       }
       onBytes(sent);
@@ -71,21 +74,31 @@
   }
   /* jobs = [{slot, file, received}] */
   async function sendAll(jobs, what) {
-    var total = 0, done = 0;
-    jobs.forEach(function (j) { total += j.file.size; });
-    function draw(now) {
+    var total = 0, sentOf = [], next = 0, broken = null;
+    jobs.forEach(function (j, i) { total += j.file.size; sentOf[i] = j.received || 0; });
+    function draw() {
+      var now = sentOf.reduce(function (a, b) { return a + b; }, 0);
       $('upload-bar').value = total ? now * 100 / total : 100;
       $('upload-text').textContent = '正在上传' + what + '：' + mb(now) + ' / ' + mb(total);
     }
     uploading = true;
     show('upload');
-    draw(0);
+    draw();
     try {
-      for (var i = 0; i < jobs.length; i++) {
-        await send(jobs[i].slot, jobs[i].file, jobs[i].received || 0, function (sent) { draw(done + sent); });
-        done += jobs[i].file.size;
-        draw(done);
-      }
+      var lane = async function () {
+        while (next < jobs.length && !broken) {
+          var i = next++;
+          try {
+            await send(jobs[i].slot, jobs[i].file, sentOf[i], (function (k) {
+              return function (sent) { sentOf[k] = sent; draw(); };
+            })(i));
+          } catch (e) { broken = broken || e; }
+        }
+      };
+      var lanes = [];
+      for (var n = 0; n < PARALLEL; n++) { lanes.push(lane()); }
+      await Promise.all(lanes);
+      if (broken) { throw broken; }
     } finally { uploading = false; }
   }
   window.addEventListener('beforeunload', function (event) { if (uploading) { event.preventDefault(); } });

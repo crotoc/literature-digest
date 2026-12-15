@@ -3,6 +3,7 @@
 import io
 import json
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -206,6 +207,22 @@ def test_cancel_keeps_what_is_in_and_can_continue(env):
     assert not more and status["state"] == li.CANCELLED and status["can_resume"]
     li.resume(env.account, draft.token)
     assert env.run(draft)[1]["progress"]["created"] == 2
+
+
+def test_the_same_chunk_sent_twice_at_once_lands_once(env):
+    """代理超时后浏览器会重发，而第一次其实收到了：两份同时到也只能接上一份。"""
+    draft = li.create_draft(env.account, env.library)
+    data = b"x" * 3_000_000
+
+    def send(_):
+        try:
+            return li.append_chunk(env.account, draft.token, "archive", 0, io.BytesIO(data))
+        except li.ChunkOutOfOrder as exc:
+            return exc.received
+
+    with ThreadPoolExecutor(8) as pool:
+        assert set(pool.map(send, range(8))) == {len(data)}
+    assert draft.size_of("archive") == len(data)
 
 
 def test_other_accounts_and_bad_names_are_refused(env):

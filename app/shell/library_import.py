@@ -16,8 +16,10 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import logging
+import os
 import re
 import shutil
 import tempfile
@@ -183,13 +185,15 @@ def append_chunk(account_id: int, token: str, slot: str, offset: int, source: Bi
     if draft.meta.get("state") not in ((DRAFT, READY) if slot.startswith("file-") else (DRAFT,)):
         raise LibraryImportError("这次导入已经开始，不能再传文件")
     target = draft.path / slot
-    received = draft.size_of(slot)
-    if offset != received:
-        raise ChunkOutOfOrder(received)
     limit = MAX_BIB_BYTES if slot.startswith("bib-") else MAX_FILE_BYTES if slot.startswith("file-") else None
     if free_bytes() < DISK_RESERVE:
         raise LibraryImportError("服务器磁盘空间不够了，先清理再导入")
     with target.open("ab") as out:
+        # 代理超时后浏览器会重发同一段，而前一次可能还在写：锁住再核对位置，不会接两遍
+        fcntl.flock(out, fcntl.LOCK_EX)
+        received = os.fstat(out.fileno()).st_size
+        if offset != received:
+            raise ChunkOutOfOrder(received)
         while chunk := source.read(1 << 20):
             received += len(chunk)
             if limit and received > limit:
