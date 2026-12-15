@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from urllib.parse import urlsplit
+
 from fastapi import APIRouter, Depends, Form, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
@@ -80,6 +82,7 @@ def _render(request: Request, session, account: AccountDTO, **extra) -> HTMLResp
                for t in targets if t.backend == storage_targets.BACKEND_ONEDRIVE}
     context = {
         **menu_context("drives"),
+        "redirect_ok": _redirect_uri(request) is not None,
         "targets": targets, "pending": pending, "onedrive_default": bool(settings().onedrive_client_id),
         "attachment_status": attachment_status, "busy": _is_busy(attachment_status),
         "attach_target": next((t for t in targets if t.attachments), None),
@@ -170,7 +173,8 @@ def update_drive_route(
                 note += "附件文件夹改了，旧位置的文件还没动，点下面的「搬到新位置」。"
             return {"message": f"「{target.name}」的设置已保存。{note}"}
         target = storage_targets.update_target(
-            session, account.id, target_id, password=password, secret_key=_key(), name=name, url=url, username=username, folder=folder,
+            session, account.id, target_id, password=password, secret_key=_key(), name=name, url=url,
+            username=username, folder=folder,
             attachment_folder=attachment_folder)
         note = ""
         if target.attachments and target.attachment_from:
@@ -193,6 +197,59 @@ def onedrive_start_route(
         return {"message": "已向微软要到登录码，按下面的步骤完成授权。"}
 
     return _act(request, session, account, start, slot=f"drive-{target_id}")
+
+
+def _redirect_uri(request: Request) -> str | None:
+    """跳转登录用的回调地址；条件不满足返回 None（页面就只给验证码方式）。
+    要求：配了 https 的对外网址，而且这次就是从这个网址打开的页面
+    （否则微软跳回来时，浏览器里没有这个网站的登录状态）。"""
+    base = (settings().public_base_url or "").rstrip("/")
+    if not base.startswith("https://") or urlsplit(base).netloc != request.headers.get("host", ""):
+        return None
+    return base + storage_targets.CALLBACK_PATH
+
+
+@router.post("/drives/{target_id}/onedrive/redirect")
+def onedrive_redirect_route(
+    request: Request, target_id: int,
+    account: AccountDTO | None = Depends(current_account), session=Depends(db),
+):
+    """跳转登录：存好一次性校验值，把浏览器送去微软登录页。"""
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+    uri = _redirect_uri(request)
+    try:
+        if uri is None:
+            raise storage_targets.StorageError("这个地址不能用跳转登录，请用验证码方式连接")
+        url = storage_targets.onedrive_redirect_start(session, account.id, target_id, uri, secret_key=_key())
+    except storage_targets.StorageError as exc:
+        session.rollback()
+        return _render(request, session, account, **_say(f"drive-{target_id}", "danger", str(exc)))
+    session.commit()
+    return RedirectResponse(url, status_code=303)
+
+
+@router.get("/drives/onedrive/callback", response_class=HTMLResponse)
+def onedrive_callback_route(
+    request: Request, code: str = "", state: str = "", error: str = "", error_description: str = "",
+    account: AccountDTO | None = Depends(current_account), session=Depends(db),
+):
+    """微软登录完跳回来的地方。成功回到网盘页；失败（含你在微软页面上点了拒绝）显示原因。"""
+    if account is None:
+        return RedirectResponse("/login", status_code=303)
+    if error:
+        reason = ("你在微软页面上拒绝了授权" if error == "access_denied"
+                  else f"微软返回了错误（{error}）{error_description[:150]}")
+        return _render(request, session, account, **_say("add", "danger", reason))
+    try:
+        target = storage_targets.onedrive_redirect_finish(
+            session, account.id, state=state, code=code, secret_key=_key())
+    except storage_targets.StorageError as exc:
+        session.commit()                       # 用过的 state 已作废，要存下来
+        return _render(request, session, account, **_say("add", "danger", str(exc)))
+    session.commit()
+    done = f"「{target.name}」已连接 OneDrive。"
+    return _render(request, session, account, **_say(f"drive-{target.id}", "info", done))
 
 
 @router.post("/drives/{target_id}/onedrive/poll")

@@ -128,7 +128,16 @@
         {% if t.attachments %}<span class="badge bg-azure-lt">附件存在这里</span>{% endif %}
         {% if t.backend != 'onedrive' %}<span class="small text-muted text-break">{{ t.url }}</span>{% endif %}
         <span class="ms-auto d-flex gap-1">
-          {% if t.backend == 'onedrive' %}<form method="post" action="/drives/{{ t.id }}/onedrive/start"><button class="btn btn-sm {{ 'btn-outline-secondary' if t.connected else 'btn-warning' }}" type="submit">{{ '重新连接' if t.connected else '连接 OneDrive' }}</button></form>{% endif %}
+          {% if t.backend == 'onedrive' %}
+            {% set label = '重新连接' if t.connected else '连接 OneDrive' %}
+            {% set cls = 'btn-outline-secondary' if t.connected else 'btn-warning' %}
+            {% if redirect_ok %}
+              <form method="post" action="/drives/{{ t.id }}/onedrive/redirect"><button class="btn btn-sm {{ cls }}" type="submit">{{ label }}</button></form>
+              <form method="post" action="/drives/{{ t.id }}/onedrive/start"><button class="btn btn-sm btn-link text-muted" type="submit" title="跳转登录用不了时，改用微软的「输入验证码」方式">用验证码连接</button></form>
+            {% else %}
+              <form method="post" action="/drives/{{ t.id }}/onedrive/start"><button class="btn btn-sm {{ cls }}" type="submit">{{ label }}</button></form>
+            {% endif %}
+          {% endif %}
           {% if t.connected %}<form method="post" action="/drives/{{ t.id }}/test"><button class="btn btn-sm btn-outline-secondary" type="submit">测试连接</button></form>{% endif %}
           <form method="post" action="/drives/{{ t.id }}/delete" onsubmit="return confirm('删除这个网盘的连接？网盘上的文件不会动，但附件的位置记录会失效，要先把附件改存到别处。');"><button class="btn btn-sm btn-outline-danger" type="submit">删除</button></form>
         </span>
@@ -143,7 +152,7 @@
           <div class="small mt-1" data-status>等待你在微软页面上完成…</div>
         </div>
       {% elif t.backend == 'onedrive' and not t.connected %}
-        <div class="alert alert-secondary mt-2 mb-0 small">还没有连接。点右上角的「连接 OneDrive」，按提示在微软页面上登录一次；之后会自动续期，不用再登录。</div>
+        <div class="alert alert-secondary mt-2 mb-0 small">还没有连接。点右上角的「连接 OneDrive」，在微软页面上登录并同意一次；之后会自动续期，不用再登录。</div>
       {% endif %}
       {% if t.last_message %}<div class="small {{ 'text-muted' if t.last_ok else 'text-danger' }} mt-1">{{ t.last_message }}{% if t.last_at %}（{{ t.last_at.strftime('%Y-%m-%d %H:%M') }} UTC）{% endif %}</div>{% endif %}
 

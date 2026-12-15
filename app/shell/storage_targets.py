@@ -594,7 +594,6 @@ def onedrive_poll(db: Session, account_id: int, target_id: int, *, secret_key: s
     """问微软一次。返回 `"pending"`（还没点完）或 `"connected"`（授权成功，已保存并测试过连接）。
     码过期、被拒绝、应用设置不对等抛 `StorageError`。"""
     from adapters.remote import ms_oauth
-    from adapters.remote.onedrive import OneDriveStore
     row = _own(db, account_id, target_id)
     transport = transport or transport_override
     data = _secret_data(db, target_id, secret_key=secret_key)
@@ -612,19 +611,78 @@ def onedrive_poll(db: Session, account_id: int, target_id: int, *, secret_key: s
         raise StorageError(str(exc)) from exc
     if isinstance(result, ms_oauth.Pending):
         return "pending"
+    _save_connected(db, account_id, target_id, row, data, result, secret_key=secret_key, transport=transport)
+    return "connected"
+
+
+def _save_connected(db, account_id, target_id, row, data, tokens, *, secret_key: str, transport) -> None:
+    """授权成功（设备码或跳转登录都一样）：存刷新令牌、标成已连接、马上真写一个小文件试一下。"""
+    from adapters.remote.onedrive import OneDriveStore
     data.pop("flow", None)
-    data["refresh_token"] = result.refresh_token
+    data.pop("auth", None)
+    data["refresh_token"] = tokens.refresh_token
     _save_secret_data(db, target_id, data, secret_key=secret_key)
     update_connection(db, target_id, config={**row.config, "connected": True})
     with _token_lock:
-        _access_tokens[(account_id, target_id)] = result
-    try:                                    # 授权成功后马上真写一个小文件试一下
-        probe(OneDriveStore(lambda force: result.access_token, transport=transport),
+        _access_tokens[(account_id, target_id)] = tokens
+    try:
+        probe(OneDriveStore(lambda force: tokens.access_token, transport=transport),
               (row.config or {}).get("folder", DEFAULT_FOLDER))
         record_check_result(db, target_id, ok=True, message="连接正常")
     except (StorageError, RemoteStoreError) as exc:
         record_check_result(db, target_id, ok=False, message=str(exc))
-    return "connected"
+
+
+AUTH_TTL_SECONDS = 900
+CALLBACK_PATH = "/drives/onedrive/callback"
+
+
+def onedrive_redirect_start(
+    db: Session, account_id: int, target_id: int, redirect_uri: str, *, secret_key: str,
+) -> str:
+    """跳转登录第一步：存下一次性的校验值（state）和 PKCE verifier（加密），返回要让浏览器去的微软地址。"""
+    from adapters.remote import ms_oauth
+    row = _own(db, account_id, target_id)
+    if row.config.get("backend") != BACKEND_ONEDRIVE:
+        raise StorageError("这个目标不是 OneDrive")
+    verifier, challenge = ms_oauth.new_pkce()
+    state = secrets.token_urlsafe(24)
+    data = _secret_data(db, target_id, secret_key=secret_key)
+    data["auth"] = {"state": state, "verifier": verifier, "redirect_uri": redirect_uri,
+                    "expires_at": time.time() + AUTH_TTL_SECONDS}
+    _save_secret_data(db, target_id, data, secret_key=secret_key)
+    return ms_oauth.authorize_url(effective_client_id(row.config), redirect_uri, state, challenge)
+
+
+def onedrive_redirect_finish(
+    db: Session, account_id: int, *, state: str, code: str, secret_key: str, transport=None,
+) -> Target:
+    """跳转登录最后一步（微软跳回来时）：按 state 找到是哪个网盘发起的，核对后拿 code 换令牌。
+    state 对不上、过期、不是自己的网盘一律拒绝，防止别人伪造回调。"""
+    from adapters.remote import ms_oauth
+    transport = transport or transport_override
+    if not state or not code:
+        raise StorageError("微软没有返回授权信息，请重新连接")
+    for row in list_connections(db, account_id=account_id, kind=KIND):
+        if row.config.get("backend") != BACKEND_ONEDRIVE:
+            continue
+        data = _secret_data(db, row.id, secret_key=secret_key)
+        auth = data.get("auth")
+        if not auth or not secrets.compare_digest(str(auth.get("state", "")), state):
+            continue
+        data.pop("auth", None)                                   # 一次性：不管成败，用过就作废
+        if time.time() >= auth["expires_at"]:
+            _save_secret_data(db, row.id, data, secret_key=secret_key)
+            raise StorageError("这次授权超过 15 分钟了，请重新点「连接 OneDrive」")
+        try:
+            tokens = ms_oauth.exchange_code(
+                effective_client_id(row.config), code, auth["redirect_uri"], auth["verifier"], transport=transport)
+        except RemoteStoreError as exc:
+            _save_secret_data(db, row.id, data, secret_key=secret_key)
+            raise StorageError(str(exc)) from exc
+        _save_connected(db, account_id, row.id, row, data, tokens, secret_key=secret_key, transport=transport)
+        return get_target(db, account_id, row.id)
+    raise StorageError("没有找到这次授权对应的网盘（页面可能放太久，或已经完成过），请重新点「连接 OneDrive」")
 
 
 def update_target(
@@ -634,7 +692,8 @@ def update_target(
     name: str | None = None, url: str | None = None, username: str | None = None, folder: str | None = None,
     attachment_folder: str | None = None,
 ) -> Target:
-    """改连接信息；给了 `tiers` 才同时把备份内容/频率/份数设成这个网盘单独的；None、空密码、空口令表示不动。换口令只影响之后的备份。
+    """改连接信息；给了 `tiers` 才同时把备份内容/频率/份数设成这个网盘单独的；
+    None、空密码、空口令表示不动。换口令只影响之后的备份。
     记录里存的是「文件夹/文件名」，改文件夹后旧备份仍找得到；换服务器则要旧文件也搬过去。"""
     row = _own(db, account_id, target_id)
     if tiers is not None:

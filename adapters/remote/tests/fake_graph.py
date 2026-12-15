@@ -190,6 +190,9 @@ class FakeMicrosoft:
         self.rotate = True                         # 每次续期换发新的刷新令牌
         self.revoked = False
         self.log: list[str] = []
+        self.codes: dict[str, str] = {"good-code": ""}   # 有效的授权码 → 它绑定的 PKCE challenge（"" = 不核对）
+        self.redirect_uris: set[str] = set()              # 应用里登记过的回调地址；空 = 都接受
+        self.last_form: dict[str, str] = {}
         self._n = itertools.count(2)
 
     def transport(self) -> httpx.MockTransport:
@@ -210,6 +213,15 @@ class FakeMicrosoft:
             return httpx.Response(200, json={
                 "device_code": "dev-code", "user_code": "ABCD-1234", "expires_in": 900, "interval": 5,
                 "verification_uri": "https://microsoft.com/devicelogin"})
+        self.last_form = form
+        if form["grant_type"] == "authorization_code":
+            if self.redirect_uris and form.get("redirect_uri") not in self.redirect_uris:
+                return httpx.Response(400, json={"error": "invalid_request", "error_description": "AADSTS50011 reply url"})
+            if form.get("code") not in self.codes or not form.get("code_verifier"):
+                return httpx.Response(400, json={"error": "invalid_grant", "error_description": "AADSTS70000"})
+            self.codes.pop(form["code"])
+            return httpx.Response(200, json={"access_token": self.graph.token, "refresh_token": "refresh-1",
+                                             "expires_in": 3600})
         if form["grant_type"].endswith("device_code"):
             if self.denied:
                 return httpx.Response(400, json={"error": "authorization_declined"})

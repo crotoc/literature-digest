@@ -5,13 +5,20 @@ https://microsoft.com/devicelogin 输入一个临时码、登录、点同意就�
 工作/学校账号（`common` 入口）。应用是「公共客户端」，没有密钥；刷新令牌就是长期凭据，调用方要加密保存，
 并且**每次续期微软可能给一个新的刷新令牌，要存新的**。
 
+另外支持「跳转登录」（授权码 + PKCE）：点按钮跳到微软登录页，同意后微软带着一次性的 `code` 跳回本站的回调地址，
+省掉输码。它要求本站有 https 的公网地址，并且这个回调地址在微软应用里登记过；没条件时仍用设备码。
+
 不 import domain/features（lint 规则 2）。异常消息不含令牌。
 """
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import secrets
 import time
 from dataclasses import dataclass
+from urllib.parse import urlencode
 
 import httpx
 
@@ -137,3 +144,43 @@ def refresh_tokens(
     if response.status_code >= 500:
         raise RemoteUnavailable(f"微软登录服务暂时不可用（{response.status_code}）")
     raise RemoteStoreError(f"续期失败（{code}）{description}")
+
+
+# ── 跳转登录（授权码 + PKCE） ─────────────────────────────────────────
+
+def new_pkce() -> tuple[str, str]:
+    """(verifier, challenge)：verifier 只留在服务器，challenge 给微软；换令牌时微软核对两者对得上。"""
+    verifier = secrets.token_urlsafe(48)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    return verifier, challenge
+
+
+def authorize_url(client_id: str, redirect_uri: str, state: str, challenge: str) -> str:
+    query = urlencode({
+        "client_id": client_id, "response_type": "code", "redirect_uri": redirect_uri, "response_mode": "query",
+        "scope": SCOPE, "state": state, "code_challenge": challenge, "code_challenge_method": "S256",
+        "prompt": "select_account"})
+    return f"{AUTHORITY}/authorize?{query}"
+
+
+def exchange_code(
+    client_id: str, code: str, redirect_uri: str, verifier: str, *, transport: httpx.BaseTransport | None = None,
+) -> Tokens:
+    now = time.time()
+    response = _post(f"{AUTHORITY}/token", {
+        "client_id": client_id, "grant_type": "authorization_code", "code": code,
+        "redirect_uri": redirect_uri, "code_verifier": verifier, "scope": SCOPE}, transport)
+    if response.status_code == 200:
+        return _tokens(response.json(), now)
+    error, description = _error(response)
+    if "AADSTS50059" in description or "AADSTS50194" in description or "AADSTS70011" in description:
+        raise RemoteStoreError(f"{_SINGLE_TENANT_HINT}（{error}）")
+    if "AADSTS50011" in description or "AADSTS500113" in description:
+        raise RemoteStoreError(
+            f"微软应用里没有登记这个回调地址：{redirect_uri}。到 Entra 管理中心 → 应用注册 → 身份验证，"
+            "在「移动和桌面应用程序」下添加它；也可以改用验证码方式连接")
+    if error == "invalid_grant":
+        raise RemoteAuthError("这次授权已失效（可能页面停太久，或重复提交了），请重新连接")
+    if response.status_code >= 500:
+        raise RemoteUnavailable(f"微软登录服务暂时不可用（{response.status_code}）")
+    raise RemoteStoreError(f"登录失败（{error}）{description}")

@@ -252,7 +252,8 @@ def enable_target_route(
 
     def toggle():
         target = storage_targets.set_backup_enabled(session, account.id, target_id, bool(on))
-        return {"message": f"「{target.name}」{'会备份到这里了' if target.backup else '不再备份到这里（网盘上已有的备份不动）'}。"}
+        said = "会备份到这里了" if target.backup else "不再备份到这里（网盘上已有的备份不动）"
+        return {"message": f"「{target.name}」{said}。"}
 
     return _target_action(request, session, account, toggle)
 

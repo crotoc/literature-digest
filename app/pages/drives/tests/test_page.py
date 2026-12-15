@@ -278,3 +278,77 @@ def test_a_plain_page_load_has_no_leftover_message_anywhere(client, drive):
     client.post("/drives/1/test")
     page = client.get("/drives").text
     assert "ld-feedback" not in page.split("<script>")[0]
+
+
+# ── OneDrive 跳转登录（授权码 + PKCE） ───────────────────────────────────
+
+SITE = "https://site.example"
+
+
+@pytest.fixture()
+def https_site(monkeypatch):
+    """站点配了 https 对外网址，并且浏览器就是从这个地址访问的。"""
+    from infra.config import settings
+    monkeypatch.setattr(settings(), "public_base_url", SITE)
+
+
+def _state_of(location):
+    from urllib.parse import parse_qs, urlsplit
+    return {k: v[0] for k, v in parse_qs(urlsplit(location).query).items()}
+
+
+def test_redirect_button_only_appears_on_the_configured_https_address(client, microsoft, https_site):
+    _register(client, "alice")
+    _add_onedrive(client)
+    assert "/onedrive/redirect" not in client.get("/drives").text                # 测试客户端的 host 不是 site.example
+    page = client.get("/drives", headers={"host": "site.example"}).text
+    assert "/drives/1/onedrive/redirect" in page and "用验证码连接" in page and "/drives/1/onedrive/start" in page
+
+
+def test_redirect_login_round_trip_connects_the_drive(client, microsoft, https_site):
+    _register(client, "alice")
+    _add_onedrive(client)
+    go = client.post("/drives/1/onedrive/redirect", headers={"host": "site.example"}, follow_redirects=False)
+    assert go.status_code == 303 and "login.microsoftonline.com" in go.headers["location"]
+    query = _state_of(go.headers["location"])
+    assert query["redirect_uri"] == SITE + "/drives/onedrive/callback" and query["code_challenge_method"] == "S256"
+    back = client.get("/drives/onedrive/callback", params={"code": "good-code", "state": query["state"]})
+    assert "已连接 OneDrive" in back.text and "未连接" not in back.text
+    assert _target(client).connected is True
+    assert microsoft.last_form["code_verifier"] and microsoft.last_form["redirect_uri"] == SITE + "/drives/onedrive/callback"
+    # state 一次性：同一个回调再来一次不行
+    again = client.get("/drives/onedrive/callback", params={"code": "good-code", "state": query["state"]})
+    assert "没有找到这次授权" in again.text
+
+
+def test_callback_rejects_a_forged_or_missing_state(client, microsoft, https_site):
+    _register(client, "alice")
+    _add_onedrive(client)
+    client.post("/drives/1/onedrive/redirect", headers={"host": "site.example"}, follow_redirects=False)
+    assert "没有找到这次授权" in client.get("/drives/onedrive/callback", params={"code": "good-code", "state": "forged"}).text
+    assert "没有返回授权信息" in client.get("/drives/onedrive/callback", params={"code": "good-code"}).text
+    assert _target(client).connected is False
+
+
+def test_callback_shows_a_refusal_and_unregistered_address_clearly(client, microsoft, https_site):
+    _register(client, "alice")
+    _add_onedrive(client)
+    denied = client.get("/drives/onedrive/callback", params={"error": "access_denied", "state": "x"})
+    assert "拒绝了授权" in denied.text
+    microsoft.redirect_uris = {"https://other.example/cb"}
+    go = client.post("/drives/1/onedrive/redirect", headers={"host": "site.example"}, follow_redirects=False)
+    state = _state_of(go.headers["location"])["state"]
+    wrong = client.get("/drives/onedrive/callback", params={"code": "good-code", "state": state})
+    assert "没有登记这个回调地址" in wrong.text and _target(client).connected is False
+
+
+def test_redirect_login_is_refused_on_an_address_it_cannot_serve(client, microsoft, https_site):
+    _register(client, "alice")
+    _add_onedrive(client)
+    refused = client.post("/drives/1/onedrive/redirect", follow_redirects=False)       # host 不对
+    assert refused.status_code == 200 and "不能用跳转登录" in refused.text
+
+
+def test_callback_needs_login(client, microsoft):
+    assert client.get("/drives/onedrive/callback", params={"code": "c", "state": "s"},
+                      follow_redirects=False).status_code in (303, 401)
