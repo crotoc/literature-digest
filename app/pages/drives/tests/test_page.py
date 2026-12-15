@@ -312,7 +312,10 @@ def test_redirect_login_round_trip_connects_the_drive(client, microsoft, https_s
     assert go.status_code == 303 and "login.microsoftonline.com" in go.headers["location"]
     query = _state_of(go.headers["location"])
     assert query["redirect_uri"] == SITE + "/drives/onedrive/callback" and query["code_challenge_method"] == "S256"
-    back = client.get("/drives/onedrive/callback", params={"code": "good-code", "state": query["state"]})
+    raw = client.get("/drives/onedrive/callback", params={"code": "good-code", "state": query["state"]},
+                     follow_redirects=False)
+    assert raw.status_code == 303 and raw.headers["location"] == "/drives?connected=1"     # 地址栏里不留授权码
+    back = client.get(raw.headers["location"])
     assert "已连接 OneDrive" in back.text and "未连接" not in back.text
     assert _target(client).connected is True
     assert microsoft.last_form["code_verifier"] and microsoft.last_form["redirect_uri"] == SITE + "/drives/onedrive/callback"

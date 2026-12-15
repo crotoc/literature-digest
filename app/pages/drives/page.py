@@ -118,9 +118,20 @@ def _act(request: Request, session, account: AccountDTO, action, slot: str | Non
 
 
 @router.get("/drives", response_class=HTMLResponse)
-def drives_page(request: Request, account: AccountDTO | None = Depends(current_account), session=Depends(db)):
+def drives_page(
+    request: Request, connected: int = 0,
+    account: AccountDTO | None = Depends(current_account), session=Depends(db),
+):
     if account is None:
         return RedirectResponse("/login", status_code=303)
+    if connected:                              # 跳转登录成功后回到这里，地址栏里就不留一次性的授权码了
+        try:
+            target = storage_targets.get_target(session, account.id, connected)
+        except storage_targets.StorageError:
+            target = None
+        if target is not None and target.connected:
+            return _render(request, session, account, **_say(f"drive-{target.id}", "info",
+                                                             f"「{target.name}」已连接 OneDrive。"))
     return _render(request, session, account)
 
 
@@ -248,8 +259,7 @@ def onedrive_callback_route(
         session.commit()                       # 用过的 state 已作废，要存下来
         return _render(request, session, account, **_say("add", "danger", str(exc)))
     session.commit()
-    done = f"「{target.name}」已连接 OneDrive。"
-    return _render(request, session, account, **_say(f"drive-{target.id}", "info", done))
+    return RedirectResponse(f"/drives?connected={target.id}", status_code=303)
 
 
 @router.post("/drives/{target_id}/onedrive/poll")
