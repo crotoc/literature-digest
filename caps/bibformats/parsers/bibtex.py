@@ -292,9 +292,11 @@ def serialize_bibtex(records: Sequence[Record]) -> str:
 
 
 def _author_out(person: Person) -> str:
-    """外层花括号（机构作者）是 `format_person` 加的语法，只转义里面的内容。"""
+    """机构作者要包一层花括号，不然 `World Health Organization` 会被读成一个姓 Organization 的人。"""
+    if person.literal is not None:
+        return "{" + latex.from_text(person.literal) + "}"
     return format_person(Person(*(None if part is None else latex.from_text(part)
-                                  for part in (person.family, person.given, person.literal))))
+                                  for part in (person.family, person.given))))
 
 
 def _serialize_one(record: Record) -> str:

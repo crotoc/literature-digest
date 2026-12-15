@@ -60,6 +60,7 @@ def decode_commands(text: str) -> str:
         return text
     text = text.replace(_PHANTOM_OPEN, _OPEN).replace(_PHANTOM_CLOSE, _CLOSE)
     text = text.replace(r"\{", _OPEN).replace(r"\}", _CLOSE)
+    text = re.sub(r"\\([~^])\{\}", r"\1", text)
     text = _WRAPPER_RE.sub("", text)
     text = _ACCENT_RE.sub(_accent, text)
     text = _SYMBOL_RE.sub(_symbol, text)
@@ -84,9 +85,10 @@ def _braces_balanced(text: str) -> bool:
     return depth == 0
 
 
+#: ★ `<` `>` `|` 原样写，不写 `{\\textless}`：Zotero 自己导出时这么写，**导入时却不认**，标题里会
+#: 留下 `\\textless`（2026-12-15 用 Zotero 10 实测）。`~` `^` 用 `\\~{}` 这种写法，LaTeX 和 Zotero 都认。
 _OUT = {
-    "\\": r"{\textbackslash}", "|": r"{\textbar}", "<": r"{\textless}", ">": r"{\textgreater}",
-    "~": r"{\textasciitilde}", "^": r"{\textasciicircum}",
+    "\\": r"{\textbackslash}", "~": r"\~{}", "^": r"\^{}",
     "#": r"\#", "$": r"\$", "%": r"\%", "&": r"\&", "_": r"\_",
 }
 

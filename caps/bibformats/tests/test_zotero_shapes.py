@@ -37,6 +37,11 @@ def test_any_text_survives_a_round_trip_and_never_breaks_the_file(text):
     assert from_text(text).count("{") == from_text(text).count("}")
 
 
+def test_written_text_uses_only_what_zotero_can_read_back():
+    """Zotero 10 导入时不认 `{\\\\textless}`，标题里会留下命令名（实测）。"""
+    assert from_text("p < 0.05 | a ~ b ^ c & d") == r"p < 0.05 | a \~{} b \^{} c \& d"
+
+
 def test_biblatex_date_and_journaltitle():
     r = parse_bibtex("@article{a, title={T}, date={2021-03-04}, journaltitle={Cell}, number={7}}")[0]
     assert (r.year, r.month, r.day, r.container_title, r.issue) == (2021, 3, 4, "Cell", "7")
@@ -45,6 +50,11 @@ def test_biblatex_date_and_journaltitle():
 def test_authors_accents_and_institutions():
     r = parse_bibtex(r"@article{a, author={M{\"u}ller, Hans and {Barnes and Noble} and {\"O}z, {\c{C}}an}}")[0]
     assert r.authors == (Person("Müller", "Hans"), Person(literal="Barnes and Noble"), Person("Öz", "Çan"))
+
+
+def test_institutions_are_still_institutions_after_a_round_trip():
+    people = (Person(literal="World Health Organization"), Person(literal="Barnes and Noble"), Person("Wang", "An"))
+    assert parse_bibtex(serialize_bibtex([Record(authors=people)]))[0].authors == people
 
 
 def test_every_note_is_kept_and_pmid_is_found_in_extra():
