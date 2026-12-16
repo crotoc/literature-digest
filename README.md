@@ -1,5 +1,7 @@
 # ScholarMind · AI 文献助手（原 literature-digest-v2）
 
+> **试用者看这里**：ScholarMind 的使用手册和快速上手见 <https://crotoc.github.io/literature-digest/>（源文件在 `gh-pages` 分支）。下面是开发者说明。
+
 Paperpile 式文献管理工具（服务端 + 浏览器扩展）。第三轮重构，代码零复用。
 
 架构真源：Obsidian `Work/Project/literature-digest/refs/v2-module-architecture.md`，
