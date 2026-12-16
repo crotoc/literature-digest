@@ -7,7 +7,7 @@
 3. 设定频率，系统定时检索。
 4. 候选**不会直接进文库**：AI 读摘要判断是否相关，只有判为相关的才入库。
 
-数据源（Crossref 的 mailto、PubMed 的 API key 等）在 设置 → 数据源 里配置；PubMed API key 可选，配了检索限额更高。
+数据源（Crossref 的 mailto、PubMed 的 API key 等）在 设置 → 数据源凭据 里配置；PubMed API key 可选，配了检索限额更高。
 
 ## 推送
 
